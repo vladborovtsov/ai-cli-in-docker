@@ -1,4 +1,4 @@
-use crate::claude_sessions::{format_relative_time, SessionState, StateSource};
+use crate::sessions::{format_relative_time, SessionState, SessionTool};
 use crate::tui::{App, Tab, WorkspacePane};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -42,11 +42,11 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
         .count();
 
     let sessions_title = if perm_count > 0 {
-        format!(" 2: Claude Sessions ({live_count} live, {perm_count} PERM!) ")
+        format!(" 2: AI Sessions ({live_count} live, {perm_count} PERM!) ")
     } else if live_count > 0 {
-        format!(" 2: Claude Sessions ({live_count} live) ")
+        format!(" 2: AI Sessions ({live_count} live) ")
     } else {
-        format!(" 2: Claude Sessions ({}) ", app.all_sessions.len())
+        format!(" 2: AI Sessions ({}) ", app.all_sessions.len())
     };
 
     let titles = vec![
@@ -233,6 +233,19 @@ fn render_sessions_tab(frame: &mut Frame, app: &App, area: Rect) {
                 SessionState::Idle | SessionState::Ended => Style::default().fg(Color::DarkGray),
             };
 
+            let tool_color = match s.tool {
+                SessionTool::Claude => Color::Magenta,
+                SessionTool::Codex => Color::Green,
+                SessionTool::OpenCode => Color::Blue,
+                SessionTool::Antigravity => Color::Yellow,
+            };
+            let tool_span = Span::styled(
+                format!("[{}]", s.tool.badge()),
+                Style::default()
+                    .fg(tool_color)
+                    .add_modifier(Modifier::BOLD),
+            );
+
             let state_span = Span::styled(format!("[{}]", s.state.short_label()), state_style);
             let full_workspace = s.display_workspace_full(&app.store);
             let branch = s.git_branch.as_deref().unwrap_or("-");
@@ -240,6 +253,8 @@ fn render_sessions_tab(frame: &mut Frame, app: &App, area: Rect) {
 
             let line1 = Line::from(vec![
                 live_span,
+                tool_span,
+                Span::raw(" "),
                 state_span,
                 Span::raw(" "),
                 Span::styled(
@@ -293,8 +308,9 @@ fn render_sessions_tab(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     let title = format!(
-        " Tracked Claude Sessions [Filter: {}] ({} shown / {} total) ",
+        " Tracked AI Sessions [Filter: {} | Tool: {}] ({} shown / {} total) ",
         app.session_filter.label(),
+        SessionTool::filter_label(app.tool_filter),
         sessions.len(),
         app.all_sessions.len()
     );
@@ -320,10 +336,7 @@ fn render_sessions_tab(frame: &mut Frame, app: &App, area: Rect) {
             None => "None (historical — press Enter to resume)".to_string(),
         };
 
-        let source_label = match sess.state_source {
-            StateSource::Hook => "Hook (real-time)",
-            StateSource::Transcript => "JSONL Transcript",
-        };
+        let source_label = sess.state_source.long_label();
 
         let name_label = match (&sess.custom_title, &sess.slug) {
             (Some(custom), Some(slug)) => format!("{custom} (slug: {slug})"),
@@ -333,6 +346,15 @@ fn render_sessions_tab(frame: &mut Frame, app: &App, area: Rect) {
         };
 
         let mut meta_lines = vec![
+            Line::from(vec![
+                Span::styled("Tool       : ", Style::default().fg(Color::Cyan)),
+                Span::styled(
+                    sess.tool.display_name(),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]),
             Line::from(vec![
                 Span::styled("Name       : ", Style::default().fg(Color::Cyan)),
                 Span::styled(
@@ -413,9 +435,9 @@ fn render_sessions_tab(frame: &mut Frame, app: &App, area: Rect) {
                 .rev()
                 .map(|t| {
                     let (tag, color) = match t.role.as_str() {
-                        "user" => ("[USER] ", Color::Green),
-                        "tool" => ("[TOOL] ", Color::Yellow),
-                        _ => ("[CLAUDE] ", Color::Cyan),
+                        "user" => ("[USER] ".to_string(), Color::Green),
+                        "tool" => ("[TOOL] ".to_string(), Color::Yellow),
+                        _ => (format!("[{}] ", sess.tool.badge()), Color::Cyan),
                     };
                     Line::from(vec![
                         Span::styled(tag, Style::default().fg(color).add_modifier(Modifier::BOLD)),
@@ -435,8 +457,8 @@ fn render_sessions_tab(frame: &mut Frame, app: &App, area: Rect) {
         frame.render_widget(turns_panel, inspector_cols[1]);
     } else {
         let empty = Paragraph::new(
-            "No Claude sessions found matching this filter.\n\
-             Launch Claude Code from Tab 1, or press 'f' to cycle the filter.",
+            "No AI sessions found matching these filters.\n\
+             Launch a tool from Tab 1, or press 'f' / 't' to cycle filters.",
         )
         .style(Style::default().fg(Color::DarkGray))
         .block(
@@ -555,7 +577,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             "↑/↓: Move | Enter: Run | s: SSH Toggle | h: Hooks Toggle | Tab/1-3: Tabs | r: Refresh | q: Quit"
         }
         Tab::Sessions => {
-            "↑/↓: Select | Enter/A/D: Resume (Std/Auto/Danger) | a: Attach tmux | x: Stop | f: Filter | h: Hooks | r: Refresh | q: Quit"
+            "↑/↓: Select | Enter: Resume/Attach | A/D: Claude Auto/Danger | a: Attach tmux | x: Stop | f: Filter | t: Tool | h: Hooks | r: Refresh | q: Quit"
         }
         Tab::Workspaces => {
             "←/→/Space: Switch Pane | ↑/↓: Move | Enter: Activate | n: New Profile | Tab/1-3: Tabs | q: Quit"

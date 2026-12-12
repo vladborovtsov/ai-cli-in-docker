@@ -1,12 +1,12 @@
 pub mod views;
 
-use crate::claude_sessions::{scan_all_sessions, ClaudeSession};
 use crate::config::{resolve_path, ProfileStore, RecentProject};
 use crate::docker::{
     attach_container_tmux, check_image_statuses, launch_tool, list_running_containers,
     stop_container, ImageStatuses, LaunchOptions, RunningContainer, Tool,
 };
 use crate::hooks::{hooks_installed, install_hooks, uninstall_hooks};
+use crate::sessions::{scan_all_sessions, AiSession, SessionTool, StateSource};
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::execute;
@@ -119,9 +119,10 @@ pub struct App {
     pub profiles_selected: usize,
     pub workspace_pane: WorkspacePane,
     pub session_filter: SessionFilter,
+    pub tool_filter: Option<SessionTool>,
 
     pub running_containers: Vec<RunningContainer>,
-    pub all_sessions: Vec<ClaudeSession>,
+    pub all_sessions: Vec<AiSession>,
     pub image_statuses: ImageStatuses,
     pub recents: Vec<RecentProject>,
     pub profiles: Vec<String>,
@@ -149,6 +150,7 @@ impl App {
             profiles_selected: 0,
             workspace_pane: WorkspacePane::Recents,
             session_filter: SessionFilter::All,
+            tool_filter: None,
             running_containers: Vec::new(),
             all_sessions: Vec::new(),
             image_statuses: ImageStatuses::default(),
@@ -167,7 +169,7 @@ impl App {
 
     pub fn refresh_all(&mut self, include_images: bool) {
         self.running_containers = list_running_containers();
-        self.all_sessions = scan_all_sessions(&self.store, None, &self.running_containers);
+        self.all_sessions = scan_all_sessions(&self.store, None, None, &self.running_containers);
         if include_images {
             self.image_statuses = check_image_statuses();
         }
@@ -180,16 +182,23 @@ impl App {
         self.last_refresh = Instant::now();
     }
 
-    pub fn filtered_sessions(&self) -> Vec<&ClaudeSession> {
+    pub fn filtered_sessions(&self) -> Vec<&AiSession> {
         let active_ws_name = self.store.unique_workspace_name(&self.active_workspace);
         self.all_sessions
             .iter()
-            .filter(|s| match self.session_filter {
-                SessionFilter::All => true,
-                SessionFilter::LiveOnly => s.is_live(),
-                SessionFilter::ActiveWorkspace => {
-                    s.workspace_name == active_ws_name
-                        || s.host_workspace.as_deref() == Some(self.active_workspace.as_path())
+            .filter(|s| {
+                if let Some(tf) = self.tool_filter {
+                    if s.tool != tf {
+                        return false;
+                    }
+                }
+                match self.session_filter {
+                    SessionFilter::All => true,
+                    SessionFilter::LiveOnly => s.is_live(),
+                    SessionFilter::ActiveWorkspace => {
+                        s.workspace_name == active_ws_name
+                            || s.host_workspace.as_deref() == Some(self.active_workspace.as_path())
+                    }
                 }
             })
             .collect()
@@ -254,7 +263,7 @@ impl App {
         });
         items.push(LaunchItem {
             label: format!(
-                "Inspect Tracked Claude Sessions ({} total, {} live)",
+                "Inspect Tracked AI Sessions ({} total, {} live)",
                 self.all_sessions.len(),
                 self.all_sessions.iter().filter(|s| s.is_live()).count()
             ),
@@ -385,7 +394,7 @@ impl App {
             }
             KeyCode::Char('r') => {
                 self.refresh_all(true);
-                self.status_message = Some("Refreshed containers, images, and Claude sessions.".into());
+                self.status_message = Some("Refreshed containers, images, and AI sessions.".into());
                 return None;
             }
             _ => {}
@@ -493,6 +502,14 @@ impl App {
                 self.status_message =
                     Some(format!("Filter: {}", self.session_filter.label()));
             }
+            KeyCode::Char('t') => {
+                self.tool_filter = SessionTool::cycle_filter(self.tool_filter);
+                self.sessions_selected = 0;
+                self.status_message = Some(format!(
+                    "Tool filter: {}",
+                    SessionTool::filter_label(self.tool_filter)
+                ));
+            }
             KeyCode::Char('h') => {
                 let target_profile = self
                     .filtered_sessions()
@@ -545,17 +562,46 @@ impl App {
                 }
             }
             KeyCode::Enter | KeyCode::Char('A') | KeyCode::Char('D') => {
-                let tool = match key.code {
-                    KeyCode::Char('A') => Tool::ClaudeAuto,
-                    KeyCode::Char('D') => Tool::ClaudeDangerous,
-                    _ => Tool::Claude,
-                };
                 let selected = self
                     .filtered_sessions()
                     .get(self.sessions_selected)
                     .cloned()
                     .cloned();
                 if let Some(sess) = selected {
+                    // For a synthesized live container without a recorded session ID, attach directly.
+                    if sess.state_source == StateSource::Container && key.code == KeyCode::Enter {
+                        if let Some(container) = sess.live_container {
+                            return Some(ForegroundCommand::Attach {
+                                container_id: container.id,
+                                tmux_session: None,
+                            });
+                        }
+                    }
+
+                    let tool = match key.code {
+                        KeyCode::Char('A') => {
+                            if sess.tool != SessionTool::Claude {
+                                self.status_message = Some(format!(
+                                    "Auto Mode ('A') is Claude-only. Press Enter to resume this {} session.",
+                                    sess.tool.display_name()
+                                ));
+                                return None;
+                            }
+                            Tool::ClaudeAuto
+                        }
+                        KeyCode::Char('D') => {
+                            if sess.tool != SessionTool::Claude {
+                                self.status_message = Some(format!(
+                                    "Dangerous Mode ('D') is Claude-only. Press Enter to resume this {} session.",
+                                    sess.tool.display_name()
+                                ));
+                                return None;
+                            }
+                            Tool::ClaudeDangerous
+                        }
+                        _ => sess.tool.default_launch_tool(),
+                    };
+
                     let ws = sess
                         .host_workspace
                         .clone()
@@ -568,11 +614,16 @@ impl App {
                         return None;
                     }
                     let ssh_enabled = self.store.should_mount_ssh_agent(&ws);
+                    let resume_id = if sess.state_source == StateSource::Container {
+                        None
+                    } else {
+                        Some(sess.session_id)
+                    };
                     return Some(ForegroundCommand::Launch(LaunchOptions {
                         tool,
                         workspace: ws,
                         profile: sess.profile,
-                        resume_session_id: Some(sess.session_id),
+                        resume_session_id: resume_id,
                         ssh_agent_enabled: ssh_enabled,
                     }));
                 }

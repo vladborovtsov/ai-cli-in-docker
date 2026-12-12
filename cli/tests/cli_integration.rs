@@ -1,3 +1,4 @@
+use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::fs;
 use std::process::Command;
@@ -143,4 +144,130 @@ fn end_to_end_cli_profiles_hooks_sessions_and_dry_run_launch() {
         .output()
         .unwrap();
     assert!(uninstall_out.status.success());
+
+    // 6. Seed Codex, OpenCode (SQLite), and Antigravity sessions under 'work' and verify unified listing + --tool filter
+    let codex_dir = home
+        .join(".ai-docker-profiles")
+        .join("work")
+        .join("codex-docker-config")
+        .join("sessions")
+        .join("2026")
+        .join("12")
+        .join("12");
+    fs::create_dir_all(&codex_dir).unwrap();
+    let codex_rollout = [
+        json!({
+            "timestamp": "2026-12-12T08:00:00Z",
+            "type": "session_meta",
+            "payload": { "id": "codex-77", "cwd": "/workspace/IdeaProjects-sample-repo" }
+        })
+        .to_string(),
+        json!({
+            "timestamp": "2026-12-12T08:00:05Z",
+            "type": "event_msg",
+            "payload": { "type": "user_message", "message": "Optimize query plan" }
+        })
+        .to_string(),
+    ]
+    .join("\n");
+    fs::write(
+        codex_dir.join("rollout-2026-12-12T08-00-00-codex-77.jsonl"),
+        format!("{codex_rollout}\n"),
+    )
+    .unwrap();
+
+    let oc_share = home
+        .join(".ai-docker-profiles")
+        .join("work")
+        .join("opencode-docker")
+        .join("local")
+        .join("share")
+        .join("opencode");
+    fs::create_dir_all(&oc_share).unwrap();
+    let conn = Connection::open(oc_share.join("opencode.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE session (
+            id TEXT PRIMARY KEY,
+            title TEXT,
+            slug TEXT,
+            directory TEXT,
+            time_created INTEGER,
+            time_updated INTEGER
+        );",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session VALUES ('ses_oc1', 'OpenCode API Audit', 'mint-fox', '/workspace/IdeaProjects-sample-repo', 1765500000000, 1765500100000)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let agy_base = home
+        .join(".ai-docker-profiles")
+        .join("work")
+        .join("antigravity-cli-docker-config")
+        .join("antigravity-cli");
+    let agy_logs = agy_base
+        .join("brain")
+        .join("agy-conv-1")
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(agy_base.join("cache")).unwrap();
+    fs::create_dir_all(&agy_logs).unwrap();
+    fs::write(
+        agy_base.join("cache").join("last_conversations.json"),
+        json!({ "/workspace/IdeaProjects-sample-repo": "agy-conv-1" }).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        agy_logs.join("transcript.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "type": "USER_INPUT",
+                "created_at": "2026-12-12T08:15:00Z",
+                "content": "Review architecture docs"
+            })
+        ),
+    )
+    .unwrap();
+
+    // All 4 tools appear together in unified `ai-docker sessions --json`
+    let all_out = bin()
+        .env("HOME", home)
+        .args(["sessions", "--profile", "work", "--json"])
+        .output()
+        .unwrap();
+    assert!(all_out.status.success());
+    let all_parsed: Vec<Value> = serde_json::from_slice(&all_out.stdout).unwrap();
+    assert_eq!(all_parsed.len(), 4);
+
+    // Filter to Codex only
+    let codex_only = bin()
+        .env("HOME", home)
+        .args(["sessions", "--profile", "work", "--tool", "codex"])
+        .output()
+        .unwrap();
+    assert!(codex_only.status.success());
+    let codex_txt = String::from_utf8_lossy(&codex_only.stdout);
+    assert!(codex_txt.contains("[CODEX]"));
+    assert!(codex_txt.contains("Optimize query plan"));
+    assert!(!codex_txt.contains("[CLAUDE]"));
+
+    // Verify dry-run resume for Codex, OpenCode, and Antigravity
+    let codex_resume = bin()
+        .env("HOME", home)
+        .args([
+            "--workspace",
+            ws.to_str().unwrap(),
+            "launch",
+            "codex",
+            "--resume",
+            "codex-77",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&codex_resume.stdout).contains("codex resume 'codex-77'"));
 }

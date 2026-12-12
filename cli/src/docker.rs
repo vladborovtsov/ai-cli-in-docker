@@ -103,9 +103,9 @@ impl Tool {
                 Self::ClaudeDangerous => {
                     format!("claude --dangerously-skip-permissions --resume {safe_sid}")
                 }
-                Self::Antigravity => "agy".to_string(),
-                Self::Codex => "codex resume --last".to_string(),
-                Self::OpenCode => "opencode -c || opencode".to_string(),
+                Self::Antigravity => format!("agy --conversation {safe_sid}"),
+                Self::Codex => format!("codex resume {safe_sid}"),
+                Self::OpenCode => format!("opencode -s {safe_sid}"),
             };
         }
 
@@ -740,5 +740,25 @@ mod tests {
         assert_eq!(labels.get(LABEL_MANAGED).map(String::as_str), Some("true"));
         assert_eq!(labels.get(LABEL_PROFILE).map(String::as_str), Some("work"));
         assert_eq!(labels.get(LABEL_TOOL).map(String::as_str), Some("claude"));
+    }
+
+    #[test]
+    fn resume_commands_generated_for_all_tools() {
+        assert_eq!(
+            Tool::Claude.default_ai_command(Some("s1")),
+            "claude --resume 's1'"
+        );
+        assert_eq!(
+            Tool::Codex.default_ai_command(Some("thread-1")),
+            "codex resume 'thread-1'"
+        );
+        assert_eq!(
+            Tool::OpenCode.default_ai_command(Some("ses_99")),
+            "opencode -s 'ses_99'"
+        );
+        assert_eq!(
+            Tool::Antigravity.default_ai_command(Some("conv-42")),
+            "agy --conversation 'conv-42'"
+        );
     }
 }

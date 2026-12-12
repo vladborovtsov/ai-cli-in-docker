@@ -1,18 +1,18 @@
-mod claude_sessions;
 mod config;
 mod docker;
 mod hooks;
+mod sessions;
 mod tui;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use claude_sessions::{format_relative_time, scan_all_sessions, StateSource};
 use config::{resolve_path, ProfileStore};
 use docker::{
     attach_container_tmux, build_image, docker_available, launch_tool, list_running_containers,
     LaunchOptions, Tool,
 };
 use hooks::{hooks_installed, install_hooks, uninstall_hooks};
+use sessions::{format_relative_time, scan_all_sessions, SessionTool};
 use std::env;
 use std::path::PathBuf;
 use tui::{run_tui, Tab};
@@ -21,7 +21,7 @@ use tui::{run_tui, Tab};
 #[command(
     name = "ai-docker",
     version,
-    about = "Cross-platform CLI & TUI for AI CLI containers with external Claude Code session tracking"
+    about = "Cross-platform CLI & TUI for AI CLI containers with external AI session tracking"
 )]
 struct Cli {
     /// Override active workspace directory
@@ -55,11 +55,15 @@ impl From<CliTab> for Tab {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// List and inspect tracked Claude Code sessions across profiles and workspaces
+    /// List and inspect tracked AI sessions (Claude, Codex, OpenCode, Antigravity)
     Sessions {
         /// Restrict to a specific profile
         #[arg(short, long)]
         profile: Option<String>,
+
+        /// Restrict to a specific tool (claude, codex, opencode, antigravity)
+        #[arg(short, long)]
+        tool: Option<String>,
 
         /// Show only sessions with a live running Docker container
         #[arg(long)]
@@ -83,7 +87,7 @@ enum Commands {
         #[arg(short, long)]
         profile: Option<String>,
 
-        /// Resume a specific Claude session ID (passes `claude --resume <id>`)
+        /// Resume a specific session ID (claude --resume / codex resume / opencode -s / agy --conversation)
         #[arg(short, long)]
         resume: Option<String>,
 
@@ -167,10 +171,11 @@ fn main() -> Result<()> {
         None => run_tui(store, workspace, cli.tab.into()),
         Some(Commands::Sessions {
             profile,
+            tool,
             live,
             json,
             limit,
-        }) => cmd_sessions(&store, profile.as_deref(), live, json, limit),
+        }) => cmd_sessions(&store, profile.as_deref(), tool.as_deref(), live, json, limit),
         Some(Commands::Launch {
             tool,
             profile,
@@ -193,16 +198,27 @@ fn main() -> Result<()> {
 fn cmd_sessions(
     store: &ProfileStore,
     profile_filter: Option<&str>,
+    tool_filter_raw: Option<&str>,
     live_only: bool,
     as_json: bool,
     limit: usize,
 ) -> Result<()> {
+    let tool_filter = match tool_filter_raw {
+        Some(raw) => match SessionTool::from_filter(raw) {
+            Some(t) => Some(t),
+            None => bail!(
+                "Unknown tool '{raw}'. Valid options: claude, codex, opencode, antigravity"
+            ),
+        },
+        None => None,
+    };
+
     let containers = if docker_available() {
         list_running_containers()
     } else {
         Vec::new()
     };
-    let mut sessions = scan_all_sessions(store, profile_filter, &containers);
+    let mut sessions = scan_all_sessions(store, profile_filter, tool_filter, &containers);
     if live_only {
         sessions.retain(|s| s.is_live());
     }
@@ -214,24 +230,22 @@ fn cmd_sessions(
     }
 
     if sessions.is_empty() {
-        println!("No Claude Code sessions found.");
+        println!("No AI sessions found.");
         return Ok(());
     }
 
     for s in &sessions {
         let live_mark = if s.is_live() { "●" } else { "○" };
         let branch = s.git_branch.as_deref().unwrap_or("-");
-        let src = match s.state_source {
-            StateSource::Hook => "hook",
-            StateSource::Transcript => "jsonl",
-        };
+        let src = s.state_source.short_label();
         let full_ws = s.display_workspace_full(store);
         let session_name = s.display_session_name();
         let summary = truncate(s.title(), 72);
 
         println!(
-            "{} [{}]  {}  ({} · {} · {} tok · {} · {})",
+            "{} [{}] [{}]  {}  ({} · {} · {} tok · {} · {})",
             live_mark,
+            s.tool.badge(),
             s.state.short_label(),
             full_ws,
             s.profile,
@@ -308,7 +322,7 @@ fn cmd_attach(store: &ProfileStore, target: &str) -> Result<()> {
         return Ok(());
     }
 
-    let sessions = scan_all_sessions(store, None, &containers);
+    let sessions = scan_all_sessions(store, None, None, &containers);
     if let Some(s) = sessions
         .iter()
         .find(|s| s.session_id.starts_with(target) && s.live_container.is_some())
