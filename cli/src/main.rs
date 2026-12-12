@@ -218,12 +218,6 @@ fn cmd_sessions(
         return Ok(());
     }
 
-    println!(
-        "{:<4} {:<14} {:<10} {:<22} {:<12} {:<8} {:<9} {:<6} {}",
-        "LIVE", "STATE", "PROFILE", "WORKSPACE", "BRANCH", "TOKENS", "UPDATED", "SRC", "SUMMARY"
-    );
-    println!("{}", "-".repeat(110));
-
     for s in &sessions {
         let live_mark = if s.is_live() { "●" } else { "○" };
         let branch = s.git_branch.as_deref().unwrap_or("-");
@@ -231,21 +225,26 @@ fn cmd_sessions(
             StateSource::Hook => "hook",
             StateSource::Transcript => "jsonl",
         };
-        let ws = truncate(&s.workspace_name, 22);
-        let br = truncate(branch, 12);
-        let summary = truncate(s.title(), 48);
+        let full_ws = s.display_workspace_full(store);
+        let session_name = s.display_session_name();
+        let summary = truncate(s.title(), 72);
+
         println!(
-            "{:<4} {:<14} {:<10} {:<22} {:<12} {:<8} {:<9} {:<6} {}",
+            "{} [{}]  {}  ({} · {} · {} tok · {} · {})",
             live_mark,
-            truncate(&s.state.short_label(), 14),
-            truncate(&s.profile, 10),
-            ws,
-            br,
+            s.state.short_label(),
+            full_ws,
+            s.profile,
+            branch,
             s.tokens.format_compact(),
             format_relative_time(s.updated_at),
             src,
-            summary
         );
+        if summary == session_name {
+            println!("   {session_name}");
+        } else {
+            println!("   {session_name}  —  {summary}");
+        }
     }
 
     println!(

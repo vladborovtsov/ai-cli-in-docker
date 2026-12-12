@@ -4,8 +4,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState,
-    Tabs, Wrap,
+    Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap,
 };
 use ratatui::Frame;
 
@@ -206,39 +205,19 @@ fn render_launch_tab(frame: &mut Frame, app: &App, area: Rect) {
 fn render_sessions_tab(frame: &mut Frame, app: &App, area: Rect) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+        .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
         .split(area);
 
     let sessions = app.filtered_sessions();
 
-    // Top: Sessions Table
-    let header_cells = [
-        "Live",
-        "State",
-        "Workspace",
-        "Profile",
-        "Branch",
-        "Tokens",
-        "Updated",
-        "Summary / Last Prompt",
-    ]
-    .into_iter()
-    .map(|h| {
-        Cell::from(h).style(
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )
-    });
-    let header = Row::new(header_cells).height(1);
-
-    let table_rows: Vec<Row> = sessions
+    // Top: Two-line Sessions List (Line 1: Live + State + Full Workspace + meta, Line 2: Session Name + Prompt)
+    let list_items: Vec<ListItem> = sessions
         .iter()
         .map(|s| {
-            let live_cell = if s.is_live() {
-                Cell::from("●").style(Style::default().fg(Color::Green))
+            let live_span = if s.is_live() {
+                Span::styled("● ", Style::default().fg(Color::Green))
             } else {
-                Cell::from("○").style(Style::default().fg(Color::DarkGray))
+                Span::styled("○ ", Style::default().fg(Color::DarkGray))
             };
 
             let state_style = match &s.state {
@@ -254,38 +233,64 @@ fn render_sessions_tab(frame: &mut Frame, app: &App, area: Rect) {
                 SessionState::Idle | SessionState::Ended => Style::default().fg(Color::DarkGray),
             };
 
-            let state_cell = Cell::from(s.state.short_label()).style(state_style);
+            let state_span = Span::styled(format!("[{}]", s.state.short_label()), state_style);
+            let full_workspace = s.display_workspace_full(&app.store);
             let branch = s.git_branch.as_deref().unwrap_or("-");
             let updated = format_relative_time(s.updated_at);
 
-            Row::new(vec![
-                live_cell,
-                state_cell,
-                Cell::from(s.workspace_name.clone()),
-                Cell::from(s.profile.clone()),
-                Cell::from(branch.to_string()),
-                Cell::from(s.tokens.format_compact()),
-                Cell::from(updated),
-                Cell::from(s.title().to_string()),
-            ])
+            let line1 = Line::from(vec![
+                live_span,
+                state_span,
+                Span::raw(" "),
+                Span::styled(
+                    full_workspace,
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(
+                        "  ({} · {} · {} tok · {})",
+                        s.profile,
+                        branch,
+                        s.tokens.format_compact(),
+                        updated
+                    ),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]);
+
+            let session_name = s.display_session_name();
+            let name_style = if s.custom_title.is_some() {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Cyan)
+            };
+
+            let prompt_preview = s.title();
+            let mut line2_spans = vec![
+                Span::raw("   "),
+                Span::styled(session_name.clone(), name_style),
+            ];
+            if prompt_preview != session_name {
+                line2_spans.push(Span::styled("  —  ", Style::default().fg(Color::DarkGray)));
+                line2_spans.push(Span::styled(
+                    prompt_preview.to_string(),
+                    Style::default().fg(Color::Gray),
+                ));
+            }
+            let line2 = Line::from(line2_spans);
+
+            ListItem::new(vec![line1, line2])
         })
         .collect();
 
-    let mut table_state = TableState::default();
+    let mut list_state = ListState::default();
     if !sessions.is_empty() {
-        table_state.select(Some(app.sessions_selected.min(sessions.len() - 1)));
+        list_state.select(Some(app.sessions_selected.min(sessions.len() - 1)));
     }
-
-    let widths = [
-        Constraint::Length(4),
-        Constraint::Length(14),
-        Constraint::Length(22),
-        Constraint::Length(10),
-        Constraint::Length(14),
-        Constraint::Length(8),
-        Constraint::Length(9),
-        Constraint::Min(20),
-    ];
 
     let title = format!(
         " Tracked Claude Sessions [Filter: {}] ({} shown / {} total) ",
@@ -294,16 +299,12 @@ fn render_sessions_tab(frame: &mut Frame, app: &App, area: Rect) {
         app.all_sessions.len()
     );
 
-    let table = Table::new(table_rows, widths)
-        .header(header)
+    let list = List::new(list_items)
         .block(Block::default().borders(Borders::ALL).title(title))
-        .row_highlight_style(
-            Style::default()
-                .bg(Color::DarkGray)
-                .add_modifier(Modifier::BOLD),
-        );
+        .highlight_style(Style::default().bg(Color::DarkGray))
+        .highlight_symbol("▸ ");
 
-    frame.render_stateful_widget(table, rows[0], &mut table_state);
+    frame.render_stateful_widget(list, rows[0], &mut list_state);
 
     // Bottom: Selected Session Inspector
     if let Some(sess) = sessions.get(app.sessions_selected) {
@@ -312,11 +313,7 @@ fn render_sessions_tab(frame: &mut Frame, app: &App, area: Rect) {
             .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
             .split(rows[1]);
 
-        let ws_host = sess
-            .host_workspace
-            .as_deref()
-            .map(|p| app.store.format_display_path(p))
-            .unwrap_or_else(|| "(unknown — launch from current workspace)".to_string());
+        let ws_host = sess.display_workspace_full(&app.store);
 
         let container_line = match &sess.live_container {
             Some(c) => format!("{} ({}, {})", c.id, c.name, c.status),
@@ -328,18 +325,34 @@ fn render_sessions_tab(frame: &mut Frame, app: &App, area: Rect) {
             StateSource::Transcript => "JSONL Transcript",
         };
 
+        let name_label = match (&sess.custom_title, &sess.slug) {
+            (Some(custom), Some(slug)) => format!("{custom} (slug: {slug})"),
+            (Some(custom), None) => custom.clone(),
+            (None, Some(slug)) => format!("{slug} (auto)"),
+            (None, None) => "(unnamed)".to_string(),
+        };
+
         let mut meta_lines = vec![
+            Line::from(vec![
+                Span::styled("Name       : ", Style::default().fg(Color::Cyan)),
+                Span::styled(
+                    name_label,
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]),
             Line::from(vec![
                 Span::styled("Session ID : ", Style::default().fg(Color::Cyan)),
                 Span::raw(sess.session_id.clone()),
             ]),
             Line::from(vec![
-                Span::styled("Container  : ", Style::default().fg(Color::Cyan)),
-                Span::raw(container_line),
-            ]),
-            Line::from(vec![
                 Span::styled("Workspace  : ", Style::default().fg(Color::Cyan)),
                 Span::raw(ws_host),
+            ]),
+            Line::from(vec![
+                Span::styled("Container  : ", Style::default().fg(Color::Cyan)),
+                Span::raw(container_line),
             ]),
             Line::from(vec![
                 Span::styled("Tracking   : ", Style::default().fg(Color::Cyan)),

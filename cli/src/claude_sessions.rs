@@ -98,6 +98,8 @@ pub struct SessionTurn {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClaudeSession {
     pub session_id: String,
+    pub custom_title: Option<String>,
+    pub slug: Option<String>,
     pub profile: String,
     pub project_dir_encoded: String,
     pub container_cwd: Option<String>,
@@ -123,6 +125,27 @@ impl ClaudeSession {
         self.live_container.is_some()
     }
 
+    /// Best human-readable session name: custom `/rename` title -> auto slug -> short session ID.
+    pub fn display_session_name(&self) -> String {
+        if let Some(name) = self.custom_title.as_deref().filter(|s| !s.is_empty()) {
+            return name.to_string();
+        }
+        if let Some(slug) = self.slug.as_deref().filter(|s| !s.is_empty()) {
+            return slug.to_string();
+        }
+        self.session_id.chars().take(8).collect()
+    }
+
+    pub fn display_workspace_full(&self, store: &ProfileStore) -> String {
+        if let Some(host) = &self.host_workspace {
+            return store.format_display_path(host);
+        }
+        if let Some(cwd) = self.container_cwd.as_deref().filter(|s| !s.is_empty()) {
+            return cwd.to_string();
+        }
+        self.workspace_name.clone()
+    }
+
     pub fn title(&self) -> &str {
         self.summary
             .as_deref()
@@ -135,6 +158,8 @@ impl ClaudeSession {
 #[derive(Debug, Clone)]
 pub struct ParsedTranscript {
     pub session_id: String,
+    pub custom_title: Option<String>,
+    pub slug: Option<String>,
     pub cwd: Option<String>,
     pub git_branch: Option<String>,
     pub summary: Option<String>,
@@ -147,6 +172,62 @@ pub struct ParsedTranscript {
     pub inferred_state: SessionState,
     pub recent_turns: Vec<SessionTurn>,
     pub is_sidechain: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct IndexEntryMeta {
+    custom_title: Option<String>,
+    summary: Option<String>,
+    git_branch: Option<String>,
+    project_path: Option<String>,
+}
+
+fn load_sessions_index(project_dir: &Path) -> HashMap<String, IndexEntryMeta> {
+    let mut map = HashMap::new();
+    let index_path = project_dir.join("sessions-index.json");
+    let Ok(content) = fs::read_to_string(&index_path) else {
+        return map;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&content) else {
+        return map;
+    };
+    let Some(entries) = val.get("entries").and_then(Value::as_array) else {
+        return map;
+    };
+    for entry in entries {
+        let Some(sid) = entry.get("sessionId").and_then(Value::as_str) else {
+            continue;
+        };
+        if sid.is_empty() {
+            continue;
+        }
+        let meta = IndexEntryMeta {
+            custom_title: entry
+                .get("customTitle")
+                .and_then(Value::as_str)
+                .map(collapse_whitespace)
+                .filter(|s| !s.is_empty()),
+            summary: entry
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(collapse_whitespace)
+                .filter(|s| !s.is_empty()),
+            git_branch: entry
+                .get("gitBranch")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            project_path: entry
+                .get("projectPath")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        };
+        map.insert(sid.to_string(), meta);
+    }
+    map
 }
 
 pub fn scan_all_sessions(
@@ -180,6 +261,7 @@ pub fn scan_all_sessions(
                     continue;
                 }
                 let encoded_dir = proj_entry.file_name().to_string_lossy().into_owned();
+                let index_meta = load_sessions_index(&proj_path);
                 let Ok(file_entries) = fs::read_dir(&proj_path) else {
                     continue;
                 };
@@ -206,10 +288,24 @@ pub fn scan_all_sessions(
                         continue;
                     }
 
+                    let idx = index_meta.get(&parsed.session_id);
+                    let container_cwd = parsed
+                        .cwd
+                        .or_else(|| idx.and_then(|m| m.project_path.clone()));
                     let workspace_name =
-                        extract_workspace_name(parsed.cwd.as_deref(), &encoded_dir);
+                        extract_workspace_name(container_cwd.as_deref(), &encoded_dir);
                     let host_workspace = known_workspaces.get(&workspace_name).cloned();
                     let hook = hook_statuses.get(&parsed.session_id);
+
+                    let custom_title = parsed
+                        .custom_title
+                        .or_else(|| idx.and_then(|m| m.custom_title.clone()));
+                    let summary = parsed
+                        .summary
+                        .or_else(|| idx.and_then(|m| m.summary.clone()));
+                    let git_branch = parsed
+                        .git_branch
+                        .or_else(|| idx.and_then(|m| m.git_branch.clone()));
 
                     seen_ids.insert((profile.clone(), parsed.session_id.clone()));
 
@@ -222,13 +318,15 @@ pub fn scan_all_sessions(
 
                     sessions.push(ClaudeSession {
                         session_id: parsed.session_id,
+                        custom_title,
+                        slug: parsed.slug,
                         profile: profile.clone(),
                         project_dir_encoded: encoded_dir.clone(),
-                        container_cwd: parsed.cwd,
+                        container_cwd,
                         workspace_name,
                         host_workspace,
-                        git_branch: parsed.git_branch,
-                        summary: parsed.summary,
+                        git_branch,
+                        summary,
                         first_prompt: parsed.first_prompt,
                         last_prompt: parsed.last_prompt,
                         message_count: parsed.message_count,
@@ -255,6 +353,8 @@ pub fn scan_all_sessions(
             let state = hook_to_session_state(hook);
             sessions.push(ClaudeSession {
                 session_id: sid.clone(),
+                custom_title: None,
+                slug: None,
                 profile: profile.clone(),
                 project_dir_encoded: String::new(),
                 container_cwd: hook.cwd.clone(),
@@ -463,6 +563,8 @@ pub fn parse_transcript_file(path: &Path) -> Result<ParsedTranscript> {
         .to_string();
 
     let mut session_id = fallback_id;
+    let mut custom_title: Option<String> = None;
+    let mut slug: Option<String> = None;
     let mut cwd: Option<String> = None;
     let mut git_branch: Option<String> = None;
     let mut summary: Option<String> = None;
@@ -510,6 +612,11 @@ pub fn parse_transcript_file(path: &Path) -> Result<ParsedTranscript> {
                 git_branch = Some(b.to_string());
             }
         }
+        if let Some(sl) = val.get("slug").and_then(Value::as_str) {
+            if !sl.is_empty() {
+                slug = Some(sl.to_string());
+            }
+        }
         if val.get("isSidechain").and_then(Value::as_bool) == Some(true) {
             is_sidechain = true;
         }
@@ -529,6 +636,22 @@ pub fn parse_transcript_file(path: &Path) -> Result<ParsedTranscript> {
 
         let entry_type = val.get("type").and_then(Value::as_str).unwrap_or("");
         match entry_type {
+            "custom-title" => {
+                if let Some(t) = val.get("customTitle").and_then(Value::as_str) {
+                    let clean = collapse_whitespace(t);
+                    if !clean.is_empty() {
+                        custom_title = Some(clean);
+                    }
+                }
+            }
+            "agent-name" => {
+                if let Some(t) = val.get("agentName").and_then(Value::as_str) {
+                    let clean = collapse_whitespace(t);
+                    if !clean.is_empty() && custom_title.is_none() {
+                        custom_title = Some(clean);
+                    }
+                }
+            }
             "summary" => {
                 if let Some(s) = val.get("summary").and_then(Value::as_str) {
                     let clean = collapse_whitespace(s);
@@ -660,6 +783,8 @@ pub fn parse_transcript_file(path: &Path) -> Result<ParsedTranscript> {
 
     Ok(ParsedTranscript {
         session_id,
+        custom_title,
+        slug,
         cwd,
         git_branch,
         summary,
@@ -1009,5 +1134,108 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert!(!sessions[0].is_live());
         assert_eq!(sessions[0].state, SessionState::Idle);
+    }
+
+    #[test]
+    fn resolves_session_name_from_custom_title_index_and_slug() {
+        let tmp = TempDir::new().unwrap();
+        let store = ProfileStore::with_home(tmp.path().to_path_buf());
+        let paths = store.ensure_profile_dirs("default").unwrap();
+        let proj_dir = paths.claude_config.join("projects").join("-workspace-proj");
+        fs::create_dir_all(&proj_dir).unwrap();
+
+        // Index supplies customTitle for sess-index, while sess-renamed overrides it in JSONL
+        let index = json!({
+            "version": 1,
+            "entries": [
+                {
+                    "sessionId": "sess-index",
+                    "customTitle": "Index Custom Name",
+                    "summary": "Index Summary",
+                    "gitBranch": "dev"
+                },
+                {
+                    "sessionId": "sess-renamed",
+                    "customTitle": "Old Name"
+                }
+            ]
+        });
+        fs::write(
+            proj_dir.join("sessions-index.json"),
+            serde_json::to_string(&index).unwrap(),
+        )
+        .unwrap();
+
+        fs::write(
+            proj_dir.join("sess-index.jsonl"),
+            format!(
+                "{}\n",
+                json!({
+                    "type": "user",
+                    "sessionId": "sess-index",
+                    "slug": "auto-slug-one",
+                    "cwd": "/workspace/proj",
+                    "timestamp": "2026-12-11T07:00:00Z",
+                    "message": { "role": "user", "content": "Hello" }
+                })
+            ),
+        )
+        .unwrap();
+
+        fs::write(
+            proj_dir.join("sess-renamed.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({
+                    "type": "user",
+                    "sessionId": "sess-renamed",
+                    "slug": "auto-slug-two",
+                    "cwd": "/workspace/proj",
+                    "timestamp": "2026-12-11T07:01:00Z",
+                    "message": { "role": "user", "content": "Refactor" }
+                }),
+                json!({
+                    "type": "custom-title",
+                    "sessionId": "sess-renamed",
+                    "customTitle": "Latest Renamed Title"
+                })
+            ),
+        )
+        .unwrap();
+
+        fs::write(
+            proj_dir.join("sess-slug.jsonl"),
+            format!(
+                "{}\n",
+                json!({
+                    "type": "user",
+                    "sessionId": "sess-slug",
+                    "slug": "clever-bouncing-otter",
+                    "cwd": "/workspace/proj",
+                    "timestamp": "2026-12-11T07:02:00Z",
+                    "message": { "role": "user", "content": "Investigate bug" }
+                })
+            ),
+        )
+        .unwrap();
+
+        let sessions = scan_all_sessions(&store, None, &[]);
+        assert_eq!(sessions.len(), 3);
+
+        let by_id: HashMap<&str, &ClaudeSession> = sessions
+            .iter()
+            .map(|s| (s.session_id.as_str(), s))
+            .collect();
+
+        assert_eq!(by_id["sess-index"].display_session_name(), "Index Custom Name");
+        assert_eq!(by_id["sess-index"].git_branch.as_deref(), Some("dev"));
+        assert_eq!(
+            by_id["sess-renamed"].display_session_name(),
+            "Latest Renamed Title"
+        );
+        assert_eq!(
+            by_id["sess-slug"].display_session_name(),
+            "clever-bouncing-otter"
+        );
     }
 }

@@ -52,10 +52,17 @@ fn end_to_end_cli_profiles_hooks_sessions_and_dry_run_launch() {
         json!({
             "type": "user",
             "sessionId": "sess-42",
+            "slug": "bright-velvet-falcon",
             "cwd": "/workspace/IdeaProjects-sample-repo",
             "gitBranch": "main",
             "timestamp": "2026-12-11T07:30:00Z",
             "message": { "role": "user", "content": "Add Rust session tracking" }
+        })
+        .to_string(),
+        json!({
+            "type": "custom-title",
+            "sessionId": "sess-42",
+            "customTitle": "Rust Tracker Migration"
         })
         .to_string(),
         json!({
@@ -86,13 +93,15 @@ fn end_to_end_cli_profiles_hooks_sessions_and_dry_run_launch() {
     let parsed: Vec<Value> = serde_json::from_slice(&sess_out.stdout).unwrap();
     assert_eq!(parsed.len(), 1);
     assert_eq!(parsed[0]["session_id"], "sess-42");
+    assert_eq!(parsed[0]["custom_title"], "Rust Tracker Migration");
+    assert_eq!(parsed[0]["slug"], "bright-velvet-falcon");
     assert_eq!(parsed[0]["profile"], "work");
     assert_eq!(parsed[0]["workspace_name"], "IdeaProjects-sample-repo");
     assert_eq!(parsed[0]["git_branch"], "main");
     assert_eq!(parsed[0]["tokens"]["input_tokens"], 1200);
     assert_eq!(parsed[0]["tokens"]["output_tokens"], 350);
 
-    // Verify table output too
+    // Verify 2-line output shows full workspace path and session name without truncation
     let table_out = bin()
         .env("HOME", home)
         .args(["sessions", "--profile", "work"])
@@ -100,7 +109,8 @@ fn end_to_end_cli_profiles_hooks_sessions_and_dry_run_launch() {
         .unwrap();
     assert!(table_out.status.success());
     let table_text = String::from_utf8_lossy(&table_out.stdout);
-    assert!(table_text.contains("IdeaProjects-sample..."));
+    assert!(table_text.contains("~/IdeaProjects/sample-repo"));
+    assert!(table_text.contains("Rust Tracker Migration"));
     assert!(table_text.contains("Add Rust session tracking"));
 
     // 4. Verify `ai-docker launch claude-auto --resume sess-42 --ssh --dry-run`
