@@ -1,5 +1,6 @@
 use crate::config::ProfileStore;
 use crate::hooks::{load_hook_statuses, HookStatus};
+use crate::sessions::cache::{FileFingerprint, SessionCache};
 use crate::sessions::{
     collapse_whitespace, extract_workspace_name, file_mtime_utc, push_turn, truncate_chars,
     AiSession, SessionState, SessionTool, SessionTurn, StateSource, TokenUsage,
@@ -32,17 +33,18 @@ pub struct ParsedTranscript {
 }
 
 #[derive(Debug, Clone, Default)]
-struct IndexEntryMeta {
-    custom_title: Option<String>,
-    summary: Option<String>,
-    git_branch: Option<String>,
-    project_path: Option<String>,
+pub(crate) struct IndexEntryMeta {
+    pub(crate) custom_title: Option<String>,
+    pub(crate) summary: Option<String>,
+    pub(crate) git_branch: Option<String>,
+    pub(crate) project_path: Option<String>,
 }
 
 pub fn scan_profile(
     store: &ProfileStore,
     profile: &str,
     known_workspaces: &HashMap<String, PathBuf>,
+    cache: &mut SessionCache,
 ) -> Vec<AiSession> {
     let mut sessions = Vec::new();
     let paths = store.profile_paths(profile);
@@ -62,7 +64,7 @@ pub fn scan_profile(
                 continue;
             }
             let encoded_dir = proj_entry.file_name().to_string_lossy().into_owned();
-            let index_meta = load_sessions_index(&proj_path);
+            let index_meta = load_sessions_index_cached(&proj_path, cache);
             let Ok(file_entries) = fs::read_dir(&proj_path) else {
                 continue;
             };
@@ -81,7 +83,7 @@ pub fn scan_profile(
                     }
                 }
 
-                let Ok(parsed) = parse_transcript_file(&path) else {
+                let Some(parsed) = parse_transcript_cached(&path, cache) else {
                     continue;
                 };
                 if parsed.is_sidechain && parsed.message_count == 0 {
@@ -200,10 +202,44 @@ pub fn hook_to_session_state(hook: &HookStatus) -> SessionState {
     }
 }
 
-fn load_sessions_index(project_dir: &Path) -> HashMap<String, IndexEntryMeta> {
-    let mut map = HashMap::new();
+fn parse_transcript_cached(path: &Path, cache: &mut SessionCache) -> Option<ParsedTranscript> {
+    let fp = FileFingerprint::from_path(path)?;
+    if let Some((cached_fp, parsed)) = cache.claude_transcripts.get(path) {
+        if *cached_fp == fp {
+            let cloned = parsed.clone();
+            cache.record_hit();
+            return Some(cloned);
+        }
+    }
+    cache.record_miss();
+    let parsed = parse_transcript_file(path).ok()?;
+    cache
+        .claude_transcripts
+        .insert(path.to_path_buf(), (fp, parsed.clone()));
+    Some(parsed)
+}
+
+fn load_sessions_index_cached(
+    project_dir: &Path,
+    cache: &mut SessionCache,
+) -> HashMap<String, IndexEntryMeta> {
     let index_path = project_dir.join("sessions-index.json");
-    let Ok(content) = fs::read_to_string(&index_path) else {
+    let Some(fp) = FileFingerprint::from_path(&index_path) else {
+        return HashMap::new();
+    };
+    if let Some((cached_fp, meta)) = cache.claude_indices.get(&index_path) {
+        if *cached_fp == fp {
+            return meta.clone();
+        }
+    }
+    let meta = load_sessions_index(&index_path);
+    cache.claude_indices.insert(index_path, (fp, meta.clone()));
+    meta
+}
+
+fn load_sessions_index(index_path: &Path) -> HashMap<String, IndexEntryMeta> {
+    let mut map = HashMap::new();
+    let Ok(content) = fs::read_to_string(index_path) else {
         return map;
     };
     let Ok(val) = serde_json::from_str::<Value>(&content) else {

@@ -1,7 +1,10 @@
 pub mod antigravity;
+pub mod cache;
 pub mod claude;
 pub mod codex;
 pub mod opencode;
+
+pub use cache::SessionCache;
 
 use crate::config::ProfileStore;
 use crate::docker::{RunningContainer, Tool};
@@ -280,6 +283,23 @@ pub fn scan_all_sessions(
     tool_filter: Option<SessionTool>,
     running_containers: &[RunningContainer],
 ) -> Vec<AiSession> {
+    let mut cache = SessionCache::new();
+    scan_all_sessions_cached(
+        store,
+        profile_filter,
+        tool_filter,
+        running_containers,
+        &mut cache,
+    )
+}
+
+pub fn scan_all_sessions_cached(
+    store: &ProfileStore,
+    profile_filter: Option<&str>,
+    tool_filter: Option<SessionTool>,
+    running_containers: &[RunningContainer],
+    cache: &mut SessionCache,
+) -> Vec<AiSession> {
     let known_workspaces = store.known_workspace_map();
     let profiles: Vec<String> = match profile_filter {
         Some(p) => vec![p.to_string()],
@@ -290,16 +310,21 @@ pub fn scan_all_sessions(
 
     for profile in &profiles {
         if tool_filter.is_none() || tool_filter == Some(SessionTool::Claude) {
-            sessions.extend(claude::scan_profile(store, profile, &known_workspaces));
+            sessions.extend(claude::scan_profile(store, profile, &known_workspaces, cache));
         }
         if tool_filter.is_none() || tool_filter == Some(SessionTool::Codex) {
-            sessions.extend(codex::scan_profile(store, profile, &known_workspaces));
+            sessions.extend(codex::scan_profile(store, profile, &known_workspaces, cache));
         }
         if tool_filter.is_none() || tool_filter == Some(SessionTool::OpenCode) {
-            sessions.extend(opencode::scan_profile(store, profile, &known_workspaces));
+            sessions.extend(opencode::scan_profile(store, profile, &known_workspaces, cache));
         }
         if tool_filter.is_none() || tool_filter == Some(SessionTool::Antigravity) {
-            sessions.extend(antigravity::scan_profile(store, profile, &known_workspaces));
+            sessions.extend(antigravity::scan_profile(
+                store,
+                profile,
+                &known_workspaces,
+                cache,
+            ));
         }
     }
 

@@ -456,16 +456,19 @@ fn render_sessions_tab(frame: &mut Frame, app: &App, area: Rect) {
             .wrap(Wrap { trim: true });
         frame.render_widget(turns_panel, inspector_cols[1]);
     } else {
-        let empty = Paragraph::new(
+        let empty_text = if !app.initial_load_done {
+            "Loading AI sessions and running Docker containers..."
+        } else {
             "No AI sessions found matching these filters.\n\
-             Launch a tool from Tab 1, or press 'f' / 't' to cycle filters.",
-        )
-        .style(Style::default().fg(Color::DarkGray))
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" Session Details "),
-        );
+             Launch a tool from Tab 1, or press 'f' / 't' to cycle filters."
+        };
+        let empty = Paragraph::new(empty_text)
+            .style(Style::default().fg(Color::DarkGray))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Session Details "),
+            );
         frame.render_widget(empty, rows[1]);
     }
 }
@@ -585,11 +588,26 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     };
 
     let status_line = match &app.status_message {
-        Some(msg) => Line::from(Span::styled(msg.clone(), Style::default().fg(Color::Yellow))),
-        None => Line::from(Span::styled(
-            "Auto-refreshing every 1.5s",
-            Style::default().fg(Color::DarkGray),
-        )),
+        Some(msg) => {
+            if app.is_refreshing {
+                Line::from(vec![
+                    Span::styled(msg.clone(), Style::default().fg(Color::Yellow)),
+                    Span::styled("  (refreshing...)", Style::default().fg(Color::DarkGray)),
+                ])
+            } else {
+                Line::from(Span::styled(msg.clone(), Style::default().fg(Color::Yellow)))
+            }
+        }
+        None => {
+            let text = if !app.initial_load_done {
+                "Loading sessions & containers in background..."
+            } else if app.is_refreshing {
+                "Auto-refreshing in background (1.5s) · syncing..."
+            } else {
+                "Auto-refreshing in background (1.5s)"
+            };
+            Line::from(Span::styled(text, Style::default().fg(Color::DarkGray)))
+        }
     };
 
     let footer = Paragraph::new(vec![

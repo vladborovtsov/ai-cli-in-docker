@@ -1,12 +1,12 @@
 pub mod views;
+pub mod worker;
 
 use crate::config::{resolve_path, ProfileStore, RecentProject};
 use crate::docker::{
-    attach_container_tmux, check_image_statuses, launch_tool, list_running_containers,
-    stop_container, ImageStatuses, LaunchOptions, RunningContainer, Tool,
+    attach_container_tmux, launch_tool, ImageStatuses, LaunchOptions, RunningContainer, Tool,
 };
 use crate::hooks::{hooks_installed, install_hooks, uninstall_hooks};
-use crate::sessions::{scan_all_sessions, AiSession, SessionTool, StateSource};
+use crate::sessions::{AiSession, SessionTool, StateSource};
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::execute;
@@ -17,9 +17,10 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use std::io;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use worker::{RefreshWorker, WorkerEvent};
 
-const REFRESH_INTERVAL: Duration = Duration::from_millis(1500);
+const UI_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -99,12 +100,16 @@ pub struct LaunchItem {
     pub action: LaunchAction,
 }
 
-enum ForegroundCommand {
+enum UiEffect {
     Launch(LaunchOptions),
     Attach {
         container_id: String,
         tmux_session: Option<String>,
     },
+    TriggerRefresh {
+        include_images: bool,
+    },
+    StopContainer(String),
 }
 
 pub struct App {
@@ -128,10 +133,12 @@ pub struct App {
     pub profiles: Vec<String>,
     pub ssh_enabled: bool,
     pub active_profile_hooks_installed: bool,
+    pub last_tool: Option<Tool>,
 
+    pub initial_load_done: bool,
+    pub is_refreshing: bool,
     pub status_message: Option<String>,
     pub creating_profile_input: Option<String>,
-    pub last_refresh: Instant,
     pub should_quit: bool,
 }
 
@@ -158,28 +165,60 @@ impl App {
             profiles: Vec::new(),
             ssh_enabled: false,
             active_profile_hooks_installed: false,
+            last_tool: None,
+            initial_load_done: false,
+            is_refreshing: true,
             status_message: None,
             creating_profile_input: None,
-            last_refresh: Instant::now() - REFRESH_INTERVAL,
             should_quit: false,
         };
-        app.refresh_all(true);
+        app.refresh_local_config();
         app
     }
 
-    pub fn refresh_all(&mut self, include_images: bool) {
-        self.running_containers = list_running_containers();
-        self.all_sessions = scan_all_sessions(&self.store, None, None, &self.running_containers);
-        if include_images {
-            self.image_statuses = check_image_statuses();
-        }
+    /// Fast (<1ms) synchronous refresh of tiny local config files only — never runs Docker or parses transcripts.
+    pub fn refresh_local_config(&mut self) {
         self.profiles = self.store.list_profiles();
         self.recents = self.store.list_recents(&self.active_profile);
         self.ssh_enabled = self.store.should_mount_ssh_agent(&self.active_workspace);
+        self.last_tool = self
+            .store
+            .get_project_last_tool(&self.active_workspace)
+            .and_then(|id| Tool::from_id(&id));
         let claude_dir = self.store.profile_paths(&self.active_profile).claude_config;
         self.active_profile_hooks_installed = hooks_installed(&claude_dir);
         self.clamp_selections();
-        self.last_refresh = Instant::now();
+    }
+
+    /// Applies an async background snapshot while preserving the currently highlighted session by `(tool, session_id)`.
+    pub fn apply_snapshot(
+        &mut self,
+        running_containers: Vec<RunningContainer>,
+        all_sessions: Vec<AiSession>,
+        image_statuses: Option<ImageStatuses>,
+    ) {
+        let prev_selected_key: Option<(SessionTool, String)> = self
+            .filtered_sessions()
+            .get(self.sessions_selected)
+            .map(|s| (s.tool, s.session_id.clone()));
+
+        self.running_containers = running_containers;
+        self.all_sessions = all_sessions;
+        if let Some(imgs) = image_statuses {
+            self.image_statuses = imgs;
+        }
+        self.initial_load_done = true;
+
+        if let Some((prev_tool, prev_id)) = prev_selected_key {
+            let filtered = self.filtered_sessions();
+            if let Some(new_idx) = filtered
+                .iter()
+                .position(|s| s.tool == prev_tool && s.session_id == prev_id)
+            {
+                self.sessions_selected = new_idx;
+            }
+        }
+        self.clamp_selections();
     }
 
     pub fn filtered_sessions(&self) -> Vec<&AiSession> {
@@ -206,13 +245,11 @@ impl App {
 
     pub fn launch_items(&self) -> Vec<LaunchItem> {
         let mut items = Vec::new();
-        if let Some(last_id) = self.store.get_project_last_tool(&self.active_workspace) {
-            if let Some(tool) = Tool::from_id(&last_id) {
-                items.push(LaunchItem {
-                    label: format!("Launch Last Used ({})", tool.display_name()),
-                    action: LaunchAction::Launch(tool),
-                });
-            }
+        if let Some(tool) = self.last_tool {
+            items.push(LaunchItem {
+                label: format!("Launch Last Used ({})", tool.display_name()),
+                action: LaunchAction::Launch(tool),
+            });
         }
         items.push(LaunchItem {
             label: "Launch Claude Code (Standard)".into(),
@@ -315,10 +352,10 @@ impl App {
                 }
             }
         }
-        self.refresh_all(false);
+        self.refresh_local_config();
     }
 
-    fn handle_key(&mut self, key: KeyEvent) -> Option<ForegroundCommand> {
+    fn handle_key(&mut self, key: KeyEvent) -> Option<UiEffect> {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.should_quit = true;
             return None;
@@ -343,7 +380,10 @@ impl App {
                                 self.active_profile = name.clone();
                                 self.status_message =
                                     Some(format!("Created and activated profile '{name}'."));
-                                self.refresh_all(false);
+                                self.refresh_local_config();
+                                return Some(UiEffect::TriggerRefresh {
+                                    include_images: false,
+                                });
                             }
                             Err(e) => {
                                 self.status_message = Some(format!("Error: {e}"));
@@ -393,9 +433,11 @@ impl App {
                 return None;
             }
             KeyCode::Char('r') => {
-                self.refresh_all(true);
-                self.status_message = Some("Refreshed containers, images, and AI sessions.".into());
-                return None;
+                self.refresh_local_config();
+                self.status_message = Some("Refreshing containers, images, and AI sessions...".into());
+                return Some(UiEffect::TriggerRefresh {
+                    include_images: true,
+                });
             }
             _ => {}
         }
@@ -407,7 +449,7 @@ impl App {
         }
     }
 
-    fn handle_launch_key(&mut self, key: KeyEvent) -> Option<ForegroundCommand> {
+    fn handle_launch_key(&mut self, key: KeyEvent) -> Option<UiEffect> {
         let items = self.launch_items();
         let len = items.len();
         match key.code {
@@ -440,12 +482,15 @@ impl App {
             KeyCode::Char('h') => {
                 let prof = self.active_profile.clone();
                 self.toggle_hooks_for_profile(&prof);
+                return Some(UiEffect::TriggerRefresh {
+                    include_images: false,
+                });
             }
             KeyCode::Enter => {
                 if let Some(item) = items.get(self.launch_selected) {
                     match &item.action {
                         LaunchAction::Launch(tool) => {
-                            return Some(ForegroundCommand::Launch(LaunchOptions {
+                            return Some(UiEffect::Launch(LaunchOptions {
                                 tool: *tool,
                                 workspace: self.active_workspace.clone(),
                                 profile: self.active_profile.clone(),
@@ -467,6 +512,9 @@ impl App {
                         LaunchAction::ToggleHooks => {
                             let prof = self.active_profile.clone();
                             self.toggle_hooks_for_profile(&prof);
+                            return Some(UiEffect::TriggerRefresh {
+                                include_images: false,
+                            });
                         }
                         LaunchAction::OpenSessions => {
                             self.tab = Tab::Sessions;
@@ -479,7 +527,7 @@ impl App {
         None
     }
 
-    fn handle_sessions_key(&mut self, key: KeyEvent) -> Option<ForegroundCommand> {
+    fn handle_sessions_key(&mut self, key: KeyEvent) -> Option<UiEffect> {
         let len = self.filtered_sessions().len();
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
@@ -499,8 +547,7 @@ impl App {
             KeyCode::Char('f') => {
                 self.session_filter = self.session_filter.next();
                 self.sessions_selected = 0;
-                self.status_message =
-                    Some(format!("Filter: {}", self.session_filter.label()));
+                self.status_message = Some(format!("Filter: {}", self.session_filter.label()));
             }
             KeyCode::Char('t') => {
                 self.tool_filter = SessionTool::cycle_filter(self.tool_filter);
@@ -517,6 +564,9 @@ impl App {
                     .map(|s| s.profile.clone())
                     .unwrap_or_else(|| self.active_profile.clone());
                 self.toggle_hooks_for_profile(&target_profile);
+                return Some(UiEffect::TriggerRefresh {
+                    include_images: false,
+                });
             }
             KeyCode::Char('a') => {
                 let selected = self
@@ -526,7 +576,7 @@ impl App {
                     .cloned();
                 if let Some(sess) = selected {
                     if let Some(container) = sess.live_container {
-                        return Some(ForegroundCommand::Attach {
+                        return Some(UiEffect::Attach {
                             container_id: container.id,
                             tmux_session: None,
                         });
@@ -546,16 +596,9 @@ impl App {
                     .cloned();
                 if let Some(sess) = selected {
                     if let Some(container) = sess.live_container {
-                        match stop_container(&container.id) {
-                            Ok(()) => {
-                                self.status_message =
-                                    Some(format!("Stopped container {}", container.id));
-                                self.refresh_all(false);
-                            }
-                            Err(e) => {
-                                self.status_message = Some(format!("Failed to stop: {e}"));
-                            }
-                        }
+                        self.status_message =
+                            Some(format!("Stopping container {}...", container.id));
+                        return Some(UiEffect::StopContainer(container.id));
                     } else {
                         self.status_message = Some("Selected session is not running.".into());
                     }
@@ -568,10 +611,9 @@ impl App {
                     .cloned()
                     .cloned();
                 if let Some(sess) = selected {
-                    // For a synthesized live container without a recorded session ID, attach directly.
                     if sess.state_source == StateSource::Container && key.code == KeyCode::Enter {
                         if let Some(container) = sess.live_container {
-                            return Some(ForegroundCommand::Attach {
+                            return Some(UiEffect::Attach {
                                 container_id: container.id,
                                 tmux_session: None,
                             });
@@ -619,7 +661,7 @@ impl App {
                     } else {
                         Some(sess.session_id)
                     };
-                    return Some(ForegroundCommand::Launch(LaunchOptions {
+                    return Some(UiEffect::Launch(LaunchOptions {
                         tool,
                         workspace: ws,
                         profile: sess.profile,
@@ -633,7 +675,7 @@ impl App {
         None
     }
 
-    fn handle_workspaces_key(&mut self, key: KeyEvent) -> Option<ForegroundCommand> {
+    fn handle_workspaces_key(&mut self, key: KeyEvent) -> Option<UiEffect> {
         match key.code {
             KeyCode::Left | KeyCode::Char('h') => {
                 self.workspace_pane = WorkspacePane::Recents;
@@ -695,7 +737,7 @@ impl App {
                             self.store.format_display_path(&proj.path),
                             proj.profile
                         ));
-                        self.refresh_all(false);
+                        self.refresh_local_config();
                     }
                 }
                 WorkspacePane::Profiles => {
@@ -708,7 +750,7 @@ impl App {
                                 self.active_profile = prof.clone();
                                 self.status_message =
                                     Some(format!("Switched active profile to '{prof}'."));
-                                self.refresh_all(false);
+                                self.refresh_local_config();
                             }
                             Err(e) => {
                                 self.status_message = Some(format!("Error: {e}"));
@@ -730,8 +772,10 @@ pub fn run_tui(store: ProfileStore, workspace: PathBuf, initial_tab: Tab) -> Res
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let mut app = App::new(store, workspace, initial_tab);
-    let result = run_loop(&mut terminal, &mut app);
+    let mut app = App::new(store.clone(), workspace, initial_tab);
+    let worker = RefreshWorker::spawn(store);
+    let result = run_loop(&mut terminal, &mut app, &worker);
+    worker.shutdown();
 
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
@@ -743,47 +787,153 @@ pub fn run_tui(store: ProfileStore, workspace: PathBuf, initial_tab: Tab) -> Res
 fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
+    worker: &RefreshWorker,
 ) -> Result<()> {
     while !app.should_quit {
-        if app.last_refresh.elapsed() >= REFRESH_INTERVAL {
-            app.refresh_all(false);
+        // Drain any completed background worker events without blocking
+        while let Some(ev) = worker.try_recv() {
+            match ev {
+                WorkerEvent::Busy(busy) => {
+                    app.is_refreshing = busy;
+                }
+                WorkerEvent::Snapshot {
+                    running_containers,
+                    all_sessions,
+                    image_statuses,
+                } => {
+                    app.apply_snapshot(running_containers, all_sessions, image_statuses);
+                }
+                WorkerEvent::ActionResult { message } => {
+                    app.status_message = Some(message);
+                }
+            }
         }
 
         terminal.draw(|frame| views::render(frame, app))?;
 
-        if event::poll(Duration::from_millis(200))? {
+        if event::poll(UI_POLL_INTERVAL)? {
             if let Event::Key(key) = event::read()? {
-                if let Some(cmd) = app.handle_key(key) {
-                    // Cleanly leave TUI so Docker owns the interactive TTY
-                    disable_raw_mode()?;
-                    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-                    terminal.show_cursor()?;
-
-                    let exec_res = match cmd {
-                        ForegroundCommand::Launch(opts) => {
-                            launch_tool(&app.store, &opts, false).map(|_| ())
+                if let Some(effect) = app.handle_key(key) {
+                    match effect {
+                        UiEffect::TriggerRefresh { include_images } => {
+                            worker.trigger_refresh(include_images);
                         }
-                        ForegroundCommand::Attach {
+                        UiEffect::StopContainer(cid) => {
+                            worker.stop_container(cid);
+                        }
+                        UiEffect::Launch(opts) => {
+                            worker.set_paused(true);
+                            disable_raw_mode()?;
+                            execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+                            terminal.show_cursor()?;
+
+                            let exec_res = launch_tool(&app.store, &opts, false).map(|_| ());
+
+                            enable_raw_mode()?;
+                            execute!(terminal.backend_mut(), EnterAlternateScreen)?;
+                            terminal.clear()?;
+
+                            if let Err(e) = exec_res {
+                                app.status_message = Some(format!("Docker command failed: {e}"));
+                            } else {
+                                app.status_message =
+                                    Some("Returned from container session.".into());
+                            }
+                            app.refresh_local_config();
+                            worker.set_paused(false);
+                            worker.trigger_refresh(true);
+                        }
+                        UiEffect::Attach {
                             container_id,
                             tmux_session,
-                        } => attach_container_tmux(&container_id, tmux_session.as_deref())
-                            .map(|_| ()),
-                    };
+                        } => {
+                            worker.set_paused(true);
+                            disable_raw_mode()?;
+                            execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+                            terminal.show_cursor()?;
 
-                    // Restore TUI
-                    enable_raw_mode()?;
-                    execute!(terminal.backend_mut(), EnterAlternateScreen)?;
-                    terminal.clear()?;
+                            let exec_res =
+                                attach_container_tmux(&container_id, tmux_session.as_deref())
+                                    .map(|_| ());
 
-                    if let Err(e) = exec_res {
-                        app.status_message = Some(format!("Docker command failed: {e}"));
-                    } else {
-                        app.status_message = Some("Returned from container session.".into());
+                            enable_raw_mode()?;
+                            execute!(terminal.backend_mut(), EnterAlternateScreen)?;
+                            terminal.clear()?;
+
+                            if let Err(e) = exec_res {
+                                app.status_message = Some(format!("Docker command failed: {e}"));
+                            } else {
+                                app.status_message =
+                                    Some("Detached from container session.".into());
+                            }
+                            app.refresh_local_config();
+                            worker.set_paused(false);
+                            worker.trigger_refresh(false);
+                        }
                     }
-                    app.refresh_all(true);
                 }
             }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sessions::{SessionState, TokenUsage};
+    use tempfile::TempDir;
+
+    fn dummy_session(tool: SessionTool, id: &str) -> AiSession {
+        AiSession {
+            tool,
+            session_id: id.to_string(),
+            custom_title: None,
+            slug: None,
+            profile: "default".to_string(),
+            project_dir_encoded: String::new(),
+            container_cwd: Some("/workspace/app".to_string()),
+            workspace_name: "app".to_string(),
+            host_workspace: None,
+            git_branch: None,
+            summary: None,
+            first_prompt: Some(format!("Prompt for {id}")),
+            last_prompt: None,
+            message_count: 1,
+            tokens: TokenUsage::default(),
+            started_at: None,
+            updated_at: None,
+            state: SessionState::Idle,
+            state_source: StateSource::Transcript,
+            live_container: None,
+            recent_turns: Vec::new(),
+            transcript_path: None,
+        }
+    }
+
+    #[test]
+    fn apply_snapshot_preserves_selected_session_when_order_shifts() {
+        let tmp = TempDir::new().unwrap();
+        let store = ProfileStore::with_home(tmp.path().to_path_buf());
+        let mut app = App::new(store, tmp.path().to_path_buf(), Tab::Sessions);
+
+        let initial = vec![
+            dummy_session(SessionTool::Claude, "s1"),
+            dummy_session(SessionTool::Codex, "s2"),
+        ];
+        app.apply_snapshot(Vec::new(), initial, None);
+        app.sessions_selected = 1; // User highlighted Codex "s2"
+
+        // New live session arrives at index 0, shifting "s2" to index 2
+        let updated = vec![
+            dummy_session(SessionTool::OpenCode, "s0-new"),
+            dummy_session(SessionTool::Claude, "s1"),
+            dummy_session(SessionTool::Codex, "s2"),
+        ];
+        app.apply_snapshot(Vec::new(), updated, None);
+
+        assert_eq!(app.sessions_selected, 2);
+        let filtered = app.filtered_sessions();
+        assert_eq!(filtered[app.sessions_selected].session_id, "s2");
+    }
 }

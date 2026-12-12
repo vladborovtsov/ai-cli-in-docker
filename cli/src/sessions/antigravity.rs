@@ -1,4 +1,5 @@
 use crate::config::ProfileStore;
+use crate::sessions::cache::{FileFingerprint, SessionCache};
 use crate::sessions::{
     collapse_whitespace, extract_workspace_name, file_mtime_utc, push_turn, truncate_chars,
     AiSession, SessionState, SessionTool, SessionTurn, StateSource, TokenUsage,
@@ -15,6 +16,7 @@ pub fn scan_profile(
     store: &ProfileStore,
     profile: &str,
     known_workspaces: &HashMap<String, PathBuf>,
+    cache: &mut SessionCache,
 ) -> Vec<AiSession> {
     let mut sessions = Vec::new();
     let paths = store.profile_paths(profile);
@@ -61,6 +63,22 @@ pub fn scan_profile(
             }
 
             let mapped_cwd = conv_workspace_map.get(&conv_id).cloned();
+            let Some(fp) = FileFingerprint::from_path(&transcript_path) else {
+                continue;
+            };
+            if let Some((cached_fp, cached)) = cache.antigravity_transcripts.get(&transcript_path) {
+                if *cached_fp == fp {
+                    let mut s = cached.clone();
+                    if s.host_workspace.is_none() {
+                        s.host_workspace = known_workspaces.get(&s.workspace_name).cloned();
+                    }
+                    cache.record_hit();
+                    sessions.push(s);
+                    continue;
+                }
+            }
+
+            cache.record_miss();
             let Ok(mut session) = parse_transcript_file(
                 &transcript_path,
                 &conv_id,
@@ -73,6 +91,9 @@ pub fn scan_profile(
             if session.updated_at.is_none() {
                 session.updated_at = file_mtime_utc(&transcript_path);
             }
+            cache
+                .antigravity_transcripts
+                .insert(transcript_path, (fp, session.clone()));
             sessions.push(session);
         }
     }

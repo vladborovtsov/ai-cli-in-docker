@@ -1,4 +1,5 @@
 use crate::config::ProfileStore;
+use crate::sessions::cache::{DbFingerprint, FileFingerprint, SessionCache};
 use crate::sessions::{
     collapse_whitespace, extract_workspace_name, file_mtime_utc, push_turn, truncate_chars,
     AiSession, SessionState, SessionTool, SessionTurn, StateSource, TokenUsage,
@@ -15,6 +16,7 @@ pub fn scan_profile(
     store: &ProfileStore,
     profile: &str,
     known_workspaces: &HashMap<String, PathBuf>,
+    cache: &mut SessionCache,
 ) -> Vec<AiSession> {
     let paths = store.profile_paths(profile);
     let share_dir = paths.opencode_local.join("share").join("opencode");
@@ -24,15 +26,31 @@ pub fn scan_profile(
 
     let db_path = share_dir.join("opencode.db");
     if db_path.is_file() {
-        if let Some(sessions) = scan_sqlite_db(&db_path, profile, known_workspaces) {
-            return sessions;
+        if let Some(fp) = DbFingerprint::from_db_path(&db_path) {
+            if let Some((cached_fp, cached)) = cache.opencode_dbs.get(&db_path) {
+                if *cached_fp == fp {
+                    let mut list = cached.clone();
+                    for s in &mut list {
+                        if s.host_workspace.is_none() {
+                            s.host_workspace = known_workspaces.get(&s.workspace_name).cloned();
+                        }
+                    }
+                    cache.record_hit();
+                    return list;
+                }
+            }
+            cache.record_miss();
+            if let Some(sessions) = scan_sqlite_db(&db_path, profile, known_workspaces) {
+                cache.opencode_dbs.insert(db_path, (fp, sessions.clone()));
+                return sessions;
+            }
         }
     }
 
     // Fallback for older OpenCode versions that used loose JSON files under storage/session/
     let legacy_dir = share_dir.join("storage").join("session");
     if legacy_dir.is_dir() {
-        return scan_legacy_json(&legacy_dir, profile, known_workspaces);
+        return scan_legacy_json(&legacy_dir, profile, known_workspaces, cache);
     }
 
     Vec::new()
@@ -365,12 +383,28 @@ fn scan_legacy_json(
     dir: &Path,
     profile: &str,
     known_workspaces: &HashMap<String, PathBuf>,
+    cache: &mut SessionCache,
 ) -> Vec<AiSession> {
     let mut files = Vec::new();
     collect_json_files(dir, &mut files, 0);
     let mut sessions = Vec::new();
 
     for path in files {
+        let Some(fp) = FileFingerprint::from_path(&path) else {
+            continue;
+        };
+        if let Some((cached_fp, cached)) = cache.opencode_legacy.get(&path) {
+            if *cached_fp == fp {
+                let mut s = cached.clone();
+                if s.host_workspace.is_none() {
+                    s.host_workspace = known_workspaces.get(&s.workspace_name).cloned();
+                }
+                cache.record_hit();
+                sessions.push(s);
+                continue;
+            }
+        }
+        cache.record_miss();
         let Ok(content) = fs::read_to_string(&path) else {
             continue;
         };
@@ -411,7 +445,7 @@ fn scan_legacy_json(
         let workspace_name = extract_workspace_name(directory.as_deref(), "");
         let host_workspace = known_workspaces.get(&workspace_name).cloned();
 
-        sessions.push(AiSession {
+        let sess = AiSession {
             tool: SessionTool::OpenCode,
             session_id: id.to_string(),
             custom_title: title.clone(),
@@ -433,8 +467,10 @@ fn scan_legacy_json(
             state_source: StateSource::Transcript,
             live_container: None,
             recent_turns: Vec::new(),
-            transcript_path: Some(path),
-        });
+            transcript_path: Some(path.clone()),
+        };
+        cache.opencode_legacy.insert(path, (fp, sess.clone()));
+        sessions.push(sess);
     }
 
     sessions
