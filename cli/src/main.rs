@@ -1,0 +1,416 @@
+mod claude_sessions;
+mod config;
+mod docker;
+mod hooks;
+mod tui;
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+use claude_sessions::{format_relative_time, scan_all_sessions, StateSource};
+use config::{resolve_path, ProfileStore};
+use docker::{
+    attach_container_tmux, build_image, docker_available, launch_tool, list_running_containers,
+    LaunchOptions, Tool,
+};
+use hooks::{hooks_installed, install_hooks, uninstall_hooks};
+use std::env;
+use std::path::PathBuf;
+use tui::{run_tui, Tab};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "ai-docker",
+    version,
+    about = "Cross-platform CLI & TUI for AI CLI containers with external Claude Code session tracking"
+)]
+struct Cli {
+    /// Override active workspace directory
+    #[arg(short, long, global = true)]
+    workspace: Option<PathBuf>,
+
+    /// Initial TUI tab when invoked without a subcommand
+    #[arg(long, value_enum, default_value_t = CliTab::Launch)]
+    tab: CliTab,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum CliTab {
+    Launch,
+    Sessions,
+    Workspaces,
+}
+
+impl From<CliTab> for Tab {
+    fn from(t: CliTab) -> Self {
+        match t {
+            CliTab::Launch => Tab::Launch,
+            CliTab::Sessions => Tab::Sessions,
+            CliTab::Workspaces => Tab::Workspaces,
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// List and inspect tracked Claude Code sessions across profiles and workspaces
+    Sessions {
+        /// Restrict to a specific profile
+        #[arg(short, long)]
+        profile: Option<String>,
+
+        /// Show only sessions with a live running Docker container
+        #[arg(long)]
+        live: bool,
+
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+
+        /// Maximum number of sessions to show
+        #[arg(short = 'n', long, default_value_t = 30)]
+        limit: usize,
+    },
+
+    /// Launch an AI CLI container (claude, claude-auto, claude-dangerous, antigravity, codex, opencode)
+    Launch {
+        /// Tool to launch
+        tool: String,
+
+        /// Override profile name
+        #[arg(short, long)]
+        profile: Option<String>,
+
+        /// Resume a specific Claude session ID (passes `claude --resume <id>`)
+        #[arg(short, long)]
+        resume: Option<String>,
+
+        /// Force enable SSH agent forwarding for this launch
+        #[arg(long, conflicts_with = "no_ssh")]
+        ssh: bool,
+
+        /// Force disable SSH agent forwarding for this launch
+        #[arg(long, conflicts_with = "ssh")]
+        no_ssh: bool,
+
+        /// Print the docker run command without executing it
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Attach to a running AI container's tmux session (by container ID/name or Claude session ID)
+    Attach {
+        /// Container ID prefix, container name, or Claude session ID prefix
+        target: String,
+    },
+
+    /// Manage Claude Code lifecycle hooks for real-time permission & tool tracking
+    Hooks {
+        #[command(subcommand)]
+        action: HookAction,
+    },
+
+    /// List profiles or switch the active profile
+    Profiles {
+        /// Profile name to activate (creates it if new)
+        name: Option<String>,
+    },
+
+    /// Build a Docker image from the repository Dockerfiles
+    Build {
+        /// Tool image to build (claude, antigravity, codex, opencode)
+        tool: String,
+
+        /// Pass --no-cache to docker build
+        #[arg(long)]
+        no_cache: bool,
+
+        /// Path to repository containing Dockerfile.<tool>
+        #[arg(long)]
+        repo_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum HookAction {
+    /// Install tracking hooks into Claude's settings.json (preserves existing user hooks)
+    Install {
+        #[arg(short, long)]
+        profile: Option<String>,
+        /// Install for all profiles
+        #[arg(long)]
+        all: bool,
+    },
+    /// Remove ai-docker tracking hooks from Claude's settings.json
+    Uninstall {
+        #[arg(short, long)]
+        profile: Option<String>,
+        /// Uninstall for all profiles
+        #[arg(long)]
+        all: bool,
+    },
+    /// Show hook installation status across profiles
+    Status,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let store = ProfileStore::from_env()?;
+    let workspace = match cli.workspace {
+        Some(p) => resolve_path(&p),
+        None => env::current_dir().context("Failed to determine current directory")?,
+    };
+
+    match cli.command {
+        None => run_tui(store, workspace, cli.tab.into()),
+        Some(Commands::Sessions {
+            profile,
+            live,
+            json,
+            limit,
+        }) => cmd_sessions(&store, profile.as_deref(), live, json, limit),
+        Some(Commands::Launch {
+            tool,
+            profile,
+            resume,
+            ssh,
+            no_ssh,
+            dry_run,
+        }) => cmd_launch(&store, &workspace, &tool, profile, resume, ssh, no_ssh, dry_run),
+        Some(Commands::Attach { target }) => cmd_attach(&store, &target),
+        Some(Commands::Hooks { action }) => cmd_hooks(&store, &workspace, action),
+        Some(Commands::Profiles { name }) => cmd_profiles(&store, &workspace, name),
+        Some(Commands::Build {
+            tool,
+            no_cache,
+            repo_dir,
+        }) => cmd_build(&tool, no_cache, repo_dir),
+    }
+}
+
+fn cmd_sessions(
+    store: &ProfileStore,
+    profile_filter: Option<&str>,
+    live_only: bool,
+    as_json: bool,
+    limit: usize,
+) -> Result<()> {
+    let containers = if docker_available() {
+        list_running_containers()
+    } else {
+        Vec::new()
+    };
+    let mut sessions = scan_all_sessions(store, profile_filter, &containers);
+    if live_only {
+        sessions.retain(|s| s.is_live());
+    }
+    sessions.truncate(limit);
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&sessions)?);
+        return Ok(());
+    }
+
+    if sessions.is_empty() {
+        println!("No Claude Code sessions found.");
+        return Ok(());
+    }
+
+    println!(
+        "{:<4} {:<14} {:<10} {:<22} {:<12} {:<8} {:<9} {:<6} {}",
+        "LIVE", "STATE", "PROFILE", "WORKSPACE", "BRANCH", "TOKENS", "UPDATED", "SRC", "SUMMARY"
+    );
+    println!("{}", "-".repeat(110));
+
+    for s in &sessions {
+        let live_mark = if s.is_live() { "●" } else { "○" };
+        let branch = s.git_branch.as_deref().unwrap_or("-");
+        let src = match s.state_source {
+            StateSource::Hook => "hook",
+            StateSource::Transcript => "jsonl",
+        };
+        let ws = truncate(&s.workspace_name, 22);
+        let br = truncate(branch, 12);
+        let summary = truncate(s.title(), 48);
+        println!(
+            "{:<4} {:<14} {:<10} {:<22} {:<12} {:<8} {:<9} {:<6} {}",
+            live_mark,
+            truncate(&s.state.short_label(), 14),
+            truncate(&s.profile, 10),
+            ws,
+            br,
+            s.tokens.format_compact(),
+            format_relative_time(s.updated_at),
+            src,
+            summary
+        );
+    }
+
+    println!(
+        "\nShowing {} session(s). Tip: run `ai-docker --tab sessions` for live interactive tracking.",
+        sessions.len()
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_launch(
+    store: &ProfileStore,
+    workspace: &PathBuf,
+    tool_str: &str,
+    profile_opt: Option<String>,
+    resume: Option<String>,
+    ssh: bool,
+    no_ssh: bool,
+    dry_run: bool,
+) -> Result<()> {
+    let Some(tool) = Tool::from_id(tool_str) else {
+        bail!(
+            "Unknown tool '{tool_str}'. Valid options: claude, claude-auto, claude-dangerous, antigravity, codex, opencode"
+        );
+    };
+
+    let profile = profile_opt.unwrap_or_else(|| store.resolve_active_profile(workspace));
+    let ssh_agent_enabled = if ssh {
+        true
+    } else if no_ssh {
+        false
+    } else {
+        store.should_mount_ssh_agent(workspace)
+    };
+
+    let opts = LaunchOptions {
+        tool,
+        workspace: workspace.clone(),
+        profile,
+        resume_session_id: resume,
+        ssh_agent_enabled,
+    };
+
+    let status = launch_tool(store, &opts, dry_run)?;
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    Ok(())
+}
+
+fn cmd_attach(store: &ProfileStore, target: &str) -> Result<()> {
+    let containers = list_running_containers();
+    if let Some(c) = containers
+        .iter()
+        .find(|c| c.id.starts_with(target) || c.name == target)
+    {
+        let status = attach_container_tmux(&c.id, None)?;
+        if !status.success() {
+            std::process::exit(status.code().unwrap_or(1));
+        }
+        return Ok(());
+    }
+
+    let sessions = scan_all_sessions(store, None, &containers);
+    if let Some(s) = sessions
+        .iter()
+        .find(|s| s.session_id.starts_with(target) && s.live_container.is_some())
+    {
+        let c = s.live_container.as_ref().unwrap();
+        let status = attach_container_tmux(&c.id, None)?;
+        if !status.success() {
+            std::process::exit(status.code().unwrap_or(1));
+        }
+        return Ok(());
+    }
+
+    bail!("No running AI container matches '{target}'.");
+}
+
+fn cmd_hooks(store: &ProfileStore, workspace: &PathBuf, action: HookAction) -> Result<()> {
+    match action {
+        HookAction::Status => {
+            println!("{:<18} {:<14} {}", "PROFILE", "HOOKS", "SETTINGS PATH");
+            println!("{}", "-".repeat(72));
+            for profile in store.list_profiles() {
+                let claude_dir = store.profile_paths(&profile).claude_config;
+                let installed = hooks_installed(&claude_dir);
+                println!(
+                    "{:<18} {:<14} {}",
+                    profile,
+                    if installed { "Installed" } else { "Not Installed" },
+                    claude_dir.join("settings.json").display()
+                );
+            }
+        }
+        HookAction::Install { profile, all } => {
+            let targets = if all {
+                store.list_profiles()
+            } else {
+                vec![profile.unwrap_or_else(|| store.resolve_active_profile(workspace))]
+            };
+            for p in targets {
+                let paths = store.ensure_profile_dirs(&p)?;
+                install_hooks(&paths.claude_config)?;
+                println!(
+                    "Installed Claude tracking hooks for profile '{}' ({}).",
+                    p,
+                    paths.claude_config.join("settings.json").display()
+                );
+            }
+        }
+        HookAction::Uninstall { profile, all } => {
+            let targets = if all {
+                store.list_profiles()
+            } else {
+                vec![profile.unwrap_or_else(|| store.resolve_active_profile(workspace))]
+            };
+            for p in targets {
+                let paths = store.profile_paths(&p);
+                uninstall_hooks(&paths.claude_config)?;
+                println!("Removed ai-docker Claude tracking hooks for profile '{p}'.");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_profiles(store: &ProfileStore, workspace: &PathBuf, name: Option<String>) -> Result<()> {
+    if let Some(target) = name {
+        store.set_active_profile(&target, Some(workspace))?;
+        println!("Activated profile '{target}'.");
+        return Ok(());
+    }
+    let active = store.resolve_active_profile(workspace);
+    println!("Active profile: {active}");
+    println!("Available profiles:");
+    for p in store.list_profiles() {
+        let marker = if p == active { "*" } else { " " };
+        println!(" {marker} {p}");
+    }
+    Ok(())
+}
+
+fn cmd_build(tool_str: &str, no_cache: bool, repo_dir: Option<PathBuf>) -> Result<()> {
+    let Some(tool) = Tool::from_id(tool_str) else {
+        bail!("Unknown tool '{tool_str}'. Valid options: claude, antigravity, codex, opencode");
+    };
+    let dir = match repo_dir {
+        Some(d) => d,
+        None => env::current_dir()?,
+    };
+    let status = build_image(&dir, tool, no_cache)?;
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    Ok(())
+}
+
+fn truncate(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let out: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() && max_chars > 3 {
+        let trimmed: String = out.chars().take(max_chars - 3).collect();
+        format!("{trimmed}...")
+    } else {
+        out
+    }
+}

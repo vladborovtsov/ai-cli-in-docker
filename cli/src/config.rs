@@ -1,0 +1,616 @@
+use anyhow::{bail, Context, Result};
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_PROFILE: &str = "default";
+pub const DEFAULT_MAX_RECENTS: usize = 30;
+
+#[derive(Debug, Clone)]
+pub struct ProfilePaths {
+    pub codex_config: PathBuf,
+    pub antigravity_config: PathBuf,
+    pub claude_config: PathBuf,
+    pub opencode_dir: PathBuf,
+    pub opencode_local: PathBuf,
+    pub opencode_config: PathBuf,
+    pub gh_config: PathBuf,
+    pub recents_file: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecentProject {
+    pub path: PathBuf,
+    pub profile: String,
+    pub last_used: u64,
+    pub last_tool: Option<String>,
+    pub ssh_agent_enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProfileStore {
+    pub home_dir: PathBuf,
+    pub env_profile_override: Option<String>,
+    pub env_ssh_override: Option<bool>,
+    pub max_recents: usize,
+}
+
+impl ProfileStore {
+    pub fn from_env() -> Result<Self> {
+        let home_dir = dirs::home_dir()
+            .or_else(|| env::var_os("HOME").map(PathBuf::from))
+            .or_else(|| env::var_os("USERPROFILE").map(PathBuf::from))
+            .context("Could not determine home directory")?;
+
+        let env_profile_override = env::var("AI_DOCKER_PROFILE")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+
+        let env_ssh_override = env::var("AI_DOCKER_ENABLE_SSH_AGENT")
+            .ok()
+            .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" => Some(true),
+                "0" | "false" | "no" => Some(false),
+                _ => None,
+            });
+
+        let max_recents = env::var("AI_DOCKER_MAX_RECENTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_MAX_RECENTS);
+
+        Ok(Self {
+            home_dir,
+            env_profile_override,
+            env_ssh_override,
+            max_recents,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn with_home(home_dir: PathBuf) -> Self {
+        Self {
+            home_dir,
+            env_profile_override: None,
+            env_ssh_override: None,
+            max_recents: DEFAULT_MAX_RECENTS,
+        }
+    }
+
+    pub fn profiles_root(&self) -> PathBuf {
+        self.home_dir.join(".ai-docker-profiles")
+    }
+
+    pub fn active_profile_file(&self) -> PathBuf {
+        self.home_dir.join(".ai-docker-active-profile")
+    }
+
+    pub fn project_profiles_file(&self) -> PathBuf {
+        self.profiles_root().join("project-profiles")
+    }
+
+    pub fn project_last_tool_file(&self) -> PathBuf {
+        self.profiles_root().join("project-last-tool")
+    }
+
+    pub fn project_last_used_file(&self) -> PathBuf {
+        self.profiles_root().join("project-last-used")
+    }
+
+    pub fn project_ssh_settings_file(&self) -> PathBuf {
+        self.profiles_root().join("project-ssh-settings")
+    }
+
+    pub fn profile_paths(&self, profile: &str) -> ProfilePaths {
+        let profile_name = if profile.trim().is_empty() {
+            DEFAULT_PROFILE.to_string()
+        } else {
+            profile.trim().to_string()
+        };
+        let profile_dir = self.profiles_root().join(&profile_name);
+        let opencode_dir = profile_dir.join("opencode-docker");
+        ProfilePaths {
+            codex_config: profile_dir.join("codex-docker-config"),
+            antigravity_config: profile_dir.join("antigravity-cli-docker-config"),
+            claude_config: profile_dir.join("claude-docker-config"),
+            opencode_local: opencode_dir.join("local"),
+            opencode_config: opencode_dir.join("config"),
+            opencode_dir,
+            gh_config: profile_dir.join("gh-docker-config"),
+            recents_file: profile_dir.join("ai-docker-recents"),
+        }
+    }
+
+    pub fn ensure_profile_dirs(&self, profile: &str) -> Result<ProfilePaths> {
+        let paths = self.profile_paths(profile);
+        for dir in [
+            &paths.codex_config,
+            &paths.antigravity_config,
+            &paths.claude_config,
+            &paths.opencode_dir,
+        ] {
+            fs::create_dir_all(dir)
+                .with_context(|| format!("Failed to create config dir {}", dir.display()))?;
+            let env_file = dir.join("docker-env.env");
+            if !env_file.exists() {
+                fs::File::create(&env_file)
+                    .with_context(|| format!("Failed to create {}", env_file.display()))?;
+            }
+        }
+        let claude_json = paths.claude_config.join("claude.json");
+        if !claude_json.exists() {
+            fs::File::create(&claude_json)
+                .with_context(|| format!("Failed to create {}", claude_json.display()))?;
+        }
+        fs::create_dir_all(&paths.gh_config)?;
+        fs::create_dir_all(&paths.opencode_local)?;
+        fs::create_dir_all(&paths.opencode_config)?;
+        Ok(paths)
+    }
+
+    pub fn list_profiles(&self) -> Vec<String> {
+        let mut profiles = vec![DEFAULT_PROFILE.to_string()];
+        let root = self.profiles_root();
+        if let Ok(entries) = fs::read_dir(&root) {
+            let mut extra = Vec::new();
+            for entry in entries.flatten() {
+                if let Ok(ft) = entry.file_type() {
+                    if ft.is_dir() {
+                        if let Some(name) = entry.file_name().to_str() {
+                            if name != DEFAULT_PROFILE && is_valid_profile_name(name) {
+                                extra.push(name.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            extra.sort();
+            profiles.extend(extra);
+        }
+        profiles
+    }
+
+    pub fn resolve_active_profile(&self, workspace: &Path) -> String {
+        if let Some(override_profile) = &self.env_profile_override {
+            return override_profile.clone();
+        }
+        if let Some(mapped) = self.get_project_profile(workspace) {
+            return mapped;
+        }
+        if let Ok(content) = fs::read_to_string(self.active_profile_file()) {
+            let trimmed = content.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        DEFAULT_PROFILE.to_string()
+    }
+
+    pub fn set_active_profile(&self, profile: &str, workspace: Option<&Path>) -> Result<()> {
+        if !is_valid_profile_name(profile) {
+            bail!("Invalid profile name '{profile}'. Only alphanumeric, dashes, and underscores are allowed.");
+        }
+        self.ensure_profile_dirs(profile)?;
+        fs::write(self.active_profile_file(), format!("{profile}\n"))?;
+        if let Some(ws) = workspace {
+            let resolved = resolve_path(ws);
+            if resolved != self.home_dir {
+                self.set_project_profile(&resolved, profile)?;
+                self.update_recents(profile, &resolved)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn get_project_profile(&self, workspace: &Path) -> Option<String> {
+        let resolved = path_to_key(&resolve_path(workspace));
+        read_kv_map(&self.project_profiles_file()).remove(&resolved)
+    }
+
+    pub fn set_project_profile(&self, workspace: &Path, profile: &str) -> Result<()> {
+        let resolved = path_to_key(&resolve_path(workspace));
+        upsert_kv_map(&self.project_profiles_file(), &resolved, profile)
+    }
+
+    pub fn get_project_last_tool(&self, workspace: &Path) -> Option<String> {
+        let resolved = path_to_key(&resolve_path(workspace));
+        read_kv_map(&self.project_last_tool_file()).remove(&resolved)
+    }
+
+    pub fn set_project_last_tool(&self, workspace: &Path, tool_id: &str) -> Result<()> {
+        let resolved = path_to_key(&resolve_path(workspace));
+        upsert_kv_map(&self.project_last_tool_file(), &resolved, tool_id)
+    }
+
+    pub fn set_project_last_used(&self, workspace: &Path, timestamp: u64) -> Result<()> {
+        let resolved = path_to_key(&resolve_path(workspace));
+        upsert_kv_map(
+            &self.project_last_used_file(),
+            &resolved,
+            &timestamp.to_string(),
+        )
+    }
+
+    pub fn get_project_ssh_agent(&self, workspace: &Path) -> bool {
+        let resolved = path_to_key(&resolve_path(workspace));
+        let path = self.project_ssh_settings_file();
+        let Ok(content) = fs::read_to_string(&path) else {
+            return false;
+        };
+        for raw in content.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = line.rsplit_once(":ssh_mount:") {
+                if k == resolved {
+                    return v.trim() == "1";
+                }
+            } else if let Some((k, v)) = line.rsplit_once(':') {
+                if k == resolved {
+                    return v.trim() == "1" || v.trim() == "ssh_mount:1";
+                }
+            }
+        }
+        false
+    }
+
+    pub fn set_project_ssh_agent(&self, workspace: &Path, enabled: bool) -> Result<()> {
+        let resolved = path_to_key(&resolve_path(workspace));
+        let path = self.project_ssh_settings_file();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let val = if enabled { "1" } else { "0" };
+        let mut lines = Vec::new();
+        let mut found = false;
+
+        if let Ok(content) = fs::read_to_string(&path) {
+            for raw in content.lines() {
+                let line = raw.trim_end_matches('\r');
+                if line.is_empty() {
+                    continue;
+                }
+                let key_match = line
+                    .rsplit_once(":ssh_mount:")
+                    .map(|(k, _)| k == resolved)
+                    .or_else(|| line.rsplit_once(':').map(|(k, _)| k == resolved))
+                    .unwrap_or(false);
+                if key_match {
+                    lines.push(format!("{resolved}:ssh_mount:{val}"));
+                    found = true;
+                } else {
+                    lines.push(line.to_string());
+                }
+            }
+        }
+        if !found {
+            lines.push(format!("{resolved}:ssh_mount:{val}"));
+        }
+        write_lines_atomic(&path, &lines)
+    }
+
+    pub fn should_mount_ssh_agent(&self, workspace: &Path) -> bool {
+        if let Some(override_val) = self.env_ssh_override {
+            return override_val;
+        }
+        self.get_project_ssh_agent(workspace)
+    }
+
+    pub fn known_workspace_map(&self) -> HashMap<String, PathBuf> {
+        let mut map = HashMap::new();
+        for profile in self.list_profiles() {
+            let paths = self.profile_paths(&profile);
+            if let Ok(content) = fs::read_to_string(&paths.recents_file) {
+                for line in content.lines() {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        let p = PathBuf::from(trimmed);
+                        let name = self.unique_workspace_name(&p);
+                        map.entry(name).or_insert(p);
+                    }
+                }
+            }
+        }
+        for key in read_kv_map(&self.project_profiles_file()).into_keys() {
+            let p = PathBuf::from(&key);
+            let name = self.unique_workspace_name(&p);
+            map.entry(name).or_insert(p);
+        }
+        map
+    }
+
+    pub fn list_recents(&self, profile: &str) -> Vec<RecentProject> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        let paths = self.profile_paths(profile);
+
+        if let Ok(content) = fs::read_to_string(&paths.recents_file) {
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    let p = PathBuf::from(trimmed);
+                    if p.is_dir() {
+                        candidates.push(resolve_path(&p));
+                    }
+                }
+            }
+        }
+
+        let profile_map = read_kv_map(&self.project_profiles_file());
+        let last_used_map = read_kv_map(&self.project_last_used_file());
+        let last_tool_map = read_kv_map(&self.project_last_tool_file());
+
+        for key in profile_map.keys() {
+            let p = PathBuf::from(key);
+            if p.is_dir() {
+                candidates.push(resolve_path(&p));
+            }
+        }
+
+        let mut seen = HashSet::new();
+        let mut projects = Vec::new();
+        for p in candidates {
+            let key = path_to_key(&p);
+            if seen.insert(key.clone()) {
+                let mapped_profile = profile_map
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| DEFAULT_PROFILE.to_string());
+                let last_used = last_used_map
+                    .get(&key)
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let last_tool = last_tool_map.get(&key).cloned();
+                let ssh_agent_enabled = self.get_project_ssh_agent(&p);
+                projects.push(RecentProject {
+                    path: p,
+                    profile: mapped_profile,
+                    last_used,
+                    last_tool,
+                    ssh_agent_enabled,
+                });
+            }
+        }
+
+        projects.sort_by(|a, b| b.last_used.cmp(&a.last_used));
+        projects.truncate(self.max_recents);
+        projects
+    }
+
+    pub fn update_recents(&self, profile: &str, workspace: &Path) -> Result<()> {
+        let resolved = resolve_path(workspace);
+        if resolved.is_dir() {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            self.set_project_last_used(&resolved, now)?;
+        }
+
+        let paths = self.ensure_profile_dirs(profile)?;
+        let mut ordered = self.list_recents(profile);
+        if resolved.is_dir() && !ordered.iter().any(|p| p.path == resolved) {
+            ordered.insert(
+                0,
+                RecentProject {
+                    path: resolved,
+                    profile: profile.to_string(),
+                    last_used: u64::MAX,
+                    last_tool: None,
+                    ssh_agent_enabled: false,
+                },
+            );
+            ordered.truncate(self.max_recents);
+        }
+
+        let lines: Vec<String> = ordered.into_iter().map(|p| path_to_key(&p.path)).collect();
+        write_lines_atomic(&paths.recents_file, &lines)
+    }
+
+    /// Matches `_ai_docker_get_unique_workspace_name` in activate.sh/activate.ps1.
+    pub fn unique_workspace_name(&self, workspace: &Path) -> String {
+        let resolved = resolve_path(workspace);
+        let resolved_str = path_to_key(&resolved);
+        let home_str = path_to_key(&self.home_dir);
+
+        let rel = if resolved_str == home_str {
+            "home".to_string()
+        } else if let Some(stripped) = resolved_str
+            .strip_prefix(&format!("{home_str}/"))
+            .or_else(|| resolved_str.strip_prefix(&format!("{home_str}\\")))
+        {
+            stripped.to_string()
+        } else {
+            resolved_str
+                .trim_start_matches('/')
+                .trim_start_matches('\\')
+                .replace(':', "")
+        };
+
+        let sanitized = rel.replace(['/', '\\'], "-");
+        if sanitized.is_empty() {
+            "workspace".to_string()
+        } else {
+            sanitized
+        }
+    }
+
+    pub fn format_display_path(&self, path: &Path) -> String {
+        if path == self.home_dir {
+            return "~".to_string();
+        }
+        if let Ok(rel) = path.strip_prefix(&self.home_dir) {
+            return format!("~/{}", rel.display());
+        }
+        path.display().to_string()
+    }
+
+    pub fn sync_gitconfig(&self, target_dir: &Path) {
+        let _ = fs::create_dir_all(target_dir);
+        let gitconfig = self.home_dir.join(".gitconfig");
+        if gitconfig.is_file() {
+            let _ = fs::copy(&gitconfig, target_dir.join(".gitconfig"));
+        }
+        let xdg_gitconfig = self.home_dir.join(".config").join("git").join("config");
+        if xdg_gitconfig.is_file() {
+            let _ = fs::copy(&xdg_gitconfig, target_dir.join(".gitconfig_xdg"));
+        }
+    }
+
+    pub fn sync_ghconfig(&self, target_dir: &Path) {
+        let _ = fs::create_dir_all(target_dir);
+        let host_gh = self.home_dir.join(".config").join("gh");
+        if host_gh.is_dir()
+            && !target_dir.join("hosts.yml").exists()
+            && !target_dir.join("config.yml").exists()
+        {
+            if let Ok(entries) = fs::read_dir(&host_gh) {
+                for entry in entries.flatten() {
+                    let src = entry.path();
+                    if src.is_file() {
+                        let dst = target_dir.join(entry.file_name());
+                        let _ = fs::copy(&src, &dst);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn is_valid_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+pub fn resolve_path(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+pub fn path_to_key(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn read_kv_map(path: &Path) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(content) = fs::read_to_string(path) else {
+        return map;
+    };
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.rsplit_once(':') {
+            if !k.is_empty() && !v.is_empty() {
+                map.insert(k.to_string(), v.to_string());
+            }
+        }
+    }
+    map
+}
+
+fn upsert_kv_map(path: &Path, key: &str, value: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut lines = Vec::new();
+    let mut found = false;
+
+    if let Ok(content) = fs::read_to_string(path) {
+        for raw in content.lines() {
+            let line = raw.trim_end_matches('\r');
+            if line.is_empty() {
+                continue;
+            }
+            if let Some((k, _)) = line.rsplit_once(':') {
+                if k == key {
+                    if !value.is_empty() {
+                        lines.push(format!("{key}:{value}"));
+                    }
+                    found = true;
+                    continue;
+                }
+            }
+            lines.push(line.to_string());
+        }
+    }
+    if !found && !value.is_empty() {
+        lines.push(format!("{key}:{value}"));
+    }
+    write_lines_atomic(path, &lines)
+}
+
+fn write_lines_atomic(path: &Path, lines: &[String]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("tmp");
+    let mut body = lines.join("\n");
+    if !body.is_empty() {
+        body.push('\n');
+    }
+    fs::write(&tmp, body)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn profile_and_ssh_roundtrip_works() {
+        let tmp = TempDir::new().unwrap();
+        let store = ProfileStore::with_home(tmp.path().to_path_buf());
+        let project = tmp.path().join("IdeaProjects").join("demo-app");
+        fs::create_dir_all(&project).unwrap();
+
+        assert_eq!(store.resolve_active_profile(&project), "default");
+        store.set_active_profile("work", Some(&project)).unwrap();
+        assert_eq!(store.resolve_active_profile(&project), "work");
+        assert!(store.list_profiles().contains(&"work".to_string()));
+
+        assert!(!store.should_mount_ssh_agent(&project));
+        store.set_project_ssh_agent(&project, true).unwrap();
+        assert!(store.should_mount_ssh_agent(&project));
+        store.set_project_ssh_agent(&project, false).unwrap();
+        assert!(!store.should_mount_ssh_agent(&project));
+    }
+
+    #[test]
+    fn windows_colon_paths_parse_correctly() {
+        let tmp = TempDir::new().unwrap();
+        let store = ProfileStore::with_home(tmp.path().to_path_buf());
+        let map_file = store.project_profiles_file();
+        fs::create_dir_all(map_file.parent().unwrap()).unwrap();
+        fs::write(&map_file, "C:\\Users\\alice\\repo:work\n").unwrap();
+
+        let map = read_kv_map(&map_file);
+        assert_eq!(
+            map.get("C:\\Users\\alice\\repo").map(String::as_str),
+            Some("work")
+        );
+    }
+
+    #[test]
+    fn unique_workspace_name_matches_bash_convention() {
+        let tmp = TempDir::new().unwrap();
+        let home = fs::canonicalize(tmp.path()).unwrap();
+        let store = ProfileStore::with_home(home.clone());
+        let proj = home.join("IdeaProjects").join("ai-cli-in-docker");
+        fs::create_dir_all(&proj).unwrap();
+
+        assert_eq!(store.unique_workspace_name(&home), "home");
+        assert_eq!(
+            store.unique_workspace_name(&proj),
+            "IdeaProjects-ai-cli-in-docker"
+        );
+    }
+}

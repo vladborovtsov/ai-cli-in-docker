@@ -1,0 +1,744 @@
+use crate::config::{resolve_path, ProfilePaths, ProfileStore};
+use anyhow::{bail, Context, Result};
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::env;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus};
+
+pub const CODEX_IMAGE_NAME: &str = "my-codex-image";
+pub const ANTIGRAVITY_IMAGE_NAME: &str = "my-antigravity-image";
+pub const CLAUDE_IMAGE_NAME: &str = "my-claude-image";
+pub const OPENCODE_IMAGE_NAME: &str = "my-opencode-image";
+
+pub const LABEL_MANAGED: &str = "ai-docker.managed";
+pub const LABEL_TOOL: &str = "ai-docker.tool";
+pub const LABEL_PROFILE: &str = "ai-docker.profile";
+pub const LABEL_WORKSPACE: &str = "ai-docker.workspace";
+pub const LABEL_WORKSPACE_NAME: &str = "ai-docker.workspace-name";
+pub const LABEL_SESSION_ID: &str = "ai-docker.session-id";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Tool {
+    Claude,
+    ClaudeAuto,
+    ClaudeDangerous,
+    Antigravity,
+    Codex,
+    OpenCode,
+}
+
+impl Tool {
+    pub fn from_id(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "claude" => Some(Self::Claude),
+            "claude-auto" | "claude_auto" => Some(Self::ClaudeAuto),
+            "claude-dangerous" | "claude_dangerous" => Some(Self::ClaudeDangerous),
+            "antigravity" | "agy" => Some(Self::Antigravity),
+            "codex" => Some(Self::Codex),
+            "opencode" => Some(Self::OpenCode),
+            _ => None,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::ClaudeAuto => "claude-auto",
+            Self::ClaudeDangerous => "claude-dangerous",
+            Self::Antigravity => "antigravity",
+            Self::Codex => "codex",
+            Self::OpenCode => "opencode",
+        }
+    }
+
+    pub fn ai_name(self) -> &'static str {
+        match self {
+            Self::Claude | Self::ClaudeAuto | Self::ClaudeDangerous => "claude",
+            Self::Antigravity => "antigravity",
+            Self::Codex => "codex",
+            Self::OpenCode => "opencode",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code (Standard)",
+            Self::ClaudeAuto => "Claude Code (Auto Mode)",
+            Self::ClaudeDangerous => "Claude Code (Dangerous Mode)",
+            Self::Antigravity => "Antigravity CLI",
+            Self::Codex => "OpenAI Codex",
+            Self::OpenCode => "OpenCode",
+        }
+    }
+
+    pub fn image_name(self) -> &'static str {
+        match self {
+            Self::Claude | Self::ClaudeAuto | Self::ClaudeDangerous => CLAUDE_IMAGE_NAME,
+            Self::Antigravity => ANTIGRAVITY_IMAGE_NAME,
+            Self::Codex => CODEX_IMAGE_NAME,
+            Self::OpenCode => OPENCODE_IMAGE_NAME,
+        }
+    }
+
+    pub fn dockerfile_name(self) -> &'static str {
+        match self {
+            Self::Claude | Self::ClaudeAuto | Self::ClaudeDangerous => "Dockerfile.claude",
+            Self::Antigravity => "Dockerfile.antigravity",
+            Self::Codex => "Dockerfile.codex",
+            Self::OpenCode => "Dockerfile.opencode",
+        }
+    }
+
+    pub fn default_ai_command(self, resume_session_id: Option<&str>) -> String {
+        if let Some(sid) = resume_session_id.filter(|s| !s.trim().is_empty()) {
+            let safe_sid = shell_quote_single(sid.trim());
+            return match self {
+                Self::Claude => format!("claude --resume {safe_sid}"),
+                Self::ClaudeAuto => format!("claude --permission-mode auto --resume {safe_sid}"),
+                Self::ClaudeDangerous => {
+                    format!("claude --dangerously-skip-permissions --resume {safe_sid}")
+                }
+                Self::Antigravity => "agy".to_string(),
+                Self::Codex => "codex resume --last".to_string(),
+                Self::OpenCode => "opencode -c || opencode".to_string(),
+            };
+        }
+
+        match self {
+            Self::Claude => "claude --continue || claude".to_string(),
+            Self::ClaudeAuto => {
+                "claude --permission-mode auto --continue || claude --permission-mode auto"
+                    .to_string()
+            }
+            Self::ClaudeDangerous => {
+                "claude --dangerously-skip-permissions --continue || claude --dangerously-skip-permissions"
+                    .to_string()
+            }
+            Self::Antigravity => "agy".to_string(),
+            Self::Codex => "codex resume --last".to_string(),
+            Self::OpenCode => "opencode -c || opencode".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ImageStatuses {
+    pub claude: bool,
+    pub antigravity: bool,
+    pub codex: bool,
+    pub opencode: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunningContainer {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub status: String,
+    pub tool: Option<String>,
+    pub profile: Option<String>,
+    pub workspace: Option<String>,
+    pub workspace_name: Option<String>,
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LaunchOptions {
+    pub tool: Tool,
+    pub workspace: PathBuf,
+    pub profile: String,
+    pub resume_session_id: Option<String>,
+    pub ssh_agent_enabled: bool,
+}
+
+pub fn docker_available() -> bool {
+    Command::new("docker")
+        .arg("version")
+        .arg("--format")
+        .arg("{{.Server.Version}}")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+pub fn check_image_statuses() -> ImageStatuses {
+    let mut statuses = ImageStatuses::default();
+    let Ok(output) = Command::new("docker")
+        .args(["images", "--format", "{{.Repository}}"])
+        .output()
+    else {
+        return statuses;
+    };
+    if !output.status.success() {
+        return statuses;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
+        let repo = line.trim();
+        if repo == CLAUDE_IMAGE_NAME {
+            statuses.claude = true;
+        } else if repo == ANTIGRAVITY_IMAGE_NAME {
+            statuses.antigravity = true;
+        } else if repo == CODEX_IMAGE_NAME {
+            statuses.codex = true;
+        } else if repo == OPENCODE_IMAGE_NAME {
+            statuses.opencode = true;
+        }
+    }
+    statuses
+}
+
+pub fn list_running_containers() -> Vec<RunningContainer> {
+    let Ok(output) = Command::new("docker")
+        .args(["ps", "--format", "{{json .}}"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut containers = Vec::new();
+    let mut unlabeled_ids = Vec::new();
+
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        let id = val
+            .get("ID")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let name = val
+            .get("Names")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let image = val
+            .get("Image")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let status = val
+            .get("Status")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let labels_raw = val.get("Labels").and_then(Value::as_str).unwrap_or_default();
+        let labels = parse_docker_labels(labels_raw);
+
+        let is_managed = labels.get(LABEL_MANAGED).map(String::as_str) == Some("true");
+        let is_known_image = is_project_image(&image);
+        if !is_managed && !is_known_image {
+            continue;
+        }
+
+        let tool = labels
+            .get(LABEL_TOOL)
+            .cloned()
+            .or_else(|| infer_tool_from_image(&image).map(str::to_string));
+        let profile = labels.get(LABEL_PROFILE).cloned();
+        let workspace = labels.get(LABEL_WORKSPACE).cloned();
+        let workspace_name = labels.get(LABEL_WORKSPACE_NAME).cloned();
+        let session_id = labels.get(LABEL_SESSION_ID).cloned();
+
+        if workspace.is_none() || profile.is_none() {
+            unlabeled_ids.push(id.clone());
+        }
+
+        containers.push(RunningContainer {
+            id,
+            name,
+            image,
+            status,
+            tool,
+            profile,
+            workspace,
+            workspace_name,
+            session_id,
+        });
+    }
+
+    // Enrich legacy containers (launched via activate.sh/ps1 without labels) using a single docker inspect call.
+    if !unlabeled_ids.is_empty() {
+        enrich_legacy_containers(&mut containers, &unlabeled_ids);
+    }
+
+    containers
+}
+
+fn enrich_legacy_containers(containers: &mut [RunningContainer], ids: &[String]) {
+    let mut cmd = Command::new("docker");
+    cmd.arg("inspect");
+    for id in ids {
+        cmd.arg(id);
+    }
+    let Ok(output) = cmd.output() else {
+        return;
+    };
+    if !output.status.success() {
+        return;
+    }
+    let Ok(items) = serde_json::from_slice::<Vec<Value>>(&output.stdout) else {
+        return;
+    };
+
+    for item in items {
+        let full_id = item
+            .get("Id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let Some(target) = containers
+            .iter_mut()
+            .find(|c| !c.id.is_empty() && full_id.starts_with(&c.id))
+        else {
+            continue;
+        };
+
+        // Inspect env for AI_DOCKER_PROFILE / TMUX_SESSION
+        if let Some(envs) = item
+            .pointer("/Config/Env")
+            .and_then(Value::as_array)
+        {
+            for e in envs.iter().filter_map(Value::as_str) {
+                if target.profile.is_none() {
+                    if let Some(val) = e.strip_prefix("AI_DOCKER_PROFILE=") {
+                        if !val.is_empty() {
+                            target.profile = Some(val.to_string());
+                        }
+                    }
+                }
+                if target.workspace_name.is_none() {
+                    if let Some(val) = e.strip_prefix("TMUX_SESSION=") {
+                        if !val.is_empty() {
+                            target.workspace_name = Some(val.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Inspect mounts for /workspace/<name>
+        if let Some(mounts) = item.get("Mounts").and_then(Value::as_array) {
+            for m in mounts {
+                let dst = m
+                    .get("Destination")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let src = m
+                    .get("Source")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if let Some(ws_name) = dst.strip_prefix("/workspace/") {
+                    if target.workspace.is_none() && !src.is_empty() {
+                        target.workspace = Some(src.to_string());
+                    }
+                    if !ws_name.is_empty() {
+                        target.workspace_name = Some(ws_name.to_string());
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn build_docker_run_args(
+    opts: &LaunchOptions,
+    paths: &ProfilePaths,
+    workspace_name: &str,
+    tz_value: &str,
+    ssh_sock: Option<&str>,
+    mount_localtime: bool,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec!["run".into(), "--rm".into(), "-it".into()];
+
+    // Structured labels for external session/container tracking
+    args.push("--label".into());
+    args.push(format!("{LABEL_MANAGED}=true"));
+    args.push("--label".into());
+    args.push(format!("{LABEL_TOOL}={}", opts.tool.id()));
+    args.push("--label".into());
+    args.push(format!("{LABEL_PROFILE}={}", opts.profile));
+    args.push("--label".into());
+    args.push(format!(
+        "{LABEL_WORKSPACE}={}",
+        opts.workspace.to_string_lossy()
+    ));
+    args.push("--label".into());
+    args.push(format!("{LABEL_WORKSPACE_NAME}={workspace_name}"));
+    if let Some(sid) = opts.resume_session_id.as_deref().filter(|s| !s.is_empty()) {
+        args.push("--label".into());
+        args.push(format!("{LABEL_SESSION_ID}={sid}"));
+    }
+
+    let env_file = match opts.tool {
+        Tool::Claude | Tool::ClaudeAuto | Tool::ClaudeDangerous => {
+            paths.claude_config.join("docker-env.env")
+        }
+        Tool::Antigravity => paths.antigravity_config.join("docker-env.env"),
+        Tool::Codex => paths.codex_config.join("docker-env.env"),
+        Tool::OpenCode => paths.opencode_dir.join("docker-env.env"),
+    };
+    args.push("--env-file".into());
+    args.push(env_file.to_string_lossy().into_owned());
+
+    args.push("--entrypoint".into());
+    args.push("/bin/bash".into());
+
+    if mount_localtime {
+        args.push("-v".into());
+        args.push("/etc/localtime:/etc/localtime:ro".into());
+    }
+
+    if opts.ssh_agent_enabled {
+        if let Some(sock) = ssh_sock.filter(|s| !s.is_empty()) {
+            args.push("-v".into());
+            args.push(format!("{sock}:{sock}"));
+            args.push("-e".into());
+            args.push(format!("SSH_AUTH_SOCK={sock}"));
+        }
+    }
+
+    // Tool-specific config mounts
+    let (container_config_dir, extra_link_cmd) = match opts.tool {
+        Tool::Claude | Tool::ClaudeAuto | Tool::ClaudeDangerous => {
+            args.push("-v".into());
+            args.push(format!("{}:/root/.claude", paths.claude_config.display()));
+            (
+                "/root/.claude",
+                "ln -sf /root/.claude/claude.json /root/.claude.json; start-tmux-layout",
+            )
+        }
+        Tool::Antigravity => {
+            args.push("-v".into());
+            args.push(format!(
+                "{}:/root/.gemini",
+                paths.antigravity_config.display()
+            ));
+            ("/root/.gemini", "start-tmux-layout")
+        }
+        Tool::Codex => {
+            args.push("-v".into());
+            args.push(format!("{}:/root/.codex", paths.codex_config.display()));
+            ("/root/.codex", "start-tmux-layout")
+        }
+        Tool::OpenCode => {
+            args.push("-v".into());
+            args.push(format!("{}:/root/.local", paths.opencode_local.display()));
+            args.push("-v".into());
+            args.push(format!(
+                "{}:/root/.config/opencode",
+                paths.opencode_config.display()
+            ));
+            ("/root/.config/opencode", "start-tmux-layout")
+        }
+    };
+
+    // Shared GitHub CLI config mount
+    args.push("-v".into());
+    args.push(format!("{}:/root/.config/gh", paths.gh_config.display()));
+
+    // Workspace mount & working dir
+    let container_workspace = format!("/workspace/{workspace_name}");
+    args.push("-v".into());
+    args.push(format!(
+        "{}:{container_workspace}",
+        opts.workspace.display()
+    ));
+    args.push("-w".into());
+    args.push(container_workspace);
+
+    let term = env::var("TERM").unwrap_or_else(|_| "xterm-256color".to_string());
+    let ai_cmd = opts
+        .tool
+        .default_ai_command(opts.resume_session_id.as_deref());
+
+    args.push("-e".into());
+    args.push(format!("TZ={tz_value}"));
+    args.push("-e".into());
+    args.push(format!("TERM={term}"));
+    args.push("-e".into());
+    args.push(format!("TMUX_SESSION={workspace_name}"));
+    args.push("-e".into());
+    args.push(format!("AI_DOCKER_PROFILE={}", opts.profile));
+    args.push("-e".into());
+    args.push(format!("AI_NAME={}", opts.tool.ai_name()));
+    args.push("-e".into());
+    args.push(format!("AI_COMMAND={ai_cmd}"));
+
+    if opts.tool == Tool::OpenCode {
+        args.push("-e".into());
+        args.push("PATH=/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin".into());
+    }
+
+    args.push(opts.tool.image_name().to_string());
+    args.push("-lc".into());
+    args.push(format!(
+        "if [ -f \"{container_config_dir}/.gitconfig\" ]; then ln -sf \"{container_config_dir}/.gitconfig\" /root/.gitconfig; fi; \
+         if [ -f \"{container_config_dir}/.gitconfig_xdg\" ]; then mkdir -p /root/.config/git && ln -sf \"{container_config_dir}/.gitconfig_xdg\" /root/.config/git/config; fi; \
+         {extra_link_cmd}"
+    ));
+
+    args
+}
+
+pub fn launch_tool(store: &ProfileStore, opts: &LaunchOptions, dry_run: bool) -> Result<ExitStatus> {
+    let resolved_ws = resolve_path(&opts.workspace);
+    if !resolved_ws.is_dir() {
+        bail!("Workspace directory does not exist: {}", resolved_ws.display());
+    }
+
+    let paths = store.ensure_profile_dirs(&opts.profile)?;
+    store.update_recents(&opts.profile, &resolved_ws)?;
+    store.set_project_last_tool(&resolved_ws, opts.tool.id())?;
+
+    let git_sync_dir = match opts.tool {
+        Tool::Claude | Tool::ClaudeAuto | Tool::ClaudeDangerous => &paths.claude_config,
+        Tool::Antigravity => &paths.antigravity_config,
+        Tool::Codex => &paths.codex_config,
+        Tool::OpenCode => &paths.opencode_config,
+    };
+    store.sync_gitconfig(git_sync_dir);
+    store.sync_ghconfig(&paths.gh_config);
+
+    let workspace_name = store.unique_workspace_name(&resolved_ws);
+    let tz_value = detect_timezone();
+    let ssh_sock = if opts.ssh_agent_enabled {
+        Some(detect_ssh_auth_sock())
+    } else {
+        None
+    };
+    let mount_localtime = cfg!(target_os = "linux") && Path::new("/etc/localtime").exists();
+
+    let resolved_opts = LaunchOptions {
+        workspace: resolved_ws.clone(),
+        ..opts.clone()
+    };
+
+    let args = build_docker_run_args(
+        &resolved_opts,
+        &paths,
+        &workspace_name,
+        &tz_value,
+        ssh_sock.as_deref(),
+        mount_localtime,
+    );
+
+    if dry_run {
+        println!("docker {}", args.join(" "));
+        return Ok(Command::new("true")
+            .status()
+            .unwrap_or_else(|_| std::process::ExitStatus::default()));
+    }
+
+    set_terminal_title(opts.tool.ai_name(), &resolved_ws);
+
+    let status = Command::new("docker")
+        .args(&args)
+        .status()
+        .context("Failed to execute `docker run`")?;
+    Ok(status)
+}
+
+pub fn attach_container_tmux(
+    container_id: &str,
+    tmux_session: Option<&str>,
+) -> Result<ExitStatus> {
+    let mut cmd = Command::new("docker");
+    cmd.args(["exec", "-it", container_id, "tmux", "attach"]);
+    if let Some(sess) = tmux_session.filter(|s| !s.is_empty()) {
+        cmd.args(["-t", sess]);
+    }
+    cmd.status()
+        .with_context(|| format!("Failed to attach to container {container_id}"))
+}
+
+pub fn stop_container(container_id: &str) -> Result<()> {
+    let output = Command::new("docker")
+        .args(["stop", container_id])
+        .output()
+        .with_context(|| format!("Failed to stop container {container_id}"))?;
+    if !output.status.success() {
+        bail!(
+            "docker stop failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+pub fn build_image(repo_dir: &Path, tool: Tool, no_cache: bool) -> Result<ExitStatus> {
+    let dockerfile = repo_dir.join(tool.dockerfile_name());
+    if !dockerfile.is_file() {
+        bail!("Dockerfile not found: {}", dockerfile.display());
+    }
+    let mut cmd = Command::new("docker");
+    cmd.args(["build", "--pull"]);
+    if no_cache {
+        cmd.arg("--no-cache");
+    }
+    cmd.arg("-f")
+        .arg(&dockerfile)
+        .arg("-t")
+        .arg(tool.image_name())
+        .arg(repo_dir);
+    cmd.status().context("Failed to run `docker build`")
+}
+
+fn is_project_image(image: &str) -> bool {
+    let base = image.split(':').next().unwrap_or(image);
+    matches!(
+        base,
+        CLAUDE_IMAGE_NAME | ANTIGRAVITY_IMAGE_NAME | CODEX_IMAGE_NAME | OPENCODE_IMAGE_NAME
+    )
+}
+
+fn infer_tool_from_image(image: &str) -> Option<&'static str> {
+    let base = image.split(':').next().unwrap_or(image);
+    match base {
+        CLAUDE_IMAGE_NAME => Some("claude"),
+        ANTIGRAVITY_IMAGE_NAME => Some("antigravity"),
+        CODEX_IMAGE_NAME => Some("codex"),
+        OPENCODE_IMAGE_NAME => Some("opencode"),
+        _ => None,
+    }
+}
+
+fn parse_docker_labels(raw: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in raw.split(',') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if !k.trim().is_empty() {
+                map.insert(k.trim().to_string(), v.trim().to_string());
+            }
+        }
+    }
+    map
+}
+
+fn detect_ssh_auth_sock() -> String {
+    if cfg!(target_os = "macos") {
+        return "/run/host-services/ssh-auth.sock".to_string();
+    }
+    if Path::new("/run/host-services/ssh-auth.sock").exists() {
+        return "/run/host-services/ssh-auth.sock".to_string();
+    }
+    if let Ok(sock) = env::var("SSH_AUTH_SOCK") {
+        if !sock.is_empty() {
+            return sock;
+        }
+    }
+    "/run/host-services/ssh-auth.sock".to_string()
+}
+
+fn detect_timezone() -> String {
+    if let Ok(tz) = env::var("TZ") {
+        if !tz.trim().is_empty() {
+            return tz.trim().to_string();
+        }
+    }
+    if let Ok(content) = std::fs::read_to_string("/etc/timezone") {
+        let trimmed = content.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(target) = std::fs::read_link("/etc/localtime") {
+        let s = target.to_string_lossy();
+        if let Some((_, tz)) = s.split_once("zoneinfo/") {
+            if !tz.is_empty() {
+                return tz.to_string();
+            }
+        }
+    }
+    "UTC".to_string()
+}
+
+fn set_terminal_title(ai_name: &str, workspace: &Path) {
+    if env::var("AI_DOCKER_TERM_TITLE_ENABLE").as_deref() == Ok("0") {
+        return;
+    }
+    let dir_name = workspace
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("workspace");
+    let title = format!("{ai_name}+{dir_name}");
+    let mut out = std::io::stdout();
+    if env::var("ITERM_SESSION_ID").is_ok()
+        || env::var("TERM_PROGRAM").as_deref() == Ok("iTerm.app")
+    {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(title.as_bytes());
+        let _ = write!(out, "\x1b]1337;SetUserVar=JOB_NAME={encoded}\x07");
+    }
+    let _ = write!(out, "\x1b]1;{title}\x07\x1b]0;{title}\x07");
+    let _ = out.flush();
+}
+
+fn shell_quote_single(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn build_docker_run_args_includes_labels_resume_and_ssh() {
+        let tmp = TempDir::new().unwrap();
+        let store = ProfileStore::with_home(tmp.path().to_path_buf());
+        let paths = store.ensure_profile_dirs("work").unwrap();
+        let ws = tmp.path().join("my-repo");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let opts = LaunchOptions {
+            tool: Tool::ClaudeAuto,
+            workspace: ws.clone(),
+            profile: "work".to_string(),
+            resume_session_id: Some("sess-abc-123".to_string()),
+            ssh_agent_enabled: true,
+        };
+
+        let args = build_docker_run_args(
+            &opts,
+            &paths,
+            "my-repo",
+            "UTC",
+            Some("/run/host-services/ssh-auth.sock"),
+            false,
+        );
+
+        assert!(args.contains(&format!("{LABEL_MANAGED}=true")));
+        assert!(args.contains(&format!("{LABEL_TOOL}=claude-auto")));
+        assert!(args.contains(&format!("{LABEL_PROFILE}=work")));
+        assert!(args.contains(&format!("{LABEL_SESSION_ID}=sess-abc-123")));
+        assert!(args.contains(&"SSH_AUTH_SOCK=/run/host-services/ssh-auth.sock".to_string()));
+        assert!(args
+            .iter()
+            .any(|a| a == "AI_COMMAND=claude --permission-mode auto --resume 'sess-abc-123'"));
+        assert!(args.contains(&CLAUDE_IMAGE_NAME.to_string()));
+    }
+
+    #[test]
+    fn parse_docker_labels_splits_key_values() {
+        let labels = parse_docker_labels(
+            "ai-docker.managed=true,ai-docker.profile=work,ai-docker.tool=claude",
+        );
+        assert_eq!(labels.get(LABEL_MANAGED).map(String::as_str), Some("true"));
+        assert_eq!(labels.get(LABEL_PROFILE).map(String::as_str), Some("work"));
+        assert_eq!(labels.get(LABEL_TOOL).map(String::as_str), Some("claude"));
+    }
+}
