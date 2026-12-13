@@ -269,7 +269,7 @@ pub struct App {
 
     pub running_containers: Vec<RunningContainer>,
     pub all_sessions: Vec<AiSession>,
-    pub image_statuses: ImageStatuses,
+    pub image_statuses: Option<ImageStatuses>,
     pub recents: Vec<RecentProject>,
     pub profiles: Vec<String>,
     pub ssh_enabled: bool,
@@ -279,6 +279,7 @@ pub struct App {
 
     pub initial_load_done: bool,
     pub is_refreshing: bool,
+    pub spinner_tick: usize,
     pub status_message: Option<String>,
     pub creating_profile_input: Option<String>,
     pub dir_prompt_modal: Option<DirPromptModal>,
@@ -310,7 +311,7 @@ impl App {
             collapsed_recent_groups: HashMap::new(),
             running_containers: Vec::new(),
             all_sessions: Vec::new(),
-            image_statuses: ImageStatuses::default(),
+            image_statuses: None,
             recents: Vec::new(),
             profiles: Vec::new(),
             ssh_enabled: false,
@@ -319,6 +320,7 @@ impl App {
             last_tool: None,
             initial_load_done: false,
             is_refreshing: true,
+            spinner_tick: 0,
             status_message: None,
             creating_profile_input: None,
             dir_prompt_modal: None,
@@ -373,7 +375,7 @@ impl App {
         self.running_containers = running_containers;
         self.all_sessions = all_sessions;
         if let Some(imgs) = image_statuses {
-            self.image_statuses = imgs;
+            self.image_statuses = Some(imgs);
         }
         self.initial_load_done = true;
 
@@ -503,6 +505,21 @@ impl App {
         }
     }
 
+    pub fn tool_image_built(&self, tool: Tool) -> Option<bool> {
+        let imgs = self.image_statuses.as_ref()?;
+        Some(match tool {
+            Tool::Claude | Tool::ClaudeAuto | Tool::ClaudeDangerous => imgs.claude,
+            Tool::Antigravity => imgs.antigravity,
+            Tool::Codex => imgs.codex,
+            Tool::OpenCode => imgs.opencode,
+        })
+    }
+
+    pub fn spinner_char(&self) -> char {
+        const FRAMES: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+        FRAMES[(self.spinner_tick / 2) % FRAMES.len()]
+    }
+
     pub fn active_workspace_session_counts(&self) -> (usize, usize) {
         let active_ws_name = self.store.unique_workspace_name(&self.active_workspace);
         let mut total = 0usize;
@@ -565,11 +582,15 @@ impl App {
             action: LaunchAction::BuildImages,
         });
         items.push(LaunchItem {
-            label: format!(
-                "Inspect Tracked AI Sessions ({} total, {} live)",
-                self.all_sessions.len(),
-                self.all_sessions.iter().filter(|s| s.is_live()).count()
-            ),
+            label: if !self.initial_load_done {
+                format!("Inspect Tracked AI Sessions ({} loading...)", self.spinner_char())
+            } else {
+                format!(
+                    "Inspect Tracked AI Sessions ({} total, {} live)",
+                    self.all_sessions.len(),
+                    self.all_sessions.iter().filter(|s| s.is_live()).count()
+                )
+            },
             action: LaunchAction::OpenSessions,
         });
         items
@@ -2170,6 +2191,13 @@ fn run_loop(
         // Drain any streaming docker build log lines & refresh images on completion
         if app.drain_build_events() {
             worker.trigger_refresh(true);
+        }
+
+        if !app.initial_load_done
+            || app.image_statuses.is_none()
+            || app.active_build.as_ref().is_some_and(ActiveBuild::is_running)
+        {
+            app.spinner_tick = app.spinner_tick.wrapping_add(1);
         }
 
         terminal.draw(|frame| views::render(frame, app))?;

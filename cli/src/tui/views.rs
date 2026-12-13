@@ -57,7 +57,9 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
         .filter(|s| s.is_live() && matches!(s.state, SessionState::WaitingPermission { .. }))
         .count();
 
-    let sessions_title = if perm_count > 0 {
+    let sessions_title = if !app.initial_load_done {
+        format!(" 2: AI Sessions ({} loading...) ", app.spinner_char())
+    } else if perm_count > 0 {
         format!(" 2: AI Sessions ({live_count} live, {perm_count} PERM!) ")
     } else if live_count > 0 {
         format!(" 2: AI Sessions ({live_count} live) ")
@@ -103,7 +105,9 @@ fn render_launch_tab(frame: &mut Frame, app: &App, area: Rect) {
     // Top: IDE-style Project Setup card (Workspace + Profile + SSH + Hooks + Workspace History)
     let ws_display = app.store.format_display_path(&app.active_workspace);
     let (ws_sess_total, ws_sess_live) = app.active_workspace_session_counts();
-    let ws_sess_text = if ws_sess_live > 0 {
+    let ws_sess_text = if !app.initial_load_done {
+        format!("{} loading sessions...", app.spinner_char())
+    } else if ws_sess_live > 0 {
         format!("{ws_sess_total} sessions ({ws_sess_live} live)")
     } else if ws_sess_total == 1 {
         "1 session".to_string()
@@ -193,25 +197,19 @@ fn render_launch_tab(frame: &mut Frame, app: &App, area: Rect) {
         .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
         .split(sections[1]);
 
-    let tool_is_built = |tool: Tool| -> bool {
-        match tool {
-            Tool::Claude | Tool::ClaudeAuto | Tool::ClaudeDangerous => app.image_statuses.claude,
-            Tool::Antigravity => app.image_statuses.antigravity,
-            Tool::Codex => app.image_statuses.codex,
-            Tool::OpenCode => app.image_statuses.opencode,
-        }
-    };
-
+    let spinner = app.spinner_char();
     let items: Vec<ListItem> = app
         .launch_items()
         .into_iter()
         .map(|it| match it.action {
             LaunchAction::Launch(tool) => {
-                let built = tool_is_built(tool);
-                let badge = if built {
-                    Span::styled("  [Built]", Style::default().fg(Color::Green))
-                } else {
-                    Span::styled("  [Not Built]", Style::default().fg(Color::Red))
+                let badge = match app.tool_image_built(tool) {
+                    Some(true) => Span::styled("  [Built]", Style::default().fg(Color::Green)),
+                    Some(false) => Span::styled("  [Not Built]", Style::default().fg(Color::Red)),
+                    None => Span::styled(
+                        format!("  [{spinner} Checking...]"),
+                        Style::default().fg(Color::DarkGray),
+                    ),
                 };
                 ListItem::new(Line::from(vec![Span::raw(format!("  {}", it.label)), badge]))
             }
@@ -250,30 +248,33 @@ fn render_launch_tab(frame: &mut Frame, app: &App, area: Rect) {
         .constraints([Constraint::Length(6), Constraint::Min(6)])
         .split(cols[1]);
 
-    let status_badge = |built: bool| -> Span<'static> {
-        if built {
-            Span::styled("Built", Style::default().fg(Color::Green))
-        } else {
-            Span::styled("Not Built", Style::default().fg(Color::Red))
+    let status_badge = |built: Option<bool>| -> Span<'static> {
+        match built {
+            Some(true) => Span::styled("Built", Style::default().fg(Color::Green)),
+            Some(false) => Span::styled("Not Built", Style::default().fg(Color::Red)),
+            None => Span::styled(
+                format!("{spinner} Checking..."),
+                Style::default().fg(Color::DarkGray),
+            ),
         }
     };
 
     let image_lines = vec![
         Line::from(vec![
             Span::raw("  Claude Code  : "),
-            status_badge(app.image_statuses.claude),
+            status_badge(app.tool_image_built(Tool::Claude)),
         ]),
         Line::from(vec![
             Span::raw("  Antigravity  : "),
-            status_badge(app.image_statuses.antigravity),
+            status_badge(app.tool_image_built(Tool::Antigravity)),
         ]),
         Line::from(vec![
             Span::raw("  OpenAI Codex : "),
-            status_badge(app.image_statuses.codex),
+            status_badge(app.tool_image_built(Tool::Codex)),
         ]),
         Line::from(vec![
             Span::raw("  OpenCode     : "),
-            status_badge(app.image_statuses.opencode),
+            status_badge(app.tool_image_built(Tool::OpenCode)),
         ]),
     ];
 
@@ -287,7 +288,12 @@ fn render_launch_tab(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(images_panel, right_rows[0]);
 
     // Running containers panel
-    let container_items: Vec<ListItem> = if app.running_containers.is_empty() {
+    let container_items: Vec<ListItem> = if !app.initial_load_done && app.running_containers.is_empty() {
+        vec![ListItem::new(Span::styled(
+            format!("  {spinner} Checking running containers..."),
+            Style::default().fg(Color::DarkGray),
+        ))]
+    } else if app.running_containers.is_empty() {
         vec![ListItem::new(Span::styled(
             "  No AI containers currently running.",
             Style::default().fg(Color::DarkGray),
@@ -999,7 +1005,8 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             if b.is_running() {
                 Span::styled(
                     format!(
-                        "  [BUILDING {} ({}/{}) — 'b' log]",
+                        "  [{} BUILDING {} ({}/{}) — 'b' log]",
+                        app.spinner_char(),
                         b.current_tool.image_name(),
                         b.current_index + 1,
                         b.targets.len()
@@ -1041,11 +1048,14 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         }
         None => {
             let text = if !app.initial_load_done {
-                "Loading sessions & containers in background..."
+                format!(
+                    "{} Loading Docker images, containers & AI sessions...",
+                    app.spinner_char()
+                )
             } else if app.is_refreshing {
-                "Auto-refreshing in background (1.5s) · syncing..."
+                "Auto-refreshing in background (1.5s) · syncing...".to_string()
             } else {
-                "Auto-refreshing in background (1.5s)"
+                "Auto-refreshing in background (1.5s)".to_string()
             };
             vec![Span::styled(text, Style::default().fg(Color::DarkGray))]
         }
@@ -1665,26 +1675,22 @@ fn render_build_picker_modal(frame: &mut Frame, app: &App, modal: &BuildModal) {
         Line::from(""),
     ];
 
-    let tool_built = |tool: Tool| -> bool {
-        match tool {
-            Tool::Claude | Tool::ClaudeAuto | Tool::ClaudeDangerous => app.image_statuses.claude,
-            Tool::Antigravity => app.image_statuses.antigravity,
-            Tool::Codex => app.image_statuses.codex,
-            Tool::OpenCode => app.image_statuses.opencode,
-        }
-    };
-
+    let spinner = app.spinner_char();
     for (idx, &tool) in BUILDABLE_TOOLS.iter().enumerate() {
         let selected = modal.selected == idx;
         let marker = if selected { "▸ " } else { "  " };
-        let built = tool_built(tool);
+        let built = app.tool_image_built(tool);
         let label = format!(
             "{marker}{:<24} ({})",
             tool.display_name(),
             tool.image_name()
         );
         if selected {
-            let badge = if built { " [Built]" } else { " [Not Built]" };
+            let badge = match built {
+                Some(true) => " [Built]".to_string(),
+                Some(false) => " [Not Built]".to_string(),
+                None => format!(" [{spinner} Checking...]"),
+            };
             lines.push(Line::from(Span::styled(
                 format!("{label}{badge}"),
                 Style::default()
@@ -1693,14 +1699,15 @@ fn render_build_picker_modal(frame: &mut Frame, app: &App, modal: &BuildModal) {
                     .add_modifier(Modifier::BOLD),
             )));
         } else {
-            lines.push(Line::from(vec![
-                Span::raw(label),
-                if built {
-                    Span::styled(" [Built]", Style::default().fg(Color::Green))
-                } else {
-                    Span::styled(" [Not Built]", Style::default().fg(Color::Red))
-                },
-            ]));
+            let badge_span = match built {
+                Some(true) => Span::styled(" [Built]", Style::default().fg(Color::Green)),
+                Some(false) => Span::styled(" [Not Built]", Style::default().fg(Color::Red)),
+                None => Span::styled(
+                    format!(" [{spinner} Checking...]"),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            };
+            lines.push(Line::from(vec![Span::raw(label), badge_span]));
         }
     }
 
@@ -1756,11 +1763,11 @@ fn render_build_log_modal(frame: &mut Frame, app: &App, build: &ActiveBuild) {
     frame.render_widget(Clear, area);
 
     let (status_badge, border_color) = match &build.finished {
-        None if build.is_cancelling() => ("CANCELLING", Color::Yellow),
-        None => ("RUNNING", Color::Cyan),
-        Some(o) if o.cancelled => ("CANCELLED", Color::Yellow),
-        Some(o) if o.failed.is_empty() => ("DONE", Color::Green),
-        Some(_) => ("FAILED", Color::Red),
+        None if build.is_cancelling() => (format!("{} CANCELLING", app.spinner_char()), Color::Yellow),
+        None => (format!("{} RUNNING", app.spinner_char()), Color::Cyan),
+        Some(o) if o.cancelled => ("CANCELLED".to_string(), Color::Yellow),
+        Some(o) if o.failed.is_empty() => ("DONE".to_string(), Color::Green),
+        Some(_) => ("FAILED".to_string(), Color::Red),
     };
 
     let title = format!(
