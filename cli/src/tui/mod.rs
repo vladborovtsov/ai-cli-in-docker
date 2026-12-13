@@ -98,8 +98,8 @@ pub enum WorkspacePane {
 #[derive(Debug, Clone)]
 pub enum LaunchAction {
     Launch(Tool),
-    ToggleSsh,
-    ToggleHooks,
+    SelectWorkspace,
+    SelectProfile,
     OpenSessions,
 }
 
@@ -110,13 +110,21 @@ pub struct LaunchItem {
 }
 
 #[derive(Debug, Clone)]
-pub struct ResumeInDirModal {
-    pub tool: Tool,
-    pub session_tool: SessionTool,
-    pub session_id: String,
-    pub session_name: String,
-    pub profile: String,
-    pub container_workspace_name: Option<String>,
+pub enum DirPromptPurpose {
+    SelectWorkspace,
+    ResumeSession {
+        tool: Tool,
+        session_tool: SessionTool,
+        session_id: String,
+        session_name: String,
+        profile: String,
+        container_workspace_name: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct DirPromptModal {
+    pub purpose: DirPromptPurpose,
     pub reason: String,
     pub input: String,
     pub suggestions: Vec<PathBuf>,
@@ -125,6 +133,11 @@ pub struct ResumeInDirModal {
     pub hint: Option<String>,
     pub error: Option<String>,
     pub dir_picker: Option<DirPicker>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProfilePickerModal {
+    pub selected: usize,
 }
 
 enum SessionSelectionKey {
@@ -176,7 +189,8 @@ pub struct App {
     pub is_refreshing: bool,
     pub status_message: Option<String>,
     pub creating_profile_input: Option<String>,
-    pub resume_in_dir_modal: Option<ResumeInDirModal>,
+    pub dir_prompt_modal: Option<DirPromptModal>,
+    pub profile_picker_modal: Option<ProfilePickerModal>,
     pub should_quit: bool,
 }
 
@@ -213,7 +227,8 @@ impl App {
             is_refreshing: true,
             status_message: None,
             creating_profile_input: None,
-            resume_in_dir_modal: None,
+            dir_prompt_modal: None,
+            profile_picker_modal: None,
             should_quit: false,
         };
         app.refresh_local_config();
@@ -392,6 +407,23 @@ impl App {
         }
     }
 
+    pub fn active_workspace_session_counts(&self) -> (usize, usize) {
+        let active_ws_name = self.store.unique_workspace_name(&self.active_workspace);
+        let mut total = 0usize;
+        let mut live = 0usize;
+        for s in &self.all_sessions {
+            if s.workspace_name == active_ws_name
+                || s.host_workspace.as_deref() == Some(self.active_workspace.as_path())
+            {
+                total += 1;
+                if s.is_live() {
+                    live += 1;
+                }
+            }
+        }
+        (total, live)
+    }
+
     pub fn launch_items(&self) -> Vec<LaunchItem> {
         let mut items = Vec::new();
         if let Some(tool) = self.last_tool {
@@ -425,27 +457,12 @@ impl App {
             action: LaunchAction::Launch(Tool::OpenCode),
         });
         items.push(LaunchItem {
-            label: format!(
-                "Project SSH Agent: [ {} ]",
-                if self.ssh_enabled {
-                    "Enabled"
-                } else {
-                    "Disabled"
-                }
-            ),
-            action: LaunchAction::ToggleSsh,
+            label: "Open / Create Workspace Folder...  [w]".into(),
+            action: LaunchAction::SelectWorkspace,
         });
         items.push(LaunchItem {
-            label: format!(
-                "Claude Tracking Hooks ({}): [ {} ]",
-                self.active_profile,
-                if self.active_profile_hooks_installed {
-                    "Installed"
-                } else {
-                    "Not Installed"
-                }
-            ),
-            action: LaunchAction::ToggleHooks,
+            label: "Choose / Create Profile...  [p]".into(),
+            action: LaunchAction::SelectProfile,
         });
         items.push(LaunchItem {
             label: format!(
@@ -513,9 +530,14 @@ impl App {
             return None;
         }
 
-        // Handle inline "Resume in Directory" modal input if active
-        if self.resume_in_dir_modal.is_some() {
-            return self.handle_resume_in_dir_key(key);
+        // Handle inline Directory Prompt modal (Open/Create Folder or Resume in Dir) if active
+        if self.dir_prompt_modal.is_some() {
+            return self.handle_dir_prompt_key(key);
+        }
+
+        // Handle inline Profile Picker modal if active
+        if self.profile_picker_modal.is_some() {
+            return self.handle_profile_picker_key(key);
         }
 
         // Handle inline "Create New Profile" modal input if active
@@ -624,6 +646,12 @@ impl App {
                     self.launch_selected = (self.launch_selected + 1) % len;
                 }
             }
+            KeyCode::Char('w') => {
+                self.open_select_workspace_modal();
+            }
+            KeyCode::Char('p') => {
+                self.open_profile_picker_modal();
+            }
             KeyCode::Char('s') => {
                 let next = !self.ssh_enabled;
                 if let Err(e) = self.store.set_project_ssh_agent(&self.active_workspace, next) {
@@ -656,23 +684,11 @@ impl App {
                                 container_workspace_name: None,
                             }));
                         }
-                        LaunchAction::ToggleSsh => {
-                            let next = !self.ssh_enabled;
-                            let _ = self
-                                .store
-                                .set_project_ssh_agent(&self.active_workspace, next);
-                            self.ssh_enabled = next;
-                            self.status_message = Some(format!(
-                                "Project SSH Agent {}",
-                                if next { "enabled" } else { "disabled" }
-                            ));
+                        LaunchAction::SelectWorkspace => {
+                            self.open_select_workspace_modal();
                         }
-                        LaunchAction::ToggleHooks => {
-                            let prof = self.active_profile.clone();
-                            self.toggle_hooks_for_profile(&prof);
-                            return Some(UiEffect::TriggerRefresh {
-                                include_images: false,
-                            });
+                        LaunchAction::SelectProfile => {
+                            self.open_profile_picker_modal();
                         }
                         LaunchAction::OpenSessions => {
                             self.tab = Tab::Sessions;
@@ -993,7 +1009,7 @@ impl App {
         None
     }
 
-    fn open_resume_in_dir_modal(&mut self, sess: &AiSession, tool: Tool, reason: String) {
+    fn collect_dir_suggestions(&self) -> Vec<PathBuf> {
         let mut suggestions: Vec<PathBuf> = Vec::new();
         if self.active_workspace.is_dir() {
             suggestions.push(self.active_workspace.clone());
@@ -1003,6 +1019,11 @@ impl App {
                 suggestions.push(recent.path.clone());
             }
         }
+        suggestions
+    }
+
+    fn open_select_workspace_modal(&mut self) {
+        let suggestions = self.collect_dir_suggestions();
         let initial_input = suggestions
             .first()
             .map(|p| self.store.format_display_path(p))
@@ -1013,13 +1034,40 @@ impl App {
             Some(0)
         };
 
-        self.resume_in_dir_modal = Some(ResumeInDirModal {
-            tool,
-            session_tool: sess.tool,
-            session_id: sess.session_id.clone(),
-            session_name: sess.display_session_name(),
-            profile: sess.profile.clone(),
-            container_workspace_name: sess.container_workspace_mount_name(),
+        self.dir_prompt_modal = Some(DirPromptModal {
+            purpose: DirPromptPurpose::SelectWorkspace,
+            reason: "Open an existing folder or type a new path to create a workspace:".into(),
+            input: initial_input,
+            suggestions,
+            suggestion_idx,
+            confirm_create_path: None,
+            hint: None,
+            error: None,
+            dir_picker: None,
+        });
+    }
+
+    fn open_resume_in_dir_modal(&mut self, sess: &AiSession, tool: Tool, reason: String) {
+        let suggestions = self.collect_dir_suggestions();
+        let initial_input = suggestions
+            .first()
+            .map(|p| self.store.format_display_path(p))
+            .unwrap_or_else(|| self.store.format_display_path(&self.active_workspace));
+        let suggestion_idx = if suggestions.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
+
+        self.dir_prompt_modal = Some(DirPromptModal {
+            purpose: DirPromptPurpose::ResumeSession {
+                tool,
+                session_tool: sess.tool,
+                session_id: sess.session_id.clone(),
+                session_name: sess.display_session_name(),
+                profile: sess.profile.clone(),
+                container_workspace_name: sess.container_workspace_mount_name(),
+            },
             reason,
             input: initial_input,
             suggestions,
@@ -1029,6 +1077,76 @@ impl App {
             error: None,
             dir_picker: None,
         });
+    }
+
+    fn open_profile_picker_modal(&mut self) {
+        let selected = self
+            .profiles
+            .iter()
+            .position(|p| p == &self.active_profile)
+            .unwrap_or(0);
+        self.profile_picker_modal = Some(ProfilePickerModal { selected });
+    }
+
+    fn handle_profile_picker_key(&mut self, key: KeyEvent) -> Option<UiEffect> {
+        let Some(mut modal) = self.profile_picker_modal.take() else {
+            return None;
+        };
+        let total = self.profiles.len() + 1; // last row is "+ Create new profile..."
+        match key.code {
+            KeyCode::Esc => {
+                return None;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                modal.selected = if modal.selected == 0 {
+                    total - 1
+                } else {
+                    modal.selected - 1
+                };
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                modal.selected = (modal.selected + 1) % total;
+            }
+            KeyCode::Char('n') => {
+                self.creating_profile_input = Some(String::new());
+                return None;
+            }
+            KeyCode::Char('H') => {
+                if let Some(prof) = self.profiles.get(modal.selected).cloned() {
+                    self.toggle_hooks_for_profile(&prof);
+                    self.profile_picker_modal = Some(modal);
+                    return Some(UiEffect::TriggerRefresh {
+                        include_images: false,
+                    });
+                }
+            }
+            KeyCode::Enter => {
+                if modal.selected >= self.profiles.len() {
+                    self.creating_profile_input = Some(String::new());
+                    return None;
+                }
+                if let Some(prof) = self.profiles.get(modal.selected).cloned() {
+                    match self
+                        .store
+                        .set_active_profile(&prof, Some(&self.active_workspace))
+                    {
+                        Ok(()) => {
+                            self.active_profile = prof.clone();
+                            self.status_message =
+                                Some(format!("Switched active profile to '{prof}'."));
+                            self.refresh_local_config();
+                        }
+                        Err(e) => {
+                            self.status_message = Some(format!("Error: {e}"));
+                        }
+                    }
+                }
+                return None;
+            }
+            _ => {}
+        }
+        self.profile_picker_modal = Some(modal);
+        None
     }
 
     pub fn expand_user_path(&self, raw: &str) -> Option<PathBuf> {
@@ -1066,16 +1184,71 @@ impl App {
         })
     }
 
-    fn handle_resume_in_dir_key(&mut self, key: KeyEvent) -> Option<UiEffect> {
-        let Some(mut modal) = self.resume_in_dir_modal.take() else {
+    fn finish_dir_prompt(
+        &mut self,
+        target: PathBuf,
+        purpose: DirPromptPurpose,
+        created: bool,
+    ) -> Option<UiEffect> {
+        match purpose {
+            DirPromptPurpose::SelectWorkspace => {
+                let resolved = resolve_path(&target);
+                self.active_workspace = resolved.clone();
+                if let Some(mapped) = self.store.get_project_profile(&resolved) {
+                    self.active_profile = mapped;
+                }
+                let disp = self.store.format_display_path(&resolved);
+                let verb = if created {
+                    "Created and selected workspace"
+                } else {
+                    "Selected workspace"
+                };
+                self.status_message = Some(format!(
+                    "{verb}: {disp} (profile: {})",
+                    self.active_profile
+                ));
+                self.refresh_local_config();
+                None
+            }
+            DirPromptPurpose::ResumeSession {
+                tool,
+                session_id,
+                profile,
+                container_workspace_name,
+                ..
+            } => {
+                let resolved = resolve_path(&target);
+                let ssh_enabled = self.store.should_mount_ssh_agent(&resolved);
+                Some(UiEffect::Launch(LaunchOptions {
+                    tool,
+                    workspace: resolved,
+                    profile,
+                    resume_session_id: Some(session_id),
+                    ssh_agent_enabled: ssh_enabled,
+                    container_workspace_name,
+                }))
+            }
+        }
+    }
+
+    fn handle_dir_prompt_key(&mut self, key: KeyEvent) -> Option<UiEffect> {
+        let Some(mut modal) = self.dir_prompt_modal.take() else {
             return None;
+        };
+
+        let selected_hint = match &modal.purpose {
+            DirPromptPurpose::SelectWorkspace => {
+                "Directory selected — press Enter to open workspace."
+            }
+            DirPromptPurpose::ResumeSession { .. } => {
+                "Directory selected — press Enter to resume."
+            }
         };
 
         // If Directory Browser mode is open inside the modal, route keys to DirPicker
         if let Some(mut picker) = modal.dir_picker.take() {
             match key.code {
                 KeyCode::Esc => {
-                    // Return to text input / recents view
                     modal.hint = None;
                 }
                 KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -1094,7 +1267,6 @@ impl App {
                     modal.dir_picker = Some(picker);
                 }
                 KeyCode::Right => {
-                    // Only drill into a subdirectory (never auto-select UseCurrent on Right)
                     let entries = picker.visible_entries();
                     if matches!(
                         entries.get(picker.selected),
@@ -1110,8 +1282,7 @@ impl App {
                         modal.suggestion_idx = None;
                         modal.confirm_create_path = None;
                         modal.error = None;
-                        modal.hint =
-                            Some("Directory selected — press Enter to resume.".to_string());
+                        modal.hint = Some(selected_hint.to_string());
                     } else {
                         modal.dir_picker = Some(picker);
                     }
@@ -1122,7 +1293,7 @@ impl App {
                     modal.suggestion_idx = None;
                     modal.confirm_create_path = None;
                     modal.error = None;
-                    modal.hint = Some("Directory selected — press Enter to resume.".to_string());
+                    modal.hint = Some(selected_hint.to_string());
                 }
                 KeyCode::Backspace => {
                     if !picker.pop_filter_char() {
@@ -1149,13 +1320,16 @@ impl App {
                     modal.dir_picker = Some(picker);
                 }
             }
-            self.resume_in_dir_modal = Some(modal);
+            self.dir_prompt_modal = Some(modal);
             return None;
         }
 
         match key.code {
             KeyCode::Esc => {
-                self.status_message = Some("Canceled resume.".into());
+                self.status_message = Some(match modal.purpose {
+                    DirPromptPurpose::SelectWorkspace => "Canceled folder selection.".into(),
+                    DirPromptPurpose::ResumeSession { .. } => "Canceled resume.".into(),
+                });
                 return None;
             }
             KeyCode::Tab => {
@@ -1228,47 +1402,30 @@ impl App {
             KeyCode::Enter => {
                 let Some(target) = self.expand_user_path(&modal.input) else {
                     modal.error = Some("Directory path cannot be empty.".into());
-                    self.resume_in_dir_modal = Some(modal);
+                    self.dir_prompt_modal = Some(modal);
                     return None;
                 };
 
                 if target.is_dir() {
-                    let ssh_enabled = self.store.should_mount_ssh_agent(&target);
-                    return Some(UiEffect::Launch(LaunchOptions {
-                        tool: modal.tool,
-                        workspace: target,
-                        profile: modal.profile,
-                        resume_session_id: Some(modal.session_id),
-                        ssh_agent_enabled: ssh_enabled,
-                        container_workspace_name: modal.container_workspace_name,
-                    }));
+                    return self.finish_dir_prompt(target, modal.purpose, false);
                 }
 
                 if target.exists() {
                     modal.error = Some("Path exists and is not a directory.".into());
                     modal.confirm_create_path = None;
-                    self.resume_in_dir_modal = Some(modal);
+                    self.dir_prompt_modal = Some(modal);
                     return None;
                 }
 
                 if modal.confirm_create_path.as_ref() == Some(&target) {
                     match std::fs::create_dir_all(&target) {
                         Ok(()) => {
-                            let resolved = resolve_path(&target);
-                            let ssh_enabled = self.store.should_mount_ssh_agent(&resolved);
-                            return Some(UiEffect::Launch(LaunchOptions {
-                                tool: modal.tool,
-                                workspace: resolved,
-                                profile: modal.profile,
-                                resume_session_id: Some(modal.session_id),
-                                ssh_agent_enabled: ssh_enabled,
-                                container_workspace_name: modal.container_workspace_name,
-                            }));
+                            return self.finish_dir_prompt(target, modal.purpose, true);
                         }
                         Err(e) => {
                             modal.error = Some(format!("Failed to create directory: {e}"));
                             modal.confirm_create_path = None;
-                            self.resume_in_dir_modal = Some(modal);
+                            self.dir_prompt_modal = Some(modal);
                             return None;
                         }
                     }
@@ -1276,14 +1433,14 @@ impl App {
                     modal.confirm_create_path = Some(target);
                     modal.hint = None;
                     modal.error = None;
-                    self.resume_in_dir_modal = Some(modal);
+                    self.dir_prompt_modal = Some(modal);
                     return None;
                 }
             }
             _ => {}
         }
 
-        self.resume_in_dir_modal = Some(modal);
+        self.dir_prompt_modal = Some(modal);
         None
     }
 
@@ -1807,9 +1964,15 @@ mod tests {
         // Selecting index 1 (unresolved): first Enter opens modal, does NOT immediately launch
         app.sessions_selected = 1;
         assert!(app.handle_key(enter).is_none());
-        let modal = app.resume_in_dir_modal.as_ref().expect("modal should open");
-        assert_eq!(modal.session_id, "codex-missing");
-        assert_eq!(modal.container_workspace_name.as_deref(), Some("temp2"));
+        let modal = app.dir_prompt_modal.as_ref().expect("modal should open");
+        assert!(matches!(
+            &modal.purpose,
+            DirPromptPurpose::ResumeSession {
+                session_id,
+                container_workspace_name,
+                ..
+            } if session_id == "codex-missing" && container_workspace_name.as_deref() == Some("temp2")
+        ));
         assert_eq!(modal.input, "~/current-project");
 
         // Pressing Enter inside modal confirms active_dir and preserves /workspace/temp2 mount
@@ -1821,12 +1984,12 @@ mod tests {
             }
             other => panic!("Expected UiEffect::Launch, got {:?}", other.is_some()),
         }
-        assert!(app.resume_in_dir_modal.is_none());
+        assert!(app.dir_prompt_modal.is_none());
 
         // Selecting index 3 (deleted): Enter opens modal; typing a brand-new dir asks confirm then mkdirs
         app.sessions_selected = 3;
         assert!(app.handle_key(enter).is_none());
-        assert!(app.resume_in_dir_modal.is_some());
+        assert!(app.dir_prompt_modal.is_some());
 
         // Clear input with Ctrl+U and type "~/brand-new-dir"
         app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
@@ -1841,7 +2004,7 @@ mod tests {
         assert!(app.handle_key(enter).is_none());
         assert!(!new_dir.exists());
         assert_eq!(
-            app.resume_in_dir_modal
+            app.dir_prompt_modal
                 .as_ref()
                 .and_then(|m| m.confirm_create_path.as_deref()),
             Some(new_dir.as_path())
@@ -1863,9 +2026,9 @@ mod tests {
         assert!(app
             .handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE))
             .is_none());
-        assert!(app.resume_in_dir_modal.is_some());
+        assert!(app.dir_prompt_modal.is_some());
         assert!(app.handle_key(esc).is_none());
-        assert!(app.resume_in_dir_modal.is_none());
+        assert!(app.dir_prompt_modal.is_none());
 
         // Pressing Enter on index 5 launches directly in legacy_host_dir preserving container mount
         match app.handle_key(enter) {
@@ -1910,14 +2073,14 @@ mod tests {
         }
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(
-            app.resume_in_dir_modal.as_ref().unwrap().input,
+            app.dir_prompt_modal.as_ref().unwrap().input,
             "~/projects/"
         );
 
         // Press Ctrl+B -> opens DirPicker at ~/projects
         app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
         let picker = app
-            .resume_in_dir_modal
+            .dir_prompt_modal
             .as_ref()
             .unwrap()
             .dir_picker
@@ -1930,7 +2093,7 @@ mod tests {
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
         app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
-        let modal = app.resume_in_dir_modal.as_ref().unwrap();
+        let modal = app.dir_prompt_modal.as_ref().unwrap();
         assert!(modal.dir_picker.is_none());
         assert_eq!(modal.input, "~/projects/target-repo");
 
@@ -2058,5 +2221,73 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
         assert_eq!(app.recent_group_by, RecentGroupBy::Flat);
         assert_eq!(app.recent_rows().len(), 2);
+    }
+
+    #[test]
+    fn launch_tab_select_workspace_and_profile_picker_modals_work() {
+        let tmp = TempDir::new().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let start_dir = home.join("start-proj");
+        let work_dir = home.join("work-proj");
+        std::fs::create_dir_all(&start_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let store = ProfileStore::with_home(home.clone());
+        store.ensure_profile_dirs("default").unwrap();
+        store.ensure_profile_dirs("work").unwrap();
+        store.set_project_profile(&work_dir, "work").unwrap();
+
+        let mut app = App::new(store, start_dir, Tab::Launch);
+        assert_eq!(app.active_profile, "default");
+
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+
+        // 1. Press 'w' -> opens SelectWorkspace modal; typing "~/work-proj" switches workspace & mapped profile
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        assert!(matches!(
+            app.dir_prompt_modal.as_ref().map(|m| &m.purpose),
+            Some(DirPromptPurpose::SelectWorkspace)
+        ));
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        for ch in "~/work-proj".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert!(app.handle_key(enter).is_none());
+        assert!(app.dir_prompt_modal.is_none());
+        assert_eq!(app.active_workspace, work_dir);
+        assert_eq!(app.active_profile, "work");
+
+        // 2. Press 'w' and enter a brand-new folder -> two Enters create it & preserve current profile ("work")
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        for ch in "~/fresh-proj".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let fresh_dir = home.join("fresh-proj");
+        assert!(app.handle_key(enter).is_none());
+        assert!(!fresh_dir.exists());
+        assert!(app.handle_key(enter).is_none());
+        assert!(fresh_dir.is_dir());
+        assert_eq!(app.active_workspace, fresh_dir);
+        assert_eq!(app.active_profile, "work");
+
+        // 3. Press 'p' -> opens ProfilePickerModal; 'H' toggles hooks; Enter switches to "default"; 'n' opens creator
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        assert!(app.profile_picker_modal.is_some());
+        let effect = app.handle_key(KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT));
+        assert!(matches!(effect, Some(UiEffect::TriggerRefresh { .. })));
+        assert!(app.profile_has_hooks("work"));
+
+        // Move selection to "default" (idx 0) and press Enter
+        app.profile_picker_modal.as_mut().unwrap().selected = 0;
+        app.handle_key(enter);
+        assert!(app.profile_picker_modal.is_none());
+        assert_eq!(app.active_profile, "default");
+
+        // Re-open with 'p' and press 'n' -> transitions to creating_profile_input
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert!(app.profile_picker_modal.is_none());
+        assert!(app.creating_profile_input.is_some());
     }
 }
