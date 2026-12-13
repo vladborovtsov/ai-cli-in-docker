@@ -586,7 +586,83 @@ pub fn stop_container(container_id: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn build_image(repo_dir: &Path, tool: Tool, no_cache: bool) -> Result<ExitStatus> {
+pub const BUILDABLE_TOOLS: [Tool; 4] = [
+    Tool::Claude,
+    Tool::Antigravity,
+    Tool::Codex,
+    Tool::OpenCode,
+];
+
+pub fn is_valid_repo_dir(dir: &Path) -> bool {
+    dir.is_dir() && dir.join(Tool::Claude.dockerfile_name()).is_file()
+}
+
+/// Resolves the repository root containing `Dockerfile.<tool>` in priority order:
+/// 1. Explicit `--repo-dir`
+/// 2. `AI_DOCKER_REPO_DIR` environment variable
+/// 3. Saved `~/.ai-docker-profiles/repo-dir`
+/// 4. Ancestors of current working directory
+/// 5. Ancestors of current executable
+/// 6. Parent of compile-time `CARGO_MANIFEST_DIR` (works after `cargo install --path cli`)
+pub fn resolve_repo_dir(store: &ProfileStore, explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = explicit {
+        if is_valid_repo_dir(dir) {
+            return Some(resolve_path(dir));
+        }
+        return None;
+    }
+
+    if let Ok(env_dir) = env::var("AI_DOCKER_REPO_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if is_valid_repo_dir(&p) {
+                return Some(resolve_path(&p));
+            }
+        }
+    }
+
+    if let Some(saved) = store.get_saved_repo_dir() {
+        if is_valid_repo_dir(&saved) {
+            return Some(resolve_path(&saved));
+        }
+    }
+
+    if let Ok(cwd) = env::current_dir() {
+        if let Some(found) = find_repo_in_ancestors(&cwd) {
+            return Some(found);
+        }
+    }
+
+    if let Ok(exe) = env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            if let Some(found) = find_repo_in_ancestors(parent) {
+                return Some(found);
+            }
+        }
+    }
+
+    if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
+        if let Some(found) = find_repo_in_ancestors(Path::new(manifest_dir)) {
+            return Some(found);
+        }
+    }
+
+    None
+}
+
+fn find_repo_in_ancestors(start: &Path) -> Option<PathBuf> {
+    let mut cur = Some(start);
+    while let Some(dir) = cur {
+        if is_valid_repo_dir(dir) {
+            return Some(resolve_path(dir));
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+pub fn build_command(repo_dir: &Path, tool: Tool, no_cache: bool) -> Result<Command> {
     let dockerfile = repo_dir.join(tool.dockerfile_name());
     if !dockerfile.is_file() {
         bail!("Dockerfile not found: {}", dockerfile.display());
@@ -601,6 +677,11 @@ pub fn build_image(repo_dir: &Path, tool: Tool, no_cache: bool) -> Result<ExitSt
         .arg("-t")
         .arg(tool.image_name())
         .arg(repo_dir);
+    Ok(cmd)
+}
+
+pub fn build_image(repo_dir: &Path, tool: Tool, no_cache: bool) -> Result<ExitStatus> {
+    let mut cmd = build_command(repo_dir, tool, no_cache)?;
     cmd.status().context("Failed to run `docker build`")
 }
 
@@ -766,6 +847,41 @@ mod tests {
         assert_eq!(
             Tool::Antigravity.default_ai_command(Some("conv-42")),
             "agy --conversation 'conv-42'"
+        );
+    }
+
+    #[test]
+    fn resolve_repo_dir_checks_explicit_saved_and_ancestors() {
+        let tmp = TempDir::new().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let store = ProfileStore::with_home(home.clone());
+
+        let fake_repo = home.join("my-repo");
+        let nested = fake_repo.join("cli").join("src");
+        let not_a_repo = home.join("other-dir");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&not_a_repo).unwrap();
+        std::fs::write(fake_repo.join("Dockerfile.claude"), "FROM ubuntu:24.04\n").unwrap();
+
+        // Explicit valid repo succeeds; invalid explicit returns None
+        assert_eq!(
+            resolve_repo_dir(&store, Some(&fake_repo)).as_deref(),
+            Some(fake_repo.as_path())
+        );
+        assert!(resolve_repo_dir(&store, Some(&not_a_repo)).is_none());
+
+        // Ancestor lookup finds fake_repo from nested child dir
+        assert_eq!(
+            find_repo_in_ancestors(&nested).as_deref(),
+            Some(fake_repo.as_path())
+        );
+        assert!(find_repo_in_ancestors(&not_a_repo).is_none());
+
+        // Saved repo dir round-trip
+        store.set_saved_repo_dir(&fake_repo).unwrap();
+        assert_eq!(
+            store.get_saved_repo_dir().as_deref(),
+            Some(fake_repo.as_path())
         );
     }
 }

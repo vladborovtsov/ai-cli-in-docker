@@ -1,12 +1,12 @@
-use crate::docker::Tool;
+use crate::docker::{is_valid_repo_dir, Tool, BUILDABLE_TOOLS};
 use crate::sessions::{format_relative_time, SessionState, SessionTool};
 use crate::tui::dir_picker::{DirPicker, DirPickerEntry};
 use crate::tui::grouping::{
     format_tokens_compact, RecentGroupBy, RecentRow, SessionGroupBy, SessionRow,
 };
 use crate::tui::{
-    App, DirPromptModal, DirPromptPurpose, LaunchAction, ProfilePickerModal, SessionFilter, Tab,
-    WorkspacePane,
+    ActiveBuild, App, BuildModal, DirPromptModal, DirPromptPurpose, LaunchAction,
+    ProfilePickerModal, SessionFilter, Tab, WorkspacePane,
 };
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -36,7 +36,11 @@ pub fn render(frame: &mut Frame, app: &App) {
 
     render_footer(frame, app, chunks[2]);
 
-    if let Some(input) = &app.creating_profile_input {
+    if let Some(build) = app.active_build.as_ref().filter(|b| b.visible) {
+        render_build_log_modal(frame, app, build);
+    } else if let Some(modal) = &app.build_modal {
+        render_build_picker_modal(frame, app, modal);
+    } else if let Some(input) = &app.creating_profile_input {
         render_create_profile_modal(frame, input);
     } else if let Some(modal) = &app.profile_picker_modal {
         render_profile_picker_modal(frame, app, modal);
@@ -211,12 +215,12 @@ fn render_launch_tab(frame: &mut Frame, app: &App, area: Rect) {
                 };
                 ListItem::new(Line::from(vec![Span::raw(format!("  {}", it.label)), badge]))
             }
-            LaunchAction::SelectWorkspace | LaunchAction::SelectProfile => {
-                ListItem::new(Line::from(Span::styled(
-                    format!("  {}", it.label),
-                    Style::default().fg(Color::Cyan),
-                )))
-            }
+            LaunchAction::SelectWorkspace
+            | LaunchAction::SelectProfile
+            | LaunchAction::BuildImages => ListItem::new(Line::from(Span::styled(
+                format!("  {}", it.label),
+                Style::default().fg(Color::Cyan),
+            ))),
             LaunchAction::OpenSessions => ListItem::new(Line::from(format!("  {}", it.label))),
         })
         .collect();
@@ -277,7 +281,7 @@ fn render_launch_tab(frame: &mut Frame, app: &App, area: Rect) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(" Docker Images "),
+                .title(" Docker Images — 'b' build "),
         )
         .wrap(Wrap { trim: true });
     frame.render_widget(images_panel, right_rows[0]);
@@ -977,26 +981,63 @@ fn render_workspaces_tab(frame: &mut Frame, app: &App, area: Rect) {
 fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     let help = match app.tab {
         Tab::Launch => {
-            "↑/↓: Move | Enter: Run | w: Folder | p: Profile | s: SSH | h: Hooks | Tab/1-3: Tabs | r: Refresh | q: Quit"
+            "↑/↓: Move | Enter: Run | w: Folder | p: Profile | b: Build | s: SSH | h: Hooks | Tab/1-3: Tabs | r: Refresh | q: Quit"
         }
         Tab::Sessions => {
-            "↑/↓: Select | Enter: Resume/Fold | w: Resume in Dir | g: Group | z: Fold All | f: Filter | t: Tool | a: Attach | x: Stop | h: Hooks | q: Quit"
+            "↑/↓: Select | Enter: Resume/Fold | w: Resume in Dir | g: Group | z: Fold All | f: Filter | t: Tool | b: Build | a: Attach | x: Stop | q: Quit"
         }
         Tab::Workspaces => {
-            "←/→/Space: Pane/Fold | ↑/↓: Move | Enter: Activate/Fold | g: Group | z: Fold All | n: New Profile | H: Hooks | Tab/1-3: Tabs | q: Quit"
+            "←/→/Space: Pane/Fold | ↑/↓: Move | Enter: Activate/Fold | g: Group | z: Fold All | n: New Profile | H: Hooks | b: Build | q: Quit"
         }
     };
 
-    let status_line = match &app.status_message {
-        Some(msg) => {
-            if app.is_refreshing {
-                Line::from(vec![
-                    Span::styled(msg.clone(), Style::default().fg(Color::Yellow)),
-                    Span::styled("  (refreshing...)", Style::default().fg(Color::DarkGray)),
-                ])
+    let bg_build_span: Option<Span<'static>> = app
+        .active_build
+        .as_ref()
+        .filter(|b| !b.visible)
+        .map(|b| {
+            if b.is_running() {
+                Span::styled(
+                    format!(
+                        "  [BUILDING {} ({}/{}) — 'b' log]",
+                        b.current_tool.image_name(),
+                        b.current_index + 1,
+                        b.targets.len()
+                    ),
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )
             } else {
-                Line::from(Span::styled(msg.clone(), Style::default().fg(Color::Yellow)))
+                let ok = b
+                    .finished
+                    .as_ref()
+                    .is_some_and(|o| !o.cancelled && o.failed.is_empty());
+                Span::styled(
+                    if ok {
+                        "  [BUILD DONE — 'b' log]".to_string()
+                    } else {
+                        "  [BUILD FINISHED — 'b' log]".to_string()
+                    },
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(if ok { Color::Green } else { Color::Red })
+                        .add_modifier(Modifier::BOLD),
+                )
             }
+        });
+
+    let mut status_spans = match &app.status_message {
+        Some(msg) => {
+            let mut spans = vec![Span::styled(msg.clone(), Style::default().fg(Color::Yellow))];
+            if app.is_refreshing {
+                spans.push(Span::styled(
+                    "  (refreshing...)",
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+            spans
         }
         None => {
             let text = if !app.initial_load_done {
@@ -1006,9 +1047,13 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             } else {
                 "Auto-refreshing in background (1.5s)"
             };
-            Line::from(Span::styled(text, Style::default().fg(Color::DarkGray)))
+            vec![Span::styled(text, Style::default().fg(Color::DarkGray))]
         }
     };
+    if let Some(bg_span) = bg_build_span {
+        status_spans.push(bg_span);
+    }
+    let status_line = Line::from(status_spans);
 
     let footer = Paragraph::new(vec![
         status_line,
@@ -1238,6 +1283,30 @@ fn render_dir_prompt_modal(frame: &mut Frame, app: &App, modal: &DirPromptModal)
                 Span::styled(mount_preview, Style::default().fg(Color::Green)),
             ]));
         }
+        DirPromptPurpose::SelectRepoDir { .. } => {
+            let (status_text, status_color) = match app.expand_user_path(&modal.input) {
+                Some(target) if is_valid_repo_dir(&target) => (
+                    format!(
+                        "Valid repository (Dockerfile.claude found): {}",
+                        app.store.format_display_path(&target)
+                    ),
+                    Color::Green,
+                ),
+                Some(target) if target.is_dir() => (
+                    "Folder does not contain Dockerfile.claude".to_string(),
+                    Color::Yellow,
+                ),
+                Some(_) => ("Folder does not exist".to_string(), Color::Red),
+                None => (
+                    "(type repo path, or press Ctrl+B to browse)".to_string(),
+                    Color::DarkGray,
+                ),
+            };
+            lines.push(Line::from(vec![
+                Span::styled("Status  : ", Style::default().fg(Color::Cyan)),
+                Span::styled(status_text, Style::default().fg(status_color)),
+            ]));
+        }
         DirPromptPurpose::SelectWorkspace => {
             let (status_text, status_color) = match app.expand_user_path(&modal.input) {
                 Some(target) if target.is_dir() => {
@@ -1342,9 +1411,16 @@ fn render_dir_prompt_modal(frame: &mut Frame, app: &App, modal: &DirPromptModal)
         }
     }
 
-    let action_label = if is_resume { "Resume" } else { "Open" };
+    let action_label = match &modal.purpose {
+        DirPromptPurpose::ResumeSession { .. } => "Resume",
+        DirPromptPurpose::SelectRepoDir { .. } => "Use Repo",
+        DirPromptPurpose::SelectWorkspace => "Open",
+    };
     let modal_title = match &modal.purpose {
         DirPromptPurpose::SelectWorkspace => " Open / Create Workspace Folder ".to_string(),
+        DirPromptPurpose::SelectRepoDir { .. } => {
+            " Select Dockerfiles Repository Directory ".to_string()
+        }
         DirPromptPurpose::ResumeSession { tool, .. } => {
             format!(" Resume {} in Host Directory ", tool.display_name())
         }
@@ -1436,6 +1512,24 @@ fn render_dir_picker_modal(
                 ),
             ])
         }
+        DirPromptPurpose::SelectRepoDir { .. } => {
+            let suffix = if is_valid_repo_dir(&highlighted_path) {
+                "  [Dockerfile.claude found]"
+            } else {
+                ""
+            };
+            Line::from(vec![
+                Span::styled("Repo    : ", Style::default().fg(Color::Cyan)),
+                Span::styled(
+                    format!("{highlighted_disp}{suffix}"),
+                    if is_valid_repo_dir(&highlighted_path) {
+                        Style::default().fg(Color::Green)
+                    } else {
+                        Style::default().fg(Color::Yellow)
+                    },
+                ),
+            ])
+        }
         DirPromptPurpose::SelectWorkspace => Line::from(vec![
             Span::styled("Select  : ", Style::default().fg(Color::Cyan)),
             Span::styled(highlighted_disp, Style::default().fg(Color::Green)),
@@ -1501,6 +1595,7 @@ fn render_dir_picker_modal(
 
     let browse_title = match &modal.purpose {
         DirPromptPurpose::SelectWorkspace => " Browse Workspace Folder ".to_string(),
+        DirPromptPurpose::SelectRepoDir { .. } => " Browse for Repository Folder ".to_string(),
         DirPromptPurpose::ResumeSession { tool, .. } => {
             format!(" Browse Host Directory — {} ", tool.display_name())
         }
@@ -1520,6 +1615,264 @@ fn render_dir_picker_modal(
                 .title(browse_title),
         )
         .wrap(Wrap { trim: false });
+    frame.render_widget(widget, area);
+}
+
+fn render_build_picker_modal(frame: &mut Frame, app: &App, modal: &BuildModal) {
+    let height = 14u16.min(frame.area().height.saturating_sub(2)).max(11);
+    let width_pct = if frame.area().width < 90 { 90 } else { 72 };
+    let area = centered_rect(width_pct, height, frame.area());
+    frame.render_widget(Clear, area);
+
+    let repo_span = match &modal.repo_dir {
+        Some(dir) => Span::styled(
+            app.store.format_display_path(dir),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
+        None => Span::styled(
+            "(not found — press 'd' to locate repository)",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ),
+    };
+
+    let cache_span = if modal.no_cache {
+        Span::styled(
+            "--no-cache [ON]  (fresh CLI upgrade)",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled(
+            "--no-cache [OFF]  (cached fast rebuild)",
+            Style::default().fg(Color::Yellow),
+        )
+    };
+
+    let mut lines: Vec<Line> = vec![
+        Line::from(vec![
+            Span::styled("Repo Dir : ", Style::default().fg(Color::Cyan)),
+            repo_span,
+            Span::styled("   [d] Change", Style::default().fg(Color::DarkGray)),
+        ]),
+        Line::from(vec![
+            Span::styled("Cache    : ", Style::default().fg(Color::Cyan)),
+            cache_span,
+            Span::styled("   [c] Toggle", Style::default().fg(Color::DarkGray)),
+        ]),
+        Line::from(""),
+    ];
+
+    let tool_built = |tool: Tool| -> bool {
+        match tool {
+            Tool::Claude | Tool::ClaudeAuto | Tool::ClaudeDangerous => app.image_statuses.claude,
+            Tool::Antigravity => app.image_statuses.antigravity,
+            Tool::Codex => app.image_statuses.codex,
+            Tool::OpenCode => app.image_statuses.opencode,
+        }
+    };
+
+    for (idx, &tool) in BUILDABLE_TOOLS.iter().enumerate() {
+        let selected = modal.selected == idx;
+        let marker = if selected { "▸ " } else { "  " };
+        let built = tool_built(tool);
+        let label = format!(
+            "{marker}{:<24} ({})",
+            tool.display_name(),
+            tool.image_name()
+        );
+        if selected {
+            let badge = if built { " [Built]" } else { " [Not Built]" };
+            lines.push(Line::from(Span::styled(
+                format!("{label}{badge}"),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        } else {
+            lines.push(Line::from(vec![
+                Span::raw(label),
+                if built {
+                    Span::styled(" [Built]", Style::default().fg(Color::Green))
+                } else {
+                    Span::styled(" [Not Built]", Style::default().fg(Color::Red))
+                },
+            ]));
+        }
+    }
+
+    let all_idx = BUILDABLE_TOOLS.len();
+    let all_selected = modal.selected == all_idx;
+    let all_marker = if all_selected { "▸ " } else { "  " };
+    lines.push(Line::from(Span::styled(
+        format!("{all_marker}Build All Images ({} images)", BUILDABLE_TOOLS.len()),
+        if all_selected {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        },
+    )));
+
+    if let Some(err) = &modal.error {
+        lines.push(Line::from(Span::styled(
+            format!("Error: {err}"),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )));
+    } else {
+        lines.push(Line::from(""));
+    }
+
+    lines.push(Line::from(Span::styled(
+        "Enter: Build in Modal | c/Space: Toggle --no-cache | d: Repo Dir | Esc: Cancel",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    let widget = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Yellow))
+                .title(" Build / Rebuild Docker Images "),
+        )
+        .wrap(Wrap { trim: false });
+    frame.render_widget(widget, area);
+}
+
+fn render_build_log_modal(frame: &mut Frame, app: &App, build: &ActiveBuild) {
+    let total_height = frame.area().height;
+    let height = ((total_height as u32 * 84) / 100)
+        .max(12)
+        .min(total_height.saturating_sub(2) as u32) as u16;
+    let width_pct = if frame.area().width < 90 { 94 } else { 88 };
+    let area = centered_rect(width_pct, height, frame.area());
+    frame.render_widget(Clear, area);
+
+    let (status_badge, border_color) = match &build.finished {
+        None if build.is_cancelling() => ("CANCELLING", Color::Yellow),
+        None => ("RUNNING", Color::Cyan),
+        Some(o) if o.cancelled => ("CANCELLED", Color::Yellow),
+        Some(o) if o.failed.is_empty() => ("DONE", Color::Green),
+        Some(_) => ("FAILED", Color::Red),
+    };
+
+    let title = format!(
+        " Building {} ({}) — {} [{}/{}] ",
+        build.current_tool.display_name(),
+        build.current_tool.image_name(),
+        status_badge,
+        build.current_index + 1,
+        build.targets.len().max(1)
+    );
+
+    let inner_height = area.height.saturating_sub(2) as usize;
+    // Reserve 4 lines inside the modal: meta header, divider, blank/outcome line, footer help
+    let log_viewport = inner_height.saturating_sub(4).max(3);
+    let total_lines = build.lines.len();
+    let max_scroll = total_lines.saturating_sub(log_viewport);
+    let effective_from_bottom = build.scroll_from_bottom.min(max_scroll);
+    let start_idx = max_scroll - effective_from_bottom;
+    let end_idx = (start_idx + log_viewport).min(total_lines);
+
+    let scroll_badge = if effective_from_bottom == 0 {
+        "FOLLOW".to_string()
+    } else {
+        format!("SCROLLED +{effective_from_bottom}")
+    };
+
+    let cache_tag = if build.no_cache {
+        "--no-cache"
+    } else {
+        "cached"
+    };
+
+    let mut lines: Vec<Line> = Vec::with_capacity(inner_height);
+    lines.push(Line::from(vec![
+        Span::styled("Repo: ", Style::default().fg(Color::Cyan)),
+        Span::raw(app.store.format_display_path(&build.repo_dir)),
+        Span::styled(
+            format!("  ·  {cache_tag}  ·  {total_lines} lines  ·  [{scroll_badge}]"),
+            Style::default().fg(Color::DarkGray),
+        ),
+    ]));
+
+    let divider_width = area.width.saturating_sub(4) as usize;
+    lines.push(Line::from(Span::styled(
+        "─".repeat(divider_width.min(200)),
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    for raw in &build.lines[start_idx..end_idx] {
+        let style = if raw.starts_with("=== ") || raw.starts_with("--- Finished") {
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD)
+        } else if raw.starts_with("--- Build failed")
+            || raw.starts_with("Error:")
+            || raw.starts_with("ERROR:")
+        {
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+        } else if raw.starts_with("--- Build cancelled") || raw.starts_with("Cancelling") {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else if raw.starts_with('#') {
+            Style::default().fg(Color::White)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        lines.push(Line::from(Span::styled(raw.clone(), style)));
+    }
+
+    // Pad unused log rows so footer stays anchored at bottom of modal
+    let rendered = end_idx.saturating_sub(start_idx);
+    for _ in rendered..log_viewport {
+        lines.push(Line::from(""));
+    }
+
+    if let Some(outcome) = &build.finished {
+        let (summary, color) = if outcome.cancelled {
+            ("Build cancelled.", Color::Yellow)
+        } else if outcome.failed.is_empty() {
+            (
+                "Build completed successfully! Image statuses refreshed.",
+                Color::Green,
+            )
+        } else {
+            (
+                "Build failed — scroll up to inspect errors.",
+                Color::Red,
+            )
+        };
+        lines.push(Line::from(Span::styled(
+            summary,
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(Span::styled(
+            "Enter/Esc: Close | r: Build Another | ↑/↓/PgUp/PgDn: Scroll | End: Bottom",
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "↑/↓/PgUp/PgDn: Scroll | End: Follow Tail | x: Cancel Build | Esc: Run in Background",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+
+    let widget = Paragraph::new(lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(border_color))
+            .title(title),
+    );
     frame.render_widget(widget, area);
 }
 

@@ -105,6 +105,25 @@ impl ProfileStore {
         self.profiles_root().join("project-ssh-settings")
     }
 
+    pub fn repo_dir_file(&self) -> PathBuf {
+        self.profiles_root().join("repo-dir")
+    }
+
+    pub fn get_saved_repo_dir(&self) -> Option<PathBuf> {
+        let content = fs::read_to_string(self.repo_dir_file()).ok()?;
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(PathBuf::from(trimmed))
+    }
+
+    pub fn set_saved_repo_dir(&self, dir: &Path) -> Result<()> {
+        let resolved = resolve_path(dir);
+        let path = self.repo_dir_file();
+        write_lines_atomic(&path, &[path_to_key(&resolved)])
+    }
+
     pub fn profile_paths(&self, profile: &str) -> ProfilePaths {
         let profile_name = if profile.trim().is_empty() {
             DEFAULT_PROFILE.to_string()

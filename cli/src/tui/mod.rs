@@ -1,3 +1,4 @@
+pub mod build_runner;
 pub mod dir_picker;
 pub mod grouping;
 pub mod views;
@@ -5,10 +6,12 @@ pub mod worker;
 
 use crate::config::{resolve_path, ProfileStore, RecentProject};
 use crate::docker::{
-    attach_container_tmux, launch_tool, ImageStatuses, LaunchOptions, RunningContainer, Tool,
+    attach_container_tmux, is_valid_repo_dir, launch_tool, resolve_repo_dir, ImageStatuses,
+    LaunchOptions, RunningContainer, Tool, BUILDABLE_TOOLS,
 };
 use crate::hooks::{hooks_installed, install_hooks, uninstall_hooks};
 use crate::sessions::{AiSession, SessionTool, StateSource};
+use build_runner::{BuildEvent, BuildRunner};
 use dir_picker::{autocomplete_directory_input, DirPicker};
 use grouping::{
     all_recent_group_keys, all_session_group_keys, build_recent_rows, build_session_rows,
@@ -100,6 +103,7 @@ pub enum LaunchAction {
     Launch(Tool),
     SelectWorkspace,
     SelectProfile,
+    BuildImages,
     OpenSessions,
 }
 
@@ -112,6 +116,10 @@ pub struct LaunchItem {
 #[derive(Debug, Clone)]
 pub enum DirPromptPurpose {
     SelectWorkspace,
+    SelectRepoDir {
+        no_cache: bool,
+        selected: usize,
+    },
     ResumeSession {
         tool: Tool,
         session_tool: SessionTool,
@@ -138,6 +146,90 @@ pub struct DirPromptModal {
 #[derive(Debug, Clone)]
 pub struct ProfilePickerModal {
     pub selected: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct BuildModal {
+    /// 0..4 => BUILDABLE_TOOLS[i], 4 => Build All Images
+    pub selected: usize,
+    pub no_cache: bool,
+    pub repo_dir: Option<PathBuf>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BuildOutcome {
+    pub succeeded: Vec<Tool>,
+    pub failed: Vec<Tool>,
+    pub cancelled: bool,
+}
+
+pub const MAX_BUILD_LOG_LINES: usize = 2000;
+
+pub struct ActiveBuild {
+    pub targets: Vec<Tool>,
+    pub current_index: usize,
+    pub current_tool: Tool,
+    pub no_cache: bool,
+    pub repo_dir: PathBuf,
+    pub lines: Vec<String>,
+    /// 0 means pinned to bottom (auto-follow live output); >0 is lines scrolled up from bottom.
+    pub scroll_from_bottom: usize,
+    pub visible: bool,
+    pub finished: Option<BuildOutcome>,
+    pub runner: Option<BuildRunner>,
+}
+
+impl ActiveBuild {
+    pub fn is_running(&self) -> bool {
+        self.finished.is_none()
+    }
+
+    pub fn is_cancelling(&self) -> bool {
+        self.runner
+            .as_ref()
+            .is_some_and(BuildRunner::is_cancelling)
+    }
+
+    pub fn push_line(&mut self, line: String) {
+        self.lines.push(line);
+        if self.scroll_from_bottom > 0 {
+            self.scroll_from_bottom = self.scroll_from_bottom.saturating_add(1);
+        }
+        if self.lines.len() > MAX_BUILD_LOG_LINES {
+            let excess = self.lines.len() - MAX_BUILD_LOG_LINES;
+            self.lines.drain(0..excess);
+            self.scroll_from_bottom = self.scroll_from_bottom.min(self.lines.len());
+        }
+    }
+
+    pub fn apply_event(&mut self, ev: BuildEvent) -> bool {
+        match ev {
+            BuildEvent::TargetStarted { index, tool } => {
+                self.current_index = index;
+                self.current_tool = tool;
+                false
+            }
+            BuildEvent::LogLine(line) => {
+                self.push_line(line);
+                false
+            }
+            BuildEvent::TargetFinished { success } => success,
+            BuildEvent::AllFinished {
+                succeeded,
+                failed,
+                cancelled,
+            } => {
+                self.finished = Some(BuildOutcome {
+                    succeeded,
+                    failed,
+                    cancelled,
+                });
+                self.runner = None;
+                true
+            }
+        }
+    }
 }
 
 enum SessionSelectionKey {
@@ -191,6 +283,8 @@ pub struct App {
     pub creating_profile_input: Option<String>,
     pub dir_prompt_modal: Option<DirPromptModal>,
     pub profile_picker_modal: Option<ProfilePickerModal>,
+    pub build_modal: Option<BuildModal>,
+    pub active_build: Option<ActiveBuild>,
     pub should_quit: bool,
 }
 
@@ -229,6 +323,8 @@ impl App {
             creating_profile_input: None,
             dir_prompt_modal: None,
             profile_picker_modal: None,
+            build_modal: None,
+            active_build: None,
             should_quit: false,
         };
         app.refresh_local_config();
@@ -465,6 +561,10 @@ impl App {
             action: LaunchAction::SelectProfile,
         });
         items.push(LaunchItem {
+            label: "Build / Rebuild Docker Images...  [b]".into(),
+            action: LaunchAction::BuildImages,
+        });
+        items.push(LaunchItem {
             label: format!(
                 "Inspect Tracked AI Sessions ({} total, {} live)",
                 self.all_sessions.len(),
@@ -530,7 +630,17 @@ impl App {
             return None;
         }
 
-        // Handle inline Directory Prompt modal (Open/Create Folder or Resume in Dir) if active
+        // Handle embedded live Build Log modal if visible
+        if self.active_build.as_ref().is_some_and(|b| b.visible) {
+            return self.handle_build_log_key(key);
+        }
+
+        // Handle inline Build Target Picker modal if active
+        if self.build_modal.is_some() {
+            return self.handle_build_modal_key(key);
+        }
+
+        // Handle inline Directory Prompt modal (Open/Create Folder, Repo Dir, or Resume in Dir) if active
         if self.dir_prompt_modal.is_some() {
             return self.handle_dir_prompt_key(key);
         }
@@ -618,6 +728,10 @@ impl App {
                     include_images: true,
                 });
             }
+            KeyCode::Char('b') => {
+                self.open_build_or_log();
+                return None;
+            }
             _ => {}
         }
 
@@ -689,6 +803,9 @@ impl App {
                         }
                         LaunchAction::SelectProfile => {
                             self.open_profile_picker_modal();
+                        }
+                        LaunchAction::BuildImages => {
+                            self.open_build_or_log();
                         }
                         LaunchAction::OpenSessions => {
                             self.tab = Tab::Sessions;
@@ -1079,6 +1196,237 @@ impl App {
         });
     }
 
+    fn open_build_or_log(&mut self) {
+        if let Some(build) = &mut self.active_build {
+            build.visible = true;
+            return;
+        }
+        self.open_build_modal(true, 0);
+    }
+
+    fn open_build_modal(&mut self, no_cache: bool, selected: usize) {
+        let repo_dir = resolve_repo_dir(&self.store, None);
+        if let Some(ref dir) = repo_dir {
+            let _ = self.store.set_saved_repo_dir(dir);
+        }
+        self.build_modal = Some(BuildModal {
+            selected: selected.min(BUILDABLE_TOOLS.len()),
+            no_cache,
+            repo_dir,
+            error: None,
+        });
+    }
+
+    fn open_select_repo_dir_modal(&mut self, no_cache: bool, selected: usize) {
+        let suggestions = self.collect_dir_suggestions();
+        let initial_input = resolve_repo_dir(&self.store, None)
+            .map(|p| self.store.format_display_path(&p))
+            .unwrap_or_else(|| self.store.format_display_path(&self.active_workspace));
+
+        self.dir_prompt_modal = Some(DirPromptModal {
+            purpose: DirPromptPurpose::SelectRepoDir { no_cache, selected },
+            reason: "Select the ai-cli-in-docker repository containing Dockerfile.claude:".into(),
+            input: initial_input,
+            suggestions,
+            suggestion_idx: None,
+            confirm_create_path: None,
+            hint: None,
+            error: None,
+            dir_picker: None,
+        });
+    }
+
+    pub fn start_build(&mut self, repo_dir: PathBuf, targets: Vec<Tool>, no_cache: bool) {
+        let Some(&first_tool) = targets.first() else {
+            return;
+        };
+        let _ = self.store.set_saved_repo_dir(&repo_dir);
+        let runner = BuildRunner::spawn(repo_dir.clone(), targets.clone(), no_cache);
+        self.active_build = Some(ActiveBuild {
+            targets,
+            current_index: 0,
+            current_tool: first_tool,
+            no_cache,
+            repo_dir,
+            lines: vec!["Starting docker build...".to_string()],
+            scroll_from_bottom: 0,
+            visible: true,
+            finished: None,
+            runner: Some(runner),
+        });
+    }
+
+    /// Drains streaming `BuildEvent`s from the background child build process.
+    /// Returns `true` when all targets finish so the caller can refresh Docker image statuses.
+    pub fn drain_build_events(&mut self) -> bool {
+        let mut completed = false;
+        let mut pending = Vec::new();
+        if let Some(build) = &self.active_build {
+            if let Some(runner) = &build.runner {
+                while let Some(ev) = runner.try_recv() {
+                    pending.push(ev);
+                }
+            }
+        }
+        if pending.is_empty() {
+            return false;
+        }
+        let mut finish_msg: Option<String> = None;
+        if let Some(build) = &mut self.active_build {
+            for ev in pending {
+                if build.apply_event(ev) {
+                    completed = true;
+                    if let Some(outcome) = &build.finished {
+                        finish_msg = Some(if outcome.cancelled {
+                            "Docker build cancelled.".to_string()
+                        } else if outcome.failed.is_empty() {
+                            format!(
+                                "Docker build succeeded ({} image(s) rebuilt).",
+                                outcome.succeeded.len()
+                            )
+                        } else {
+                            format!(
+                                "Docker build finished: {} succeeded, {} failed (press 'b' for log).",
+                                outcome.succeeded.len(),
+                                outcome.failed.len()
+                            )
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(msg) = finish_msg {
+            self.status_message = Some(msg);
+        }
+        completed
+    }
+
+    fn handle_build_modal_key(&mut self, key: KeyEvent) -> Option<UiEffect> {
+        let Some(mut modal) = self.build_modal.take() else {
+            return None;
+        };
+        let total = BUILDABLE_TOOLS.len() + 1; // 4 tools + "Build All Images"
+        match key.code {
+            KeyCode::Esc => {
+                return None;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                modal.selected = if modal.selected == 0 {
+                    total - 1
+                } else {
+                    modal.selected - 1
+                };
+                modal.error = None;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                modal.selected = (modal.selected + 1) % total;
+                modal.error = None;
+            }
+            KeyCode::Char('c') | KeyCode::Char(' ') => {
+                modal.no_cache = !modal.no_cache;
+                modal.error = None;
+            }
+            KeyCode::Char('d') => {
+                self.open_select_repo_dir_modal(modal.no_cache, modal.selected);
+                return None;
+            }
+            KeyCode::Enter => {
+                let Some(repo_dir) = modal.repo_dir.clone().filter(|p| is_valid_repo_dir(p)) else {
+                    modal.error = Some(
+                        "Repository directory with Dockerfile.claude not found — press 'd' to select it."
+                            .into(),
+                    );
+                    self.build_modal = Some(modal);
+                    return None;
+                };
+                let targets = if modal.selected >= BUILDABLE_TOOLS.len() {
+                    BUILDABLE_TOOLS.to_vec()
+                } else {
+                    vec![BUILDABLE_TOOLS[modal.selected]]
+                };
+                self.start_build(repo_dir, targets, modal.no_cache);
+                return None;
+            }
+            _ => {}
+        }
+        self.build_modal = Some(modal);
+        None
+    }
+
+    fn handle_build_log_key(&mut self, key: KeyEvent) -> Option<UiEffect> {
+        let mut close_finished = false;
+        let mut reopen_picker: Option<bool> = None;
+
+        if let Some(build) = &mut self.active_build {
+            match key.code {
+                KeyCode::Esc => {
+                    if build.is_running() {
+                        build.visible = false;
+                        self.status_message = Some(format!(
+                            "Building {} in background — press 'b' to view log.",
+                            build.current_tool.image_name()
+                        ));
+                    } else {
+                        close_finished = true;
+                    }
+                }
+                KeyCode::Enter => {
+                    if !build.is_running() {
+                        close_finished = true;
+                    }
+                }
+                KeyCode::Char('r') => {
+                    if !build.is_running() {
+                        reopen_picker = Some(build.no_cache);
+                        close_finished = true;
+                    }
+                }
+                KeyCode::Char('x') => {
+                    if let Some(runner) = &build.runner {
+                        if !runner.is_cancelling() {
+                            runner.cancel();
+                            build.push_line("Cancelling docker build...".to_string());
+                            self.status_message = Some("Cancelling docker build...".into());
+                        }
+                    }
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    build.scroll_from_bottom = build
+                        .scroll_from_bottom
+                        .saturating_add(1)
+                        .min(build.lines.len());
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    build.scroll_from_bottom = build.scroll_from_bottom.saturating_sub(1);
+                }
+                KeyCode::PageUp => {
+                    build.scroll_from_bottom = build
+                        .scroll_from_bottom
+                        .saturating_add(10)
+                        .min(build.lines.len());
+                }
+                KeyCode::PageDown => {
+                    build.scroll_from_bottom = build.scroll_from_bottom.saturating_sub(10);
+                }
+                KeyCode::Home => {
+                    build.scroll_from_bottom = build.lines.len();
+                }
+                KeyCode::End | KeyCode::Char('G') => {
+                    build.scroll_from_bottom = 0;
+                }
+                _ => {}
+            }
+        }
+
+        if close_finished {
+            self.active_build = None;
+            if let Some(no_cache) = reopen_picker {
+                self.open_build_modal(no_cache, 0);
+            }
+        }
+        None
+    }
+
     fn open_profile_picker_modal(&mut self) {
         let selected = self
             .profiles
@@ -1210,6 +1558,21 @@ impl App {
                 self.refresh_local_config();
                 None
             }
+            DirPromptPurpose::SelectRepoDir { no_cache, selected } => {
+                let resolved = resolve_path(&target);
+                let _ = self.store.set_saved_repo_dir(&resolved);
+                self.status_message = Some(format!(
+                    "Saved Docker build repository: {}",
+                    self.store.format_display_path(&resolved)
+                ));
+                self.build_modal = Some(BuildModal {
+                    selected: selected.min(BUILDABLE_TOOLS.len()),
+                    no_cache,
+                    repo_dir: Some(resolved),
+                    error: None,
+                });
+                None
+            }
             DirPromptPurpose::ResumeSession {
                 tool,
                 session_id,
@@ -1239,6 +1602,9 @@ impl App {
         let selected_hint = match &modal.purpose {
             DirPromptPurpose::SelectWorkspace => {
                 "Directory selected — press Enter to open workspace."
+            }
+            DirPromptPurpose::SelectRepoDir { .. } => {
+                "Directory selected — press Enter to use as build repository."
             }
             DirPromptPurpose::ResumeSession { .. } => {
                 "Directory selected — press Enter to resume."
@@ -1326,10 +1692,17 @@ impl App {
 
         match key.code {
             KeyCode::Esc => {
-                self.status_message = Some(match modal.purpose {
-                    DirPromptPurpose::SelectWorkspace => "Canceled folder selection.".into(),
-                    DirPromptPurpose::ResumeSession { .. } => "Canceled resume.".into(),
-                });
+                match modal.purpose {
+                    DirPromptPurpose::SelectWorkspace => {
+                        self.status_message = Some("Canceled folder selection.".into());
+                    }
+                    DirPromptPurpose::SelectRepoDir { no_cache, selected } => {
+                        self.open_build_modal(no_cache, selected);
+                    }
+                    DirPromptPurpose::ResumeSession { .. } => {
+                        self.status_message = Some("Canceled resume.".into());
+                    }
+                }
                 return None;
             }
             KeyCode::Tab => {
@@ -1407,12 +1780,28 @@ impl App {
                 };
 
                 if target.is_dir() {
+                    if matches!(modal.purpose, DirPromptPurpose::SelectRepoDir { .. })
+                        && !is_valid_repo_dir(&target)
+                    {
+                        modal.error = Some(
+                            "Directory does not contain Dockerfile.claude (select the ai-cli-in-docker repo)."
+                                .into(),
+                        );
+                        self.dir_prompt_modal = Some(modal);
+                        return None;
+                    }
                     return self.finish_dir_prompt(target, modal.purpose, false);
                 }
 
                 if target.exists() {
                     modal.error = Some("Path exists and is not a directory.".into());
                     modal.confirm_create_path = None;
+                    self.dir_prompt_modal = Some(modal);
+                    return None;
+                }
+
+                if matches!(modal.purpose, DirPromptPurpose::SelectRepoDir { .. }) {
+                    modal.error = Some("Repository directory does not exist.".into());
                     self.dir_prompt_modal = Some(modal);
                     return None;
                 }
@@ -1776,6 +2165,11 @@ fn run_loop(
                     app.status_message = Some(message);
                 }
             }
+        }
+
+        // Drain any streaming docker build log lines & refresh images on completion
+        if app.drain_build_events() {
+            worker.trigger_refresh(true);
         }
 
         terminal.draw(|frame| views::render(frame, app))?;
@@ -2289,5 +2683,115 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
         assert!(app.profile_picker_modal.is_none());
         assert!(app.creating_profile_input.is_some());
+    }
+
+    #[test]
+    fn build_modal_picker_log_scroll_background_and_repo_selection() {
+        let tmp = TempDir::new().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let ws = home.join("app");
+        let fake_repo = home.join("my-ai-repo");
+        let bad_dir = home.join("not-a-repo");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&fake_repo).unwrap();
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(fake_repo.join("Dockerfile.claude"), "FROM ubuntu:24.04\n").unwrap();
+
+        let store = ProfileStore::with_home(home);
+        let mut app = App::new(store, ws, Tab::Launch);
+
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+
+        // Press 'b' -> opens BuildModal with no_cache == true
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+        assert!(app.build_modal.as_ref().expect("BuildModal should open").no_cache);
+
+        // Press 'c' -> toggles no_cache off; Space toggles it back on
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert!(!app.build_modal.as_ref().unwrap().no_cache);
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert!(app.build_modal.as_ref().unwrap().no_cache);
+
+        // Press 'd' -> opens DirPromptModal(SelectRepoDir)
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(matches!(
+            app.dir_prompt_modal.as_ref().map(|m| &m.purpose),
+            Some(DirPromptPurpose::SelectRepoDir { .. })
+        ));
+
+        // Entering a dir without Dockerfile.claude shows an inline error
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        for ch in "~/not-a-repo".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(enter);
+        assert!(app
+            .dir_prompt_modal
+            .as_ref()
+            .and_then(|m| m.error.as_deref())
+            .unwrap_or("")
+            .contains("Dockerfile.claude"));
+
+        // Entering valid fake_repo saves it and re-opens BuildModal with fake_repo
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        for ch in "~/my-ai-repo".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(enter);
+        assert!(app.dir_prompt_modal.is_none());
+        assert_eq!(
+            app.build_modal.as_ref().and_then(|m| m.repo_dir.as_deref()),
+            Some(fake_repo.as_path())
+        );
+        app.handle_key(esc);
+        assert!(app.build_modal.is_none());
+
+        // Simulate an active running build log modal: scroll, background with Esc, reopen with 'b', finish
+        app.active_build = Some(ActiveBuild {
+            targets: vec![Tool::Claude],
+            current_index: 0,
+            current_tool: Tool::Claude,
+            no_cache: true,
+            repo_dir: fake_repo,
+            lines: vec!["line 1".into(), "line 2".into(), "line 3".into()],
+            scroll_from_bottom: 0,
+            visible: true,
+            finished: None,
+            runner: None,
+        });
+
+        // Scroll up -> disables follow_tail; new line keeps viewport anchored; End re-enables tail follow
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.active_build.as_ref().unwrap().scroll_from_bottom, 1);
+        app.active_build
+            .as_mut()
+            .unwrap()
+            .apply_event(BuildEvent::LogLine("line 4".into()));
+        assert_eq!(app.active_build.as_ref().unwrap().scroll_from_bottom, 2);
+        app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        assert_eq!(app.active_build.as_ref().unwrap().scroll_from_bottom, 0);
+
+        // Esc while running minimizes to background (does not discard build)
+        app.handle_key(esc);
+        assert!(!app.active_build.as_ref().unwrap().visible);
+
+        // Pressing 'b' from Tab 2 re-opens the live build log modal
+        app.tab = Tab::Sessions;
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+        assert!(app.active_build.as_ref().unwrap().visible);
+
+        // AllFinished marks build complete; Enter dismisses finished modal
+        let completed = app.active_build.as_mut().unwrap().apply_event(
+            BuildEvent::AllFinished {
+                succeeded: vec![Tool::Claude],
+                failed: Vec::new(),
+                cancelled: false,
+            },
+        );
+        assert!(completed);
+        assert!(!app.active_build.as_ref().unwrap().is_running());
+        app.handle_key(enter);
+        assert!(app.active_build.is_none());
     }
 }

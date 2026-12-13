@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use config::{resolve_path, ProfileStore};
 use docker::{
     attach_container_tmux, build_image, docker_available, launch_tool, list_running_containers,
-    LaunchOptions, Tool,
+    resolve_repo_dir, LaunchOptions, Tool, BUILDABLE_TOOLS,
 };
 use hooks::{hooks_installed, install_hooks, uninstall_hooks};
 use sessions::{format_relative_time, scan_all_sessions, SessionTool};
@@ -122,16 +122,16 @@ enum Commands {
         name: Option<String>,
     },
 
-    /// Build a Docker image from the repository Dockerfiles
+    /// Build a Docker image (or all images) from the repository Dockerfiles
     Build {
-        /// Tool image to build (claude, antigravity, codex, opencode)
+        /// Tool image to build (claude, antigravity, codex, opencode, all)
         tool: String,
 
         /// Pass --no-cache to docker build
         #[arg(long)]
         no_cache: bool,
 
-        /// Path to repository containing Dockerfile.<tool>
+        /// Path to repository containing Dockerfile.<tool> (auto-detected if omitted)
         #[arg(long)]
         repo_dir: Option<PathBuf>,
     },
@@ -191,7 +191,7 @@ fn main() -> Result<()> {
             tool,
             no_cache,
             repo_dir,
-        }) => cmd_build(&tool, no_cache, repo_dir),
+        }) => cmd_build(&store, &tool, no_cache, repo_dir),
     }
 }
 
@@ -412,17 +412,47 @@ fn cmd_profiles(store: &ProfileStore, workspace: &PathBuf, name: Option<String>)
     Ok(())
 }
 
-fn cmd_build(tool_str: &str, no_cache: bool, repo_dir: Option<PathBuf>) -> Result<()> {
-    let Some(tool) = Tool::from_id(tool_str) else {
-        bail!("Unknown tool '{tool_str}'. Valid options: claude, antigravity, codex, opencode");
+fn cmd_build(
+    store: &ProfileStore,
+    tool_str: &str,
+    no_cache: bool,
+    repo_dir: Option<PathBuf>,
+) -> Result<()> {
+    let targets: Vec<Tool> = if tool_str.trim().eq_ignore_ascii_case("all") {
+        BUILDABLE_TOOLS.to_vec()
+    } else {
+        match Tool::from_id(tool_str) {
+            Some(t) => vec![t],
+            None => bail!(
+                "Unknown tool '{tool_str}'. Valid options: claude, antigravity, codex, opencode, all"
+            ),
+        }
     };
-    let dir = match repo_dir {
-        Some(d) => d,
-        None => env::current_dir()?,
+
+    let Some(dir) = resolve_repo_dir(store, repo_dir.as_deref()) else {
+        bail!(
+            "Could not locate repository containing Dockerfile.claude. Pass --repo-dir <path> or set AI_DOCKER_REPO_DIR."
+        );
     };
-    let status = build_image(&dir, tool, no_cache)?;
-    if !status.success() {
-        std::process::exit(status.code().unwrap_or(1));
+    let _ = store.set_saved_repo_dir(&dir);
+
+    let mut failed = Vec::new();
+    for (i, tool) in targets.iter().enumerate() {
+        println!(
+            "=== [{}/{}] Building {} ({}) from {} ===",
+            i + 1,
+            targets.len(),
+            tool.display_name(),
+            tool.image_name(),
+            dir.display()
+        );
+        let status = build_image(&dir, *tool, no_cache)?;
+        if !status.success() {
+            failed.push(tool.image_name());
+        }
+    }
+    if !failed.is_empty() {
+        bail!("Build failed for: {}", failed.join(", "));
     }
     Ok(())
 }
