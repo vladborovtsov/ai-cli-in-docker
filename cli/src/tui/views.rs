@@ -152,15 +152,23 @@ fn render_launch_tab(frame: &mut Frame, app: &App, area: Rect) {
         ]),
         Line::from(""),
         Line::from(vec![
-            Span::raw("  Claude Hooks : "),
+            Span::raw(format!("  Claude Hooks ({}): ", app.active_profile)),
             if app.active_profile_hooks_installed {
                 Span::styled(
-                    "Active (real-time permission & tool tracking)",
+                    format!(
+                        "Active ({}/{} profiles)",
+                        app.hooks_enabled_count(),
+                        app.profiles.len().max(1)
+                    ),
                     Style::default().fg(Color::Green),
                 )
             } else {
                 Span::styled(
-                    "Not installed (press 'h' to enable)",
+                    format!(
+                        "Off ({}/{} profiles — 'h' to enable)",
+                        app.hooks_enabled_count(),
+                        app.profiles.len().max(1)
+                    ),
                     Style::default().fg(Color::Yellow),
                 )
             },
@@ -372,6 +380,24 @@ fn render_sessions_tab(frame: &mut Frame, app: &App, area: Rect) {
             ));
         }
 
+        let mut tracking_spans = vec![
+            Span::styled("Tracking   : ", Style::default().fg(Color::Cyan)),
+            Span::raw(source_label),
+        ];
+        if sess.tool == SessionTool::Claude {
+            if app.profile_has_hooks(&sess.profile) {
+                tracking_spans.push(Span::styled(
+                    format!("  [hooks on for '{}']", sess.profile),
+                    Style::default().fg(Color::Green),
+                ));
+            } else {
+                tracking_spans.push(Span::styled(
+                    format!("  (hooks off for '{}' — press 'h')", sess.profile),
+                    Style::default().fg(Color::Yellow),
+                ));
+            }
+        }
+
         let mut meta_lines = vec![
             Line::from(vec![
                 Span::styled("Tool       : ", Style::default().fg(Color::Cyan)),
@@ -400,10 +426,7 @@ fn render_sessions_tab(frame: &mut Frame, app: &App, area: Rect) {
                 Span::styled("Container  : ", Style::default().fg(Color::Cyan)),
                 Span::raw(container_line),
             ]),
-            Line::from(vec![
-                Span::styled("Tracking   : ", Style::default().fg(Color::Cyan)),
-                Span::raw(source_label),
-            ]),
+            Line::from(tracking_spans),
             Line::from(vec![
                 Span::styled("Tokens     : ", Style::default().fg(Color::Cyan)),
                 Span::raw(format!(
@@ -563,12 +586,24 @@ fn render_workspaces_tab(frame: &mut Frame, app: &App, area: Rect) {
         .profiles
         .iter()
         .map(|name| {
-            let active = if name == &app.active_profile {
-                " (Active)"
+            let mut spans = vec![Span::raw(format!("  {name}"))];
+            if app.profile_has_hooks(name) {
+                spans.push(Span::styled(" [Hooks]", Style::default().fg(Color::Green)));
             } else {
-                ""
-            };
-            ListItem::new(Line::from(format!("  {name}{active}")))
+                spans.push(Span::styled(
+                    " [No Hooks]",
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+            if name == &app.active_profile {
+                spans.push(Span::styled(
+                    " (Active)",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            ListItem::new(Line::from(spans))
         })
         .collect();
 
@@ -586,7 +621,10 @@ fn render_workspaces_tab(frame: &mut Frame, app: &App, area: Rect) {
                 } else {
                     Style::default().fg(Color::DarkGray)
                 })
-                .title(format!(" Profiles ({}) — 'n' new ", app.profiles.len())),
+                .title(format!(
+                    " Profiles ({}) — 'n' new, 'H' hooks ",
+                    app.profiles.len()
+                )),
         )
         .highlight_style(
             Style::default()
@@ -607,7 +645,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             "↑/↓: Select | Enter: Resume/Attach | w: Resume in Dir | A/D: Claude Auto/Danger | a: Attach | x: Stop | f: Filter | t: Tool | h: Hooks | r: Refresh | q: Quit"
         }
         Tab::Workspaces => {
-            "←/→/Space: Switch Pane | ↑/↓: Move | Enter: Activate | n: New Profile | Tab/1-3: Tabs | q: Quit"
+            "←/→/Space: Switch Pane | ↑/↓: Move | Enter: Activate | n: New Profile | H: Toggle Hooks | Tab/1-3: Tabs | q: Quit"
         }
     };
 

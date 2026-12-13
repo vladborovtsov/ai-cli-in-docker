@@ -17,6 +17,7 @@ use crossterm::terminal::{
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
+use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -153,6 +154,7 @@ pub struct App {
     pub profiles: Vec<String>,
     pub ssh_enabled: bool,
     pub active_profile_hooks_installed: bool,
+    pub profile_hooks_status: HashMap<String, bool>,
     pub last_tool: Option<Tool>,
 
     pub initial_load_done: bool,
@@ -186,6 +188,7 @@ impl App {
             profiles: Vec::new(),
             ssh_enabled: false,
             active_profile_hooks_installed: false,
+            profile_hooks_status: HashMap::new(),
             last_tool: None,
             initial_load_done: false,
             is_refreshing: true,
@@ -207,9 +210,25 @@ impl App {
             .store
             .get_project_last_tool(&self.active_workspace)
             .and_then(|id| Tool::from_id(&id));
-        let claude_dir = self.store.profile_paths(&self.active_profile).claude_config;
-        self.active_profile_hooks_installed = hooks_installed(&claude_dir);
+        self.profile_hooks_status.clear();
+        for p in &self.profiles {
+            let dir = self.store.profile_paths(p).claude_config;
+            self.profile_hooks_status
+                .insert(p.clone(), hooks_installed(&dir));
+        }
+        self.active_profile_hooks_installed = self.profile_has_hooks(&self.active_profile);
         self.clamp_selections();
+    }
+
+    pub fn profile_has_hooks(&self, profile: &str) -> bool {
+        self.profile_hooks_status
+            .get(profile)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    pub fn hooks_enabled_count(&self) -> usize {
+        self.profile_hooks_status.values().filter(|&&v| v).count()
     }
 
     /// Applies an async background snapshot while preserving the currently highlighted session by `(tool, session_id)`.
@@ -1072,6 +1091,24 @@ impl App {
             KeyCode::Char('n') => {
                 self.creating_profile_input = Some(String::new());
             }
+            KeyCode::Char('H') => {
+                let target_profile = match self.workspace_pane {
+                    WorkspacePane::Profiles => self
+                        .profiles
+                        .get(self.profiles_selected)
+                        .cloned()
+                        .unwrap_or_else(|| self.active_profile.clone()),
+                    WorkspacePane::Recents => self
+                        .recents
+                        .get(self.recents_selected)
+                        .map(|r| r.profile.clone())
+                        .unwrap_or_else(|| self.active_profile.clone()),
+                };
+                self.toggle_hooks_for_profile(&target_profile);
+                return Some(UiEffect::TriggerRefresh {
+                    include_images: false,
+                });
+            }
             KeyCode::Enter => match self.workspace_pane {
                 WorkspacePane::Recents => {
                     if let Some(proj) = self.recents.get(self.recents_selected).cloned() {
@@ -1463,5 +1500,33 @@ mod tests {
             }
             other => panic!("Expected UiEffect::Launch, got {:?}", other.is_some()),
         }
+    }
+
+    #[test]
+    fn workspaces_tab_tracks_and_toggles_claude_hooks_per_profile() {
+        let tmp = TempDir::new().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let ws = home.join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let store = ProfileStore::with_home(home);
+        store.ensure_profile_dirs("default").unwrap();
+        store.ensure_profile_dirs("work").unwrap();
+
+        let mut app = App::new(store, ws, Tab::Workspaces);
+        assert!(!app.profile_has_hooks("default"));
+        assert!(!app.profile_has_hooks("work"));
+        assert_eq!(app.hooks_enabled_count(), 0);
+
+        // Focus Profiles pane, select "work", press 'H' to enable hooks only for "work"
+        app.workspace_pane = WorkspacePane::Profiles;
+        let work_idx = app.profiles.iter().position(|p| p == "work").unwrap();
+        app.profiles_selected = work_idx;
+
+        let effect = app.handle_key(KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT));
+        assert!(matches!(effect, Some(UiEffect::TriggerRefresh { .. })));
+        assert!(!app.profile_has_hooks("default"));
+        assert!(app.profile_has_hooks("work"));
+        assert_eq!(app.hooks_enabled_count(), 1);
     }
 }

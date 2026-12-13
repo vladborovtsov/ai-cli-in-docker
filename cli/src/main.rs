@@ -402,7 +402,12 @@ fn cmd_profiles(store: &ProfileStore, workspace: &PathBuf, name: Option<String>)
     println!("Available profiles:");
     for p in store.list_profiles() {
         let marker = if p == active { "*" } else { " " };
-        println!(" {marker} {p}");
+        let hooks_badge = if hooks_installed(&store.profile_paths(&p).claude_config) {
+            "  [claude-hooks]"
+        } else {
+            ""
+        };
+        println!(" {marker} {p}{hooks_badge}");
     }
     Ok(())
 }
