@@ -1,5 +1,8 @@
 use crate::sessions::{format_relative_time, SessionState, SessionTool};
 use crate::tui::dir_picker::{DirPicker, DirPickerEntry};
+use crate::tui::grouping::{
+    format_tokens_compact, RecentGroupBy, RecentRow, SessionGroupBy, SessionRow,
+};
 use crate::tui::{App, ResumeInDirModal, Tab, WorkspacePane};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -220,116 +223,184 @@ fn render_sessions_tab(frame: &mut Frame, app: &App, area: Rect) {
         .split(area);
 
     let sessions = app.filtered_sessions();
+    let session_rows = app.session_rows();
+    let is_grouped = app.session_group_by != SessionGroupBy::Flat;
+    let grouped_by_ws = app.session_group_by == SessionGroupBy::Workspace;
 
-    // Top: Two-line Sessions List (Line 1: Live + State + Full Workspace + meta, Line 2: Session Name + Prompt)
-    let list_items: Vec<ListItem> = sessions
+    let list_items: Vec<ListItem> = session_rows
         .iter()
-        .map(|s| {
-            let live_span = if s.is_live() {
-                Span::styled("● ", Style::default().fg(Color::Green))
-            } else {
-                Span::styled("○ ", Style::default().fg(Color::DarkGray))
-            };
+        .map(|row| match row {
+            SessionRow::GroupHeader {
+                title,
+                count,
+                live_count,
+                perm_count,
+                missing_host,
+                collapsed,
+                ..
+            } => {
+                let arrow = if *collapsed { "▸ " } else { "▾ " };
+                let title_style = if *missing_host {
+                    Style::default()
+                        .fg(Color::DarkGray)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                };
+                let mut spans = vec![
+                    Span::styled(arrow, Style::default().fg(Color::Yellow)),
+                    Span::styled(title.clone(), title_style),
+                ];
+                if *missing_host {
+                    spans.push(Span::styled(
+                        " (missing host dir)",
+                        Style::default().fg(Color::Red),
+                    ));
+                }
+                let sess_word = if *count == 1 { "session" } else { "sessions" };
+                let live_part = if *live_count > 0 {
+                    format!(" · {live_count} live")
+                } else {
+                    String::new()
+                };
+                spans.push(Span::styled(
+                    format!("  ({count} {sess_word}{live_part})"),
+                    if *live_count > 0 {
+                        Style::default().fg(Color::Green)
+                    } else {
+                        Style::default().fg(Color::DarkGray)
+                    },
+                ));
+                if *perm_count > 0 {
+                    spans.push(Span::raw(" "));
+                    spans.push(Span::styled(
+                        format!("[{perm_count} PERM!]"),
+                        Style::default()
+                            .fg(Color::White)
+                            .bg(Color::Red)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
+                ListItem::new(Line::from(spans))
+            }
+            SessionRow::Session(s) => {
+                let indent1 = if is_grouped { "  " } else { "" };
+                let indent2 = if is_grouped { "     " } else { "   " };
 
-            let state_style = match &s.state {
-                SessionState::WaitingPermission { .. } => Style::default()
-                    .fg(Color::White)
-                    .bg(Color::Red)
-                    .add_modifier(Modifier::BOLD),
-                SessionState::RunningTool { .. } => Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-                SessionState::Thinking => Style::default().fg(Color::Cyan),
-                SessionState::WaitingForInput => Style::default().fg(Color::Green),
-                SessionState::Idle | SessionState::Ended => Style::default().fg(Color::DarkGray),
-            };
+                let live_span = if s.is_live() {
+                    Span::styled("● ", Style::default().fg(Color::Green))
+                } else {
+                    Span::styled("○ ", Style::default().fg(Color::DarkGray))
+                };
 
-            let tool_color = match s.tool {
-                SessionTool::Claude => Color::Magenta,
-                SessionTool::Codex => Color::Green,
-                SessionTool::OpenCode => Color::Blue,
-                SessionTool::Antigravity => Color::Yellow,
-            };
-            let tool_span = Span::styled(
-                format!("[{}]", s.tool.badge()),
-                Style::default()
-                    .fg(tool_color)
-                    .add_modifier(Modifier::BOLD),
-            );
+                let state_style = match &s.state {
+                    SessionState::WaitingPermission { .. } => Style::default()
+                        .fg(Color::White)
+                        .bg(Color::Red)
+                        .add_modifier(Modifier::BOLD),
+                    SessionState::RunningTool { .. } => Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                    SessionState::Thinking => Style::default().fg(Color::Cyan),
+                    SessionState::WaitingForInput => Style::default().fg(Color::Green),
+                    SessionState::Idle | SessionState::Ended => {
+                        Style::default().fg(Color::DarkGray)
+                    }
+                };
 
-            let state_span = Span::styled(format!("[{}]", s.state.short_label()), state_style);
-            let full_workspace = s.display_workspace_full(&app.store);
-            let branch = s.git_branch.as_deref().unwrap_or("-");
-            let updated = format_relative_time(s.updated_at);
+                let tool_color = match s.tool {
+                    SessionTool::Claude => Color::Magenta,
+                    SessionTool::Codex => Color::Green,
+                    SessionTool::OpenCode => Color::Blue,
+                    SessionTool::Antigravity => Color::Yellow,
+                };
+                let tool_span = Span::styled(
+                    format!("[{}]", s.tool.badge()),
+                    Style::default()
+                        .fg(tool_color)
+                        .add_modifier(Modifier::BOLD),
+                );
 
-            let ws_style = if s.has_missing_host_dir() {
-                Style::default().fg(Color::DarkGray)
-            } else {
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD)
-            };
+                let state_span =
+                    Span::styled(format!("[{}]", s.state.short_label()), state_style);
+                let branch = s.git_branch.as_deref().unwrap_or("-");
+                let updated = format_relative_time(s.updated_at);
 
-            let mut line1_spans = vec![
-                live_span,
-                tool_span,
-                Span::raw(" "),
-                state_span,
-                Span::raw(" "),
-                Span::styled(full_workspace, ws_style),
-            ];
-            if s.has_missing_host_dir() {
+                let mut line1_spans = vec![
+                    Span::raw(indent1),
+                    live_span,
+                    tool_span,
+                    Span::raw(" "),
+                    state_span,
+                ];
+                if !grouped_by_ws {
+                    let full_workspace = s.display_workspace_full(&app.store);
+                    let ws_style = if s.has_missing_host_dir() {
+                        Style::default().fg(Color::DarkGray)
+                    } else {
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD)
+                    };
+                    line1_spans.push(Span::raw(" "));
+                    line1_spans.push(Span::styled(full_workspace, ws_style));
+                    if s.has_missing_host_dir() {
+                        line1_spans.push(Span::styled(
+                            " (missing host dir)",
+                            Style::default().fg(Color::Red),
+                        ));
+                    }
+                }
                 line1_spans.push(Span::styled(
-                    " (missing host dir)",
-                    Style::default().fg(Color::Red),
+                    format!(
+                        "  ({} · {} · {} tok · {})",
+                        s.profile,
+                        branch,
+                        s.tokens.format_compact(),
+                        updated
+                    ),
+                    Style::default().fg(Color::DarkGray),
                 ));
+                let line1 = Line::from(line1_spans);
+
+                let session_name = s.display_session_name();
+                let name_style = if s.custom_title.is_some() {
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::Cyan)
+                };
+
+                let prompt_preview = s.title();
+                let mut line2_spans = vec![
+                    Span::raw(indent2),
+                    Span::styled(session_name.clone(), name_style),
+                ];
+                if prompt_preview != session_name {
+                    line2_spans.push(Span::styled("  —  ", Style::default().fg(Color::DarkGray)));
+                    line2_spans.push(Span::styled(
+                        prompt_preview.to_string(),
+                        Style::default().fg(Color::Gray),
+                    ));
+                }
+                let line2 = Line::from(line2_spans);
+
+                ListItem::new(vec![line1, line2])
             }
-            line1_spans.push(Span::styled(
-                format!(
-                    "  ({} · {} · {} tok · {})",
-                    s.profile,
-                    branch,
-                    s.tokens.format_compact(),
-                    updated
-                ),
-                Style::default().fg(Color::DarkGray),
-            ));
-            let line1 = Line::from(line1_spans);
-
-            let session_name = s.display_session_name();
-            let name_style = if s.custom_title.is_some() {
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::Cyan)
-            };
-
-            let prompt_preview = s.title();
-            let mut line2_spans = vec![
-                Span::raw("   "),
-                Span::styled(session_name.clone(), name_style),
-            ];
-            if prompt_preview != session_name {
-                line2_spans.push(Span::styled("  —  ", Style::default().fg(Color::DarkGray)));
-                line2_spans.push(Span::styled(
-                    prompt_preview.to_string(),
-                    Style::default().fg(Color::Gray),
-                ));
-            }
-            let line2 = Line::from(line2_spans);
-
-            ListItem::new(vec![line1, line2])
         })
         .collect();
 
     let mut list_state = ListState::default();
-    if !sessions.is_empty() {
-        list_state.select(Some(app.sessions_selected.min(sessions.len() - 1)));
+    if !session_rows.is_empty() {
+        list_state.select(Some(app.sessions_selected.min(session_rows.len() - 1)));
     }
 
     let title = format!(
-        " Tracked AI Sessions [Filter: {} | Tool: {}] ({} shown / {} total) ",
+        " Tracked AI Sessions [Group: {} | Filter: {} | Tool: {}] ({} shown / {} total) ",
+        app.session_group_by.label(),
         app.session_filter.label(),
         SessionTool::filter_label(app.tool_filter),
         sessions.len(),
@@ -343,8 +414,9 @@ fn render_sessions_tab(frame: &mut Frame, app: &App, area: Rect) {
 
     frame.render_stateful_widget(list, rows[0], &mut list_state);
 
-    // Bottom: Selected Session Inspector
-    if let Some(sess) = sessions.get(app.sessions_selected) {
+    // Bottom: Selected Session Inspector or Group Summary
+    match session_rows.get(app.sessions_selected) {
+        Some(SessionRow::Session(sess)) => {
         let inspector_cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
@@ -502,21 +574,109 @@ fn render_sessions_tab(frame: &mut Frame, app: &App, area: Rect) {
             )
             .wrap(Wrap { trim: true });
         frame.render_widget(turns_panel, inspector_cols[1]);
-    } else {
-        let empty_text = if !app.initial_load_done {
-            "Loading AI sessions and running Docker containers..."
-        } else {
-            "No AI sessions found matching these filters.\n\
-             Launch a tool from Tab 1, or press 'f' / 't' to cycle filters."
-        };
-        let empty = Paragraph::new(empty_text)
-            .style(Style::default().fg(Color::DarkGray))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(" Session Details "),
-            );
-        frame.render_widget(empty, rows[1]);
+        }
+        Some(SessionRow::GroupHeader {
+            title,
+            count,
+            live_count,
+            perm_count,
+            missing_host,
+            collapsed,
+            total_tokens,
+            tools,
+            ..
+        }) => {
+            let tools_summary = tools
+                .iter()
+                .map(|(t, c)| format!("{} ({c})", t.display_name()))
+                .collect::<Vec<_>>()
+                .join(", ");
+
+            let mut summary_lines = vec![
+                Line::from(vec![
+                    Span::styled(
+                        format!("{:<10} : ", app.session_group_by.label()),
+                        Style::default().fg(Color::Cyan),
+                    ),
+                    Span::styled(
+                        title.clone(),
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    if *missing_host {
+                        Span::styled("  (missing host dir)", Style::default().fg(Color::Red))
+                    } else {
+                        Span::raw("")
+                    },
+                ]),
+                Line::from(vec![
+                    Span::styled("Sessions   : ", Style::default().fg(Color::Cyan)),
+                    Span::raw(format!(
+                        "{count} total · {live_count} live · {} tok combined",
+                        format_tokens_compact(*total_tokens)
+                    )),
+                ]),
+                Line::from(vec![
+                    Span::styled("Tools      : ", Style::default().fg(Color::Cyan)),
+                    Span::raw(if tools_summary.is_empty() {
+                        "-".to_string()
+                    } else {
+                        tools_summary
+                    }),
+                ]),
+                Line::from(vec![
+                    Span::styled("State      : ", Style::default().fg(Color::Cyan)),
+                    Span::raw(if *collapsed { "Collapsed" } else { "Expanded" }),
+                ]),
+            ];
+
+            if *perm_count > 0 {
+                summary_lines.push(Line::from(vec![
+                    Span::styled(
+                        "ATTENTION  : ",
+                        Style::default()
+                            .fg(Color::Red)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{perm_count} session(s) awaiting permission approval"),
+                        Style::default().fg(Color::Yellow),
+                    ),
+                ]));
+            }
+
+            summary_lines.push(Line::from(""));
+            summary_lines.push(Line::from(Span::styled(
+                "Enter/Space/←/→: Toggle collapse  |  z: Fold/unfold all  |  g: Change grouping  |  ↓: Select session",
+                Style::default().fg(Color::DarkGray),
+            )));
+
+            let group_panel = Paragraph::new(summary_lines)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(" Group Summary "),
+                )
+                .wrap(Wrap { trim: true });
+            frame.render_widget(group_panel, rows[1]);
+        }
+        None => {
+            let empty_text = if !app.initial_load_done {
+                "Loading AI sessions and running Docker containers..."
+            } else {
+                "No AI sessions found matching these filters.\n\
+                 Launch a tool from Tab 1, or press 'f' / 't' to cycle filters."
+            };
+            let empty = Paragraph::new(empty_text)
+                .style(Style::default().fg(Color::DarkGray))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(" Session Details "),
+                );
+            frame.render_widget(empty, rows[1]);
+        }
     }
 }
 
@@ -528,38 +688,101 @@ fn render_workspaces_tab(frame: &mut Frame, app: &App, area: Rect) {
 
     let recents_focused = app.workspace_pane == WorkspacePane::Recents;
 
-    let recent_items: Vec<ListItem> = if app.recents.is_empty() {
+    let recent_rows = app.recent_rows();
+    let recent_is_grouped = app.recent_group_by != RecentGroupBy::Flat;
+    let recent_by_profile = app.recent_group_by == RecentGroupBy::Profile;
+    let recent_by_parent = app.recent_group_by == RecentGroupBy::ParentDir;
+
+    let recent_items: Vec<ListItem> = if recent_rows.is_empty() {
         vec![ListItem::new(Span::styled(
             "  No recent projects recorded yet.",
             Style::default().fg(Color::DarkGray),
         ))]
     } else {
-        app.recents
+        recent_rows
             .iter()
-            .map(|p| {
-                let active = if p.path == app.active_workspace {
-                    " (Active)"
-                } else {
-                    ""
-                };
-                let ssh = if p.ssh_agent_enabled { " [SSH]" } else { "" };
-                let tool = p
-                    .last_tool
-                    .as_deref()
-                    .map(|t| format!(" ({t})"))
-                    .unwrap_or_default();
-                let display = app.store.format_display_path(&p.path);
-                ListItem::new(Line::from(format!(
-                    "  {display} [{}]{tool}{ssh}{active}",
-                    p.profile
-                )))
+            .map(|row| match row {
+                RecentRow::GroupHeader {
+                    title,
+                    count,
+                    is_active_profile,
+                    has_hooks,
+                    collapsed,
+                    ..
+                } => {
+                    let arrow = if *collapsed { "▸ " } else { "▾ " };
+                    let mut spans = vec![
+                        Span::styled(arrow, Style::default().fg(Color::Yellow)),
+                        Span::styled(
+                            title.clone(),
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ];
+                    if let Some(installed) = has_hooks {
+                        if *installed {
+                            spans.push(Span::styled(" [Hooks]", Style::default().fg(Color::Green)));
+                        } else {
+                            spans.push(Span::styled(
+                                " [No Hooks]",
+                                Style::default().fg(Color::DarkGray),
+                            ));
+                        }
+                    }
+                    let meta = if *is_active_profile {
+                        format!(" (Active · {count})")
+                    } else {
+                        format!(" ({count})")
+                    };
+                    spans.push(Span::styled(
+                        meta,
+                        if *is_active_profile {
+                            Style::default().fg(Color::Yellow)
+                        } else {
+                            Style::default().fg(Color::DarkGray)
+                        },
+                    ));
+                    ListItem::new(Line::from(spans))
+                }
+                RecentRow::Project(p) => {
+                    let indent = if recent_is_grouped { "    " } else { "  " };
+                    let active = if p.path == app.active_workspace {
+                        " (Active)"
+                    } else {
+                        ""
+                    };
+                    let ssh = if p.ssh_agent_enabled { " [SSH]" } else { "" };
+                    let tool = p
+                        .last_tool
+                        .as_deref()
+                        .map(|t| format!(" ({t})"))
+                        .unwrap_or_default();
+                    let display = if recent_by_parent {
+                        p.path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| app.store.format_display_path(&p.path))
+                    } else {
+                        app.store.format_display_path(&p.path)
+                    };
+                    let profile_part = if recent_by_profile {
+                        String::new()
+                    } else {
+                        format!(" [{}]", p.profile)
+                    };
+                    ListItem::new(Line::from(format!(
+                        "{indent}{display}{profile_part}{tool}{ssh}{active}"
+                    )))
+                }
             })
             .collect()
     };
 
     let mut recents_state = ListState::default();
-    if !app.recents.is_empty() {
-        recents_state.select(Some(app.recents_selected));
+    if !recent_rows.is_empty() {
+        recents_state.select(Some(app.recents_selected.min(recent_rows.len() - 1)));
     }
 
     let recents_list = List::new(recent_items)
@@ -571,7 +794,11 @@ fn render_workspaces_tab(frame: &mut Frame, app: &App, area: Rect) {
                 } else {
                     Style::default().fg(Color::DarkGray)
                 })
-                .title(format!(" Recent Projects ({}) ", app.recents.len())),
+                .title(format!(
+                    " Recent Projects ({}) [Group: {}] ",
+                    app.recents.len(),
+                    app.recent_group_by.label()
+                )),
         )
         .highlight_style(
             Style::default()
@@ -642,10 +869,10 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             "↑/↓: Move | Enter: Run | s: SSH Toggle | h: Hooks Toggle | Tab/1-3: Tabs | r: Refresh | q: Quit"
         }
         Tab::Sessions => {
-            "↑/↓: Select | Enter: Resume/Attach | w: Resume in Dir | A/D: Claude Auto/Danger | a: Attach | x: Stop | f: Filter | t: Tool | h: Hooks | r: Refresh | q: Quit"
+            "↑/↓: Select | Enter: Resume/Fold | w: Resume in Dir | g: Group | z: Fold All | f: Filter | t: Tool | a: Attach | x: Stop | h: Hooks | q: Quit"
         }
         Tab::Workspaces => {
-            "←/→/Space: Switch Pane | ↑/↓: Move | Enter: Activate | n: New Profile | H: Toggle Hooks | Tab/1-3: Tabs | q: Quit"
+            "←/→/Space: Pane/Fold | ↑/↓: Move | Enter: Activate/Fold | g: Group | z: Fold All | n: New Profile | H: Hooks | Tab/1-3: Tabs | q: Quit"
         }
     };
 

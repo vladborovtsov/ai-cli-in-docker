@@ -1,4 +1,5 @@
 pub mod dir_picker;
+pub mod grouping;
 pub mod views;
 pub mod worker;
 
@@ -9,6 +10,11 @@ use crate::docker::{
 use crate::hooks::{hooks_installed, install_hooks, uninstall_hooks};
 use crate::sessions::{AiSession, SessionTool, StateSource};
 use dir_picker::{autocomplete_directory_input, DirPicker};
+use grouping::{
+    all_recent_group_keys, all_session_group_keys, build_recent_rows, build_session_rows,
+    parent_recent_header_index, parent_session_header_index, RecentGroupBy, RecentRow,
+    SessionGroupBy, SessionRow,
+};
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::execute;
@@ -17,7 +23,7 @@ use crossterm::terminal::{
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -121,6 +127,11 @@ pub struct ResumeInDirModal {
     pub dir_picker: Option<DirPicker>,
 }
 
+enum SessionSelectionKey {
+    Group(String),
+    Session(SessionTool, String),
+}
+
 enum UiEffect {
     Launch(LaunchOptions),
     Attach {
@@ -146,6 +157,10 @@ pub struct App {
     pub workspace_pane: WorkspacePane,
     pub session_filter: SessionFilter,
     pub tool_filter: Option<SessionTool>,
+    pub session_group_by: SessionGroupBy,
+    pub recent_group_by: RecentGroupBy,
+    pub collapsed_session_groups: HashMap<SessionGroupBy, HashSet<String>>,
+    pub collapsed_recent_groups: HashMap<RecentGroupBy, HashSet<String>>,
 
     pub running_containers: Vec<RunningContainer>,
     pub all_sessions: Vec<AiSession>,
@@ -181,6 +196,10 @@ impl App {
             workspace_pane: WorkspacePane::Recents,
             session_filter: SessionFilter::All,
             tool_filter: None,
+            session_group_by: SessionGroupBy::Workspace,
+            recent_group_by: RecentGroupBy::Profile,
+            collapsed_session_groups: HashMap::new(),
+            collapsed_recent_groups: HashMap::new(),
             running_containers: Vec::new(),
             all_sessions: Vec::new(),
             image_statuses: ImageStatuses::default(),
@@ -231,17 +250,14 @@ impl App {
         self.profile_hooks_status.values().filter(|&&v| v).count()
     }
 
-    /// Applies an async background snapshot while preserving the currently highlighted session by `(tool, session_id)`.
+    /// Applies an async background snapshot while preserving the currently highlighted group header or session.
     pub fn apply_snapshot(
         &mut self,
         running_containers: Vec<RunningContainer>,
         all_sessions: Vec<AiSession>,
         image_statuses: Option<ImageStatuses>,
     ) {
-        let prev_selected_key: Option<(SessionTool, String)> = self
-            .filtered_sessions()
-            .get(self.sessions_selected)
-            .map(|s| (s.tool, s.session_id.clone()));
+        let prev_selection = self.current_session_selection_key();
 
         self.running_containers = running_containers;
         self.all_sessions = all_sessions;
@@ -250,14 +266,8 @@ impl App {
         }
         self.initial_load_done = true;
 
-        if let Some((prev_tool, prev_id)) = prev_selected_key {
-            let filtered = self.filtered_sessions();
-            if let Some(new_idx) = filtered
-                .iter()
-                .position(|s| s.tool == prev_tool && s.session_id == prev_id)
-            {
-                self.sessions_selected = new_idx;
-            }
+        if let Some(sel) = prev_selection {
+            self.restore_session_selection_key(&sel);
         }
         self.clamp_selections();
     }
@@ -282,6 +292,104 @@ impl App {
                 }
             })
             .collect()
+    }
+
+    pub fn session_rows(&self) -> Vec<SessionRow<'_>> {
+        let filtered = self.filtered_sessions();
+        let empty = HashSet::new();
+        let collapsed = self
+            .collapsed_session_groups
+            .get(&self.session_group_by)
+            .unwrap_or(&empty);
+        build_session_rows(&filtered, &self.store, self.session_group_by, collapsed)
+    }
+
+    pub fn recent_rows(&self) -> Vec<RecentRow<'_>> {
+        let empty = HashSet::new();
+        let collapsed = self
+            .collapsed_recent_groups
+            .get(&self.recent_group_by)
+            .unwrap_or(&empty);
+        build_recent_rows(
+            &self.recents,
+            &self.store,
+            &self.active_profile,
+            &self.profile_hooks_status,
+            self.recent_group_by,
+            collapsed,
+        )
+    }
+
+    pub fn selected_session(&self) -> Option<&AiSession> {
+        let rows = self.session_rows();
+        match rows.get(self.sessions_selected) {
+            Some(SessionRow::Session(s)) => Some(*s),
+            _ => None,
+        }
+    }
+
+    fn current_session_selection_key(&self) -> Option<SessionSelectionKey> {
+        let rows = self.session_rows();
+        match rows.get(self.sessions_selected)? {
+            SessionRow::GroupHeader { key, .. } => Some(SessionSelectionKey::Group(key.clone())),
+            SessionRow::Session(s) => {
+                Some(SessionSelectionKey::Session(s.tool, s.session_id.clone()))
+            }
+        }
+    }
+
+    fn restore_session_selection_key(&mut self, target: &SessionSelectionKey) {
+        let rows = self.session_rows();
+        let found = rows.iter().position(|row| match (target, row) {
+            (SessionSelectionKey::Group(k), SessionRow::GroupHeader { key, .. }) => k == key,
+            (SessionSelectionKey::Session(t, id), SessionRow::Session(s)) => {
+                s.tool == *t && s.session_id == *id
+            }
+            _ => false,
+        });
+        if let Some(idx) = found {
+            self.sessions_selected = idx;
+        }
+    }
+
+    fn toggle_session_group_collapse(&mut self, key: &str, force: Option<bool>) {
+        let set = self
+            .collapsed_session_groups
+            .entry(self.session_group_by)
+            .or_default();
+        match force {
+            Some(true) => {
+                set.insert(key.to_string());
+            }
+            Some(false) => {
+                set.remove(key);
+            }
+            None => {
+                if !set.remove(key) {
+                    set.insert(key.to_string());
+                }
+            }
+        }
+    }
+
+    fn toggle_recent_group_collapse(&mut self, key: &str, force: Option<bool>) {
+        let set = self
+            .collapsed_recent_groups
+            .entry(self.recent_group_by)
+            .or_default();
+        match force {
+            Some(true) => {
+                set.insert(key.to_string());
+            }
+            Some(false) => {
+                set.remove(key);
+            }
+            None => {
+                if !set.remove(key) {
+                    set.insert(key.to_string());
+                }
+            }
+        }
     }
 
     pub fn launch_items(&self) -> Vec<LaunchItem> {
@@ -355,14 +463,17 @@ impl App {
         if launch_len > 0 && self.launch_selected >= launch_len {
             self.launch_selected = launch_len - 1;
         }
-        let sess_len = self.filtered_sessions().len();
+        let sess_len = self.session_rows().len();
         if sess_len == 0 {
             self.sessions_selected = 0;
         } else if self.sessions_selected >= sess_len {
             self.sessions_selected = sess_len - 1;
         }
-        if !self.recents.is_empty() && self.recents_selected >= self.recents.len() {
-            self.recents_selected = self.recents.len() - 1;
+        let recents_len = self.recent_rows().len();
+        if recents_len == 0 {
+            self.recents_selected = 0;
+        } else if self.recents_selected >= recents_len {
+            self.recents_selected = recents_len - 1;
         }
         if !self.profiles.is_empty() && self.profiles_selected >= self.profiles.len() {
             self.profiles_selected = self.profiles.len() - 1;
@@ -575,7 +686,7 @@ impl App {
     }
 
     fn handle_sessions_key(&mut self, key: KeyEvent) -> Option<UiEffect> {
-        let len = self.filtered_sessions().len();
+        let len = self.session_rows().len();
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 if len > 0 {
@@ -589,6 +700,133 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => {
                 if len > 0 {
                     self.sessions_selected = (self.sessions_selected + 1) % len;
+                }
+            }
+            KeyCode::Char('g') => {
+                let prev_session = self
+                    .selected_session()
+                    .map(|s| SessionSelectionKey::Session(s.tool, s.session_id.clone()));
+                self.session_group_by = self.session_group_by.next();
+                self.sessions_selected = 0;
+                if let Some(sel) = prev_session {
+                    self.restore_session_selection_key(&sel);
+                }
+                self.clamp_selections();
+                self.status_message = Some(format!(
+                    "Sessions grouping: {}",
+                    self.session_group_by.label()
+                ));
+            }
+            KeyCode::Char('z') => {
+                if self.session_group_by == SessionGroupBy::Flat {
+                    self.status_message =
+                        Some("Currently in Flat view — press 'g' to group sessions.".into());
+                    return None;
+                }
+                let all_keys = {
+                    let filtered = self.filtered_sessions();
+                    all_session_group_keys(&filtered, &self.store, self.session_group_by)
+                };
+                if all_keys.is_empty() {
+                    return None;
+                }
+                let current_group_key = {
+                    let rows = self.session_rows();
+                    match rows.get(self.sessions_selected) {
+                        Some(SessionRow::GroupHeader { key, .. }) => Some(key.clone()),
+                        Some(SessionRow::Session(_)) => {
+                            parent_session_header_index(&rows, self.sessions_selected).and_then(
+                                |h_idx| match rows.get(h_idx) {
+                                    Some(SessionRow::GroupHeader { key, .. }) => Some(key.clone()),
+                                    _ => None,
+                                },
+                            )
+                        }
+                        None => None,
+                    }
+                };
+                let all_collapsed = {
+                    let set = self
+                        .collapsed_session_groups
+                        .entry(self.session_group_by)
+                        .or_default();
+                    all_keys.iter().all(|k| set.contains(k))
+                };
+                if all_collapsed {
+                    self.collapsed_session_groups
+                        .entry(self.session_group_by)
+                        .or_default()
+                        .clear();
+                    self.status_message = Some("Expanded all session groups.".into());
+                } else {
+                    let set = self
+                        .collapsed_session_groups
+                        .entry(self.session_group_by)
+                        .or_default();
+                    for k in all_keys {
+                        set.insert(k);
+                    }
+                    self.status_message = Some("Collapsed all session groups.".into());
+                }
+                if let Some(gk) = current_group_key {
+                    self.restore_session_selection_key(&SessionSelectionKey::Group(gk));
+                }
+                self.clamp_selections();
+            }
+            KeyCode::Char(' ') => {
+                let header_key = {
+                    let rows = self.session_rows();
+                    match rows.get(self.sessions_selected) {
+                        Some(SessionRow::GroupHeader { key, .. }) => Some(key.clone()),
+                        _ => None,
+                    }
+                };
+                if let Some(key) = header_key {
+                    self.toggle_session_group_collapse(&key, None);
+                    self.clamp_selections();
+                }
+            }
+            KeyCode::Left => {
+                let action = {
+                    let rows = self.session_rows();
+                    match rows.get(self.sessions_selected) {
+                        Some(SessionRow::GroupHeader { key, collapsed, .. }) => {
+                            if !collapsed {
+                                Some(Ok(key.clone()))
+                            } else {
+                                None
+                            }
+                        }
+                        Some(SessionRow::Session(_)) => {
+                            parent_session_header_index(&rows, self.sessions_selected).map(Err)
+                        }
+                        None => None,
+                    }
+                };
+                match action {
+                    Some(Ok(key)) => {
+                        self.toggle_session_group_collapse(&key, Some(true));
+                        self.clamp_selections();
+                    }
+                    Some(Err(parent_idx)) => {
+                        self.sessions_selected = parent_idx;
+                    }
+                    None => {}
+                }
+            }
+            KeyCode::Right => {
+                let header_key = {
+                    let rows = self.session_rows();
+                    match rows.get(self.sessions_selected) {
+                        Some(SessionRow::GroupHeader { key, collapsed, .. }) if *collapsed => {
+                            Some(key.clone())
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(key) = header_key {
+                    self.toggle_session_group_collapse(&key, Some(false));
+                    self.clamp_selections();
                 }
             }
             KeyCode::Char('f') => {
@@ -605,22 +843,25 @@ impl App {
                 ));
             }
             KeyCode::Char('h') => {
-                let target_profile = self
-                    .filtered_sessions()
-                    .get(self.sessions_selected)
-                    .map(|s| s.profile.clone())
-                    .unwrap_or_else(|| self.active_profile.clone());
+                let target_profile = {
+                    let rows = self.session_rows();
+                    match rows.get(self.sessions_selected) {
+                        Some(SessionRow::Session(s)) => s.profile.clone(),
+                        Some(SessionRow::GroupHeader { key, .. })
+                            if self.session_group_by == SessionGroupBy::Profile =>
+                        {
+                            key.clone()
+                        }
+                        _ => self.active_profile.clone(),
+                    }
+                };
                 self.toggle_hooks_for_profile(&target_profile);
                 return Some(UiEffect::TriggerRefresh {
                     include_images: false,
                 });
             }
             KeyCode::Char('a') => {
-                let selected = self
-                    .filtered_sessions()
-                    .get(self.sessions_selected)
-                    .cloned()
-                    .cloned();
+                let selected = self.selected_session().cloned();
                 if let Some(sess) = selected {
                     if let Some(container) = sess.live_container {
                         return Some(UiEffect::Attach {
@@ -636,11 +877,7 @@ impl App {
                 }
             }
             KeyCode::Char('x') => {
-                let selected = self
-                    .filtered_sessions()
-                    .get(self.sessions_selected)
-                    .cloned()
-                    .cloned();
+                let selected = self.selected_session().cloned();
                 if let Some(sess) = selected {
                     if let Some(container) = sess.live_container {
                         self.status_message =
@@ -652,11 +889,7 @@ impl App {
                 }
             }
             KeyCode::Char('w') => {
-                let selected = self
-                    .filtered_sessions()
-                    .get(self.sessions_selected)
-                    .cloned()
-                    .cloned();
+                let selected = self.selected_session().cloned();
                 if let Some(sess) = selected {
                     if sess.state_source == StateSource::Container {
                         self.status_message = Some(
@@ -674,11 +907,23 @@ impl App {
                 }
             }
             KeyCode::Enter | KeyCode::Char('A') | KeyCode::Char('D') => {
-                let selected = self
-                    .filtered_sessions()
-                    .get(self.sessions_selected)
-                    .cloned()
-                    .cloned();
+                // Pressing Enter on a GroupHeader toggles collapse/expand
+                if key.code == KeyCode::Enter {
+                    let header_key = {
+                        let rows = self.session_rows();
+                        match rows.get(self.sessions_selected) {
+                            Some(SessionRow::GroupHeader { key, .. }) => Some(key.clone()),
+                            _ => None,
+                        }
+                    };
+                    if let Some(hk) = header_key {
+                        self.toggle_session_group_collapse(&hk, None);
+                        self.clamp_selections();
+                        return None;
+                    }
+                }
+
+                let selected = self.selected_session().cloned();
                 if let Some(sess) = selected {
                     if sess.state_source == StateSource::Container && key.code == KeyCode::Enter {
                         if let Some(container) = sess.live_container {
@@ -1044,23 +1289,176 @@ impl App {
 
     fn handle_workspaces_key(&mut self, key: KeyEvent) -> Option<UiEffect> {
         match key.code {
-            KeyCode::Left | KeyCode::Char('h') => {
+            KeyCode::Char('g') => {
+                let prev_project = {
+                    let rows = self.recent_rows();
+                    match rows.get(self.recents_selected) {
+                        Some(RecentRow::Project(p)) => Some(p.path.clone()),
+                        _ => None,
+                    }
+                };
+                self.recent_group_by = self.recent_group_by.next();
+                self.recents_selected = 0;
+                if let Some(path) = prev_project {
+                    let rows = self.recent_rows();
+                    if let Some(idx) = rows
+                        .iter()
+                        .position(|r| matches!(r, RecentRow::Project(p) if p.path == path))
+                    {
+                        self.recents_selected = idx;
+                    }
+                }
+                self.clamp_selections();
+                self.status_message = Some(format!(
+                    "Recent projects grouping: {}",
+                    self.recent_group_by.label()
+                ));
+            }
+            KeyCode::Char('z') if self.workspace_pane == WorkspacePane::Recents => {
+                if self.recent_group_by == RecentGroupBy::Flat {
+                    self.status_message =
+                        Some("Currently in Flat view — press 'g' to group recent projects.".into());
+                    return None;
+                }
+                let all_keys =
+                    all_recent_group_keys(&self.recents, &self.store, self.recent_group_by);
+                if all_keys.is_empty() {
+                    return None;
+                }
+                let current_group_key = {
+                    let rows = self.recent_rows();
+                    match rows.get(self.recents_selected) {
+                        Some(RecentRow::GroupHeader { key, .. }) => Some(key.clone()),
+                        Some(RecentRow::Project(_)) => {
+                            parent_recent_header_index(&rows, self.recents_selected).and_then(
+                                |h_idx| match rows.get(h_idx) {
+                                    Some(RecentRow::GroupHeader { key, .. }) => Some(key.clone()),
+                                    _ => None,
+                                },
+                            )
+                        }
+                        None => None,
+                    }
+                };
+                let all_collapsed = {
+                    let set = self
+                        .collapsed_recent_groups
+                        .entry(self.recent_group_by)
+                        .or_default();
+                    all_keys.iter().all(|k| set.contains(k))
+                };
+                if all_collapsed {
+                    self.collapsed_recent_groups
+                        .entry(self.recent_group_by)
+                        .or_default()
+                        .clear();
+                    self.status_message = Some("Expanded all recent project groups.".into());
+                } else {
+                    let set = self
+                        .collapsed_recent_groups
+                        .entry(self.recent_group_by)
+                        .or_default();
+                    for k in all_keys {
+                        set.insert(k);
+                    }
+                    self.status_message = Some("Collapsed all recent project groups.".into());
+                }
+                if let Some(gk) = current_group_key {
+                    let rows = self.recent_rows();
+                    if let Some(idx) = rows
+                        .iter()
+                        .position(|r| matches!(r, RecentRow::GroupHeader { key, .. } if key == &gk))
+                    {
+                        self.recents_selected = idx;
+                    }
+                }
+                self.clamp_selections();
+            }
+            KeyCode::Left => match self.workspace_pane {
+                WorkspacePane::Profiles => {
+                    self.workspace_pane = WorkspacePane::Recents;
+                }
+                WorkspacePane::Recents => {
+                    let action = {
+                        let rows = self.recent_rows();
+                        match rows.get(self.recents_selected) {
+                            Some(RecentRow::GroupHeader { key, collapsed, .. }) => {
+                                if !collapsed {
+                                    Some(Ok(key.clone()))
+                                } else {
+                                    None
+                                }
+                            }
+                            Some(RecentRow::Project(_)) => {
+                                parent_recent_header_index(&rows, self.recents_selected).map(Err)
+                            }
+                            None => None,
+                        }
+                    };
+                    match action {
+                        Some(Ok(key)) => {
+                            self.toggle_recent_group_collapse(&key, Some(true));
+                            self.clamp_selections();
+                        }
+                        Some(Err(parent_idx)) => {
+                            self.recents_selected = parent_idx;
+                        }
+                        None => {}
+                    }
+                }
+            },
+            KeyCode::Char('h') => {
                 self.workspace_pane = WorkspacePane::Recents;
             }
-            KeyCode::Right | KeyCode::Char('l') => {
+            KeyCode::Right => match self.workspace_pane {
+                WorkspacePane::Profiles => {}
+                WorkspacePane::Recents => {
+                    let collapsed_key = {
+                        let rows = self.recent_rows();
+                        match rows.get(self.recents_selected) {
+                            Some(RecentRow::GroupHeader { key, collapsed, .. }) if *collapsed => {
+                                Some(key.clone())
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let Some(key) = collapsed_key {
+                        self.toggle_recent_group_collapse(&key, Some(false));
+                        self.clamp_selections();
+                    } else {
+                        self.workspace_pane = WorkspacePane::Profiles;
+                    }
+                }
+            },
+            KeyCode::Char('l') => {
                 self.workspace_pane = WorkspacePane::Profiles;
             }
-            KeyCode::Char(' ') => {
-                self.workspace_pane = match self.workspace_pane {
-                    WorkspacePane::Recents => WorkspacePane::Profiles,
-                    WorkspacePane::Profiles => WorkspacePane::Recents,
-                };
-            }
+            KeyCode::Char(' ') => match self.workspace_pane {
+                WorkspacePane::Profiles => {
+                    self.workspace_pane = WorkspacePane::Recents;
+                }
+                WorkspacePane::Recents => {
+                    let header_key = {
+                        let rows = self.recent_rows();
+                        match rows.get(self.recents_selected) {
+                            Some(RecentRow::GroupHeader { key, .. }) => Some(key.clone()),
+                            _ => None,
+                        }
+                    };
+                    if let Some(key) = header_key {
+                        self.toggle_recent_group_collapse(&key, None);
+                        self.clamp_selections();
+                    } else {
+                        self.workspace_pane = WorkspacePane::Profiles;
+                    }
+                }
+            },
             KeyCode::Up | KeyCode::Char('k') => match self.workspace_pane {
                 WorkspacePane::Recents => {
-                    if !self.recents.is_empty() {
+                    let len = self.recent_rows().len();
+                    if len > 0 {
                         self.recents_selected = if self.recents_selected == 0 {
-                            self.recents.len() - 1
+                            len - 1
                         } else {
                             self.recents_selected - 1
                         };
@@ -1078,8 +1476,9 @@ impl App {
             },
             KeyCode::Down | KeyCode::Char('j') => match self.workspace_pane {
                 WorkspacePane::Recents => {
-                    if !self.recents.is_empty() {
-                        self.recents_selected = (self.recents_selected + 1) % self.recents.len();
+                    let len = self.recent_rows().len();
+                    if len > 0 {
+                        self.recents_selected = (self.recents_selected + 1) % len;
                     }
                 }
                 WorkspacePane::Profiles => {
@@ -1098,11 +1497,18 @@ impl App {
                         .get(self.profiles_selected)
                         .cloned()
                         .unwrap_or_else(|| self.active_profile.clone()),
-                    WorkspacePane::Recents => self
-                        .recents
-                        .get(self.recents_selected)
-                        .map(|r| r.profile.clone())
-                        .unwrap_or_else(|| self.active_profile.clone()),
+                    WorkspacePane::Recents => {
+                        let rows = self.recent_rows();
+                        match rows.get(self.recents_selected) {
+                            Some(RecentRow::Project(r)) => r.profile.clone(),
+                            Some(RecentRow::GroupHeader { key, .. })
+                                if self.recent_group_by == RecentGroupBy::Profile =>
+                            {
+                                key.clone()
+                            }
+                            _ => self.active_profile.clone(),
+                        }
+                    }
                 };
                 self.toggle_hooks_for_profile(&target_profile);
                 return Some(UiEffect::TriggerRefresh {
@@ -1111,18 +1517,39 @@ impl App {
             }
             KeyCode::Enter => match self.workspace_pane {
                 WorkspacePane::Recents => {
-                    if let Some(proj) = self.recents.get(self.recents_selected).cloned() {
-                        self.active_workspace = proj.path.clone();
-                        self.active_profile = proj.profile.clone();
-                        let _ = self
-                            .store
-                            .set_active_profile(&proj.profile, Some(&proj.path));
-                        self.status_message = Some(format!(
-                            "Active workspace: {} (profile: {})",
-                            self.store.format_display_path(&proj.path),
-                            proj.profile
-                        ));
-                        self.refresh_local_config();
+                    enum RecentAction {
+                        ToggleGroup(String),
+                        Activate(RecentProject),
+                    }
+                    let action = {
+                        let rows = self.recent_rows();
+                        match rows.get(self.recents_selected) {
+                            Some(RecentRow::GroupHeader { key, .. }) => {
+                                Some(RecentAction::ToggleGroup(key.clone()))
+                            }
+                            Some(RecentRow::Project(p)) => Some(RecentAction::Activate((*p).clone())),
+                            None => None,
+                        }
+                    };
+                    match action {
+                        Some(RecentAction::ToggleGroup(key)) => {
+                            self.toggle_recent_group_collapse(&key, None);
+                            self.clamp_selections();
+                        }
+                        Some(RecentAction::Activate(proj)) => {
+                            self.active_workspace = proj.path.clone();
+                            self.active_profile = proj.profile.clone();
+                            let _ = self
+                                .store
+                                .set_active_profile(&proj.profile, Some(&proj.path));
+                            self.status_message = Some(format!(
+                                "Active workspace: {} (profile: {})",
+                                self.store.format_display_path(&proj.path),
+                                proj.profile
+                            ));
+                            self.refresh_local_config();
+                        }
+                        None => {}
                     }
                 }
                 WorkspacePane::Profiles => {
@@ -1298,7 +1725,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_snapshot_preserves_selected_session_when_order_shifts() {
+    fn apply_snapshot_preserves_selected_session_and_group_header_when_order_shifts() {
         let tmp = TempDir::new().unwrap();
         let store = ProfileStore::with_home(tmp.path().to_path_buf());
         let mut app = App::new(store, tmp.path().to_path_buf(), Tab::Sessions);
@@ -1308,19 +1735,35 @@ mod tests {
             dummy_session(SessionTool::Codex, "s2"),
         ];
         app.apply_snapshot(Vec::new(), initial, None);
-        app.sessions_selected = 1; // User highlighted Codex "s2"
+        // Default Workspace grouping: [Header("/workspace/app"), s1, s2]
+        app.sessions_selected = 2; // User highlighted Codex "s2"
+        assert_eq!(app.selected_session().unwrap().session_id, "s2");
 
-        // New live session arrives at index 0, shifting "s2" to index 2
+        // New session arrives at top of same workspace, shifting "s2" from index 2 to index 3
         let updated = vec![
             dummy_session(SessionTool::OpenCode, "s0-new"),
             dummy_session(SessionTool::Claude, "s1"),
             dummy_session(SessionTool::Codex, "s2"),
         ];
-        app.apply_snapshot(Vec::new(), updated, None);
+        app.apply_snapshot(Vec::new(), updated.clone(), None);
+        assert_eq!(app.sessions_selected, 3);
+        assert_eq!(app.selected_session().unwrap().session_id, "s2");
 
+        // Highlighting a GroupHeader also stays anchored when a new workspace group inserts above it
+        app.sessions_selected = 0; // Header("/workspace/app")
+        let mut other_ws = dummy_session(SessionTool::Claude, "other-1");
+        other_ws.container_cwd = Some("/workspace/top-ws".to_string());
+        other_ws.workspace_name = "top-ws".to_string();
+        let mut with_top = vec![other_ws];
+        with_top.extend(updated);
+        app.apply_snapshot(Vec::new(), with_top, None);
+
+        // Rows are now: [Header("/workspace/top-ws"), other-1, Header("/workspace/app"), ...]
         assert_eq!(app.sessions_selected, 2);
-        let filtered = app.filtered_sessions();
-        assert_eq!(filtered[app.sessions_selected].session_id, "s2");
+        assert!(matches!(
+            app.session_rows().get(app.sessions_selected),
+            Some(SessionRow::GroupHeader { key, .. }) if key == "/workspace/app"
+        ));
     }
 
     #[test]
@@ -1360,8 +1803,9 @@ mod tests {
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
 
-        // Selecting index 0 (unresolved): first Enter opens modal, does NOT immediately launch
-        app.sessions_selected = 0;
+        // Grouped by Workspace: [Header(temp2), unresolved, Header(deleted), deleted, Header(legacy), legacy]
+        // Selecting index 1 (unresolved): first Enter opens modal, does NOT immediately launch
+        app.sessions_selected = 1;
         assert!(app.handle_key(enter).is_none());
         let modal = app.resume_in_dir_modal.as_ref().expect("modal should open");
         assert_eq!(modal.session_id, "codex-missing");
@@ -1379,8 +1823,8 @@ mod tests {
         }
         assert!(app.resume_in_dir_modal.is_none());
 
-        // Selecting index 1 (deleted): Enter opens modal; typing a brand-new dir asks confirm then mkdirs
-        app.sessions_selected = 1;
+        // Selecting index 3 (deleted): Enter opens modal; typing a brand-new dir asks confirm then mkdirs
+        app.sessions_selected = 3;
         assert!(app.handle_key(enter).is_none());
         assert!(app.resume_in_dir_modal.is_some());
 
@@ -1414,8 +1858,8 @@ mod tests {
             other => panic!("Expected UiEffect::Launch, got {:?}", other.is_some()),
         }
 
-        // Selecting index 2 (resolved legacy): 'w' opens modal on demand, Esc cancels cleanly
-        app.sessions_selected = 2;
+        // Selecting index 5 (resolved legacy): 'w' opens modal on demand, Esc cancels cleanly
+        app.sessions_selected = 5;
         assert!(app
             .handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE))
             .is_none());
@@ -1423,7 +1867,7 @@ mod tests {
         assert!(app.handle_key(esc).is_none());
         assert!(app.resume_in_dir_modal.is_none());
 
-        // Pressing Enter on index 2 launches directly in legacy_host_dir preserving container mount
+        // Pressing Enter on index 5 launches directly in legacy_host_dir preserving container mount
         match app.handle_key(enter) {
             Some(UiEffect::Launch(opts)) => {
                 assert_eq!(opts.workspace, legacy_host_dir);
@@ -1455,7 +1899,8 @@ mod tests {
         app.apply_snapshot(Vec::new(), vec![sess], None);
 
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-        app.sessions_selected = 0;
+        // Row 0 is GroupHeader("/workspace/Volumes-Lexar"), row 1 is sess-browse
+        app.sessions_selected = 1;
         assert!(app.handle_key(enter).is_none());
 
         // Clear input, type "~/proj", press Tab -> autocompletes to "~/projects/"
@@ -1528,5 +1973,90 @@ mod tests {
         assert!(!app.profile_has_hooks("default"));
         assert!(app.profile_has_hooks("work"));
         assert_eq!(app.hooks_enabled_count(), 1);
+    }
+
+    #[test]
+    fn sessions_and_recents_grouping_collapse_fold_and_pane_switching() {
+        let tmp = TempDir::new().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let ws1 = home.join("IdeaProjects").join("alpha");
+        let ws2 = home.join("Lab").join("beta");
+        std::fs::create_dir_all(&ws1).unwrap();
+        std::fs::create_dir_all(&ws2).unwrap();
+
+        let store = ProfileStore::with_home(home);
+        store.set_active_profile("default", Some(&ws1)).unwrap();
+        store.set_project_profile(&ws2, "work").unwrap();
+        store.set_project_last_used(&ws1, 200).unwrap();
+        store.set_project_last_used(&ws2, 300).unwrap();
+
+        // --- Tab 2: AI Sessions ---
+        let mut app = App::new(store, ws1.clone(), Tab::Sessions);
+        let mut s1 = dummy_session(SessionTool::Claude, "c1");
+        s1.host_workspace = Some(ws1.clone());
+        s1.host_workspace_exists = true;
+        let mut s2 = dummy_session(SessionTool::Codex, "x1");
+        s2.profile = "work".to_string();
+        s2.host_workspace = Some(ws2.clone());
+        s2.host_workspace_exists = true;
+        app.apply_snapshot(Vec::new(), vec![s1, s2], None);
+
+        // Default Workspace grouping: 2 headers + 2 sessions = 4 rows
+        assert_eq!(app.session_group_by, SessionGroupBy::Workspace);
+        assert_eq!(app.session_rows().len(), 4);
+
+        // Left on child session (idx 1) jumps to parent header (idx 0); second Left collapses it
+        app.sessions_selected = 1;
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(app.sessions_selected, 0);
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(app.session_rows().len(), 3);
+
+        // Right expands it again
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(app.session_rows().len(), 4);
+
+        // 'z' collapses all groups -> 2 headers only; second 'z' expands all -> 4 rows
+        app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        assert_eq!(app.session_rows().len(), 2);
+        app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        assert_eq!(app.session_rows().len(), 4);
+
+        // 'g' cycles Workspace -> Profile -> Tool -> Flat
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        assert_eq!(app.session_group_by, SessionGroupBy::Profile);
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        assert_eq!(app.session_group_by, SessionGroupBy::Tool);
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        assert_eq!(app.session_group_by, SessionGroupBy::Flat);
+        assert_eq!(app.session_rows().len(), 2);
+
+        // --- Tab 3: Recent Projects ---
+        app.tab = Tab::Workspaces;
+        app.workspace_pane = WorkspacePane::Recents;
+        assert_eq!(app.recent_group_by, RecentGroupBy::Profile);
+        // 2 profile headers (default pinned first, work second) + 2 projects = 4 rows
+        assert_eq!(app.recent_rows().len(), 4);
+
+        // Enter on GroupHeader (idx 0) collapses it -> 3 rows
+        app.recents_selected = 0;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.recent_rows().len(), 3);
+
+        // Right on collapsed GroupHeader expands it (stays on Recents); second Right switches to Profiles pane
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(app.recent_rows().len(), 4);
+        assert_eq!(app.workspace_pane, WorkspacePane::Recents);
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(app.workspace_pane, WorkspacePane::Profiles);
+
+        // Left from Profiles returns to Recents; 'g' switches to ParentDir -> Flat
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(app.workspace_pane, WorkspacePane::Recents);
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        assert_eq!(app.recent_group_by, RecentGroupBy::ParentDir);
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        assert_eq!(app.recent_group_by, RecentGroupBy::Flat);
+        assert_eq!(app.recent_rows().len(), 2);
     }
 }
