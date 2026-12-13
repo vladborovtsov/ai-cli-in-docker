@@ -302,25 +302,88 @@ impl ProfileStore {
     }
 
     pub fn known_workspace_map(&self) -> HashMap<String, PathBuf> {
-        let mut map = HashMap::new();
+        let mut raw_paths: Vec<PathBuf> = Vec::new();
         for profile in self.list_profiles() {
             let paths = self.profile_paths(&profile);
             if let Ok(content) = fs::read_to_string(&paths.recents_file) {
                 for line in content.lines() {
                     let trimmed = line.trim();
                     if !trimmed.is_empty() {
-                        let p = PathBuf::from(trimmed);
-                        let name = self.unique_workspace_name(&p);
-                        map.entry(name).or_insert(p);
+                        raw_paths.push(PathBuf::from(trimmed));
                     }
                 }
             }
         }
-        for key in read_kv_map(&self.project_profiles_file()).into_keys() {
-            let p = PathBuf::from(&key);
-            let name = self.unique_workspace_name(&p);
-            map.entry(name).or_insert(p);
+        if let Ok(content) = fs::read_to_string(self.home_dir.join(".ai-docker-recents")) {
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    raw_paths.push(PathBuf::from(trimmed));
+                }
+            }
         }
+        for key in read_kv_map(&self.project_profiles_file()).into_keys() {
+            raw_paths.push(PathBuf::from(key));
+        }
+        for key in read_kv_map(&self.project_last_used_file()).into_keys() {
+            raw_paths.push(PathBuf::from(key));
+        }
+        for key in read_kv_map(&self.project_last_tool_file()).into_keys() {
+            raw_paths.push(PathBuf::from(key));
+        }
+        for key in read_ssh_setting_keys(&self.project_ssh_settings_file()) {
+            raw_paths.push(PathBuf::from(key));
+        }
+
+        // Deduplicate paths (canonicalizing existing ones) while preserving discovery order.
+        let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+        let mut unique_paths: Vec<PathBuf> = Vec::new();
+        for p in raw_paths {
+            let resolved = resolve_path(&p);
+            if seen_paths.insert(resolved.clone()) {
+                unique_paths.push(resolved);
+            }
+        }
+
+        // Tier 1: exact unique_workspace_name mapping (post-7b99b7b /workspace/<rel-with-dashes>).
+        let mut map: HashMap<String, PathBuf> = HashMap::new();
+        let mut by_basename: HashMap<String, Vec<PathBuf>> = HashMap::new();
+
+        for p in unique_paths {
+            let unique_name = self.unique_workspace_name(&p);
+            match map.get(&unique_name) {
+                None => {
+                    map.insert(unique_name, p.clone());
+                }
+                Some(existing) if !existing.is_dir() && p.is_dir() => {
+                    map.insert(unique_name, p.clone());
+                }
+                _ => {}
+            }
+
+            if let Some(base) = p.file_name().and_then(|n| n.to_str()) {
+                if !base.is_empty() {
+                    by_basename.entry(base.to_string()).or_default().push(p);
+                }
+            }
+        }
+
+        // Tier 2: unambiguous basename fallback for legacy pre-7b99b7b /workspace/<basename> mounts.
+        for (basename, candidates) in by_basename {
+            if map.contains_key(&basename) {
+                continue;
+            }
+            if candidates.len() == 1 {
+                map.insert(basename, candidates.into_iter().next().unwrap());
+            } else {
+                let existing: Vec<PathBuf> =
+                    candidates.into_iter().filter(|p| p.is_dir()).collect();
+                if existing.len() == 1 {
+                    map.insert(basename, existing.into_iter().next().unwrap());
+                }
+            }
+        }
+
         map
     }
 
@@ -496,6 +559,29 @@ pub fn path_to_key(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+fn read_ssh_setting_keys(path: &Path) -> Vec<String> {
+    let mut keys = Vec::new();
+    let Ok(content) = fs::read_to_string(path) else {
+        return keys;
+    };
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, _)) = line.rsplit_once(":ssh_mount:") {
+            if !k.is_empty() {
+                keys.push(k.to_string());
+            }
+        } else if let Some((k, _)) = line.rsplit_once(':') {
+            if !k.is_empty() {
+                keys.push(k.to_string());
+            }
+        }
+    }
+    keys
+}
+
 fn read_kv_map(path: &Path) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let Ok(content) = fs::read_to_string(path) else {
@@ -612,5 +698,71 @@ mod tests {
             store.unique_workspace_name(&proj),
             "IdeaProjects-ai-cli-in-docker"
         );
+    }
+
+    #[test]
+    fn known_workspace_map_resolves_legacy_basename_and_extra_metadata_files() {
+        let tmp = TempDir::new().unwrap();
+        let home = fs::canonicalize(tmp.path()).unwrap();
+        let store = ProfileStore::with_home(home.clone());
+        store.ensure_profile_dirs("default").unwrap();
+
+        let proj_a = home.join("IdeaProjects").join("ai-cli-in-docker");
+        let proj_b = home.join("Work").join("mikrotik-traffic-counter");
+        let proj_c = home.join("Lab").join("ssh-only-repo");
+        fs::create_dir_all(&proj_a).unwrap();
+        fs::create_dir_all(&proj_b).unwrap();
+        fs::create_dir_all(&proj_c).unwrap();
+
+        store.set_project_profile(&proj_a, "default").unwrap();
+        store.set_project_last_used(&proj_b, 1700000000).unwrap();
+        store.set_project_ssh_agent(&proj_c, true).unwrap();
+
+        let map = store.known_workspace_map();
+        // Exact unique workspace names
+        assert_eq!(
+            map.get("IdeaProjects-ai-cli-in-docker").map(PathBuf::as_path),
+            Some(proj_a.as_path())
+        );
+        // Legacy pre-7b99b7b basename fallbacks
+        assert_eq!(
+            map.get("ai-cli-in-docker").map(PathBuf::as_path),
+            Some(proj_a.as_path())
+        );
+        assert_eq!(
+            map.get("mikrotik-traffic-counter").map(PathBuf::as_path),
+            Some(proj_b.as_path())
+        );
+        assert_eq!(
+            map.get("ssh-only-repo").map(PathBuf::as_path),
+            Some(proj_c.as_path())
+        );
+    }
+
+    #[test]
+    fn known_workspace_map_handles_ambiguous_and_deleted_basenames() {
+        let tmp = TempDir::new().unwrap();
+        let home = fs::canonicalize(tmp.path()).unwrap();
+        let store = ProfileStore::with_home(home.clone());
+        store.ensure_profile_dirs("default").unwrap();
+
+        // Two existing projects sharing the same basename -> ambiguous, do not guess
+        let dup_a = home.join("dir_a").join("service");
+        let dup_b = home.join("dir_b").join("service");
+        fs::create_dir_all(&dup_a).unwrap();
+        fs::create_dir_all(&dup_b).unwrap();
+        store.set_project_profile(&dup_a, "default").unwrap();
+        store.set_project_profile(&dup_b, "default").unwrap();
+
+        // One existing + one deleted project sharing a basename -> resolve to the existing one
+        let alive = home.join("active").join("aide");
+        let deleted = home.join("archive").join("aide");
+        fs::create_dir_all(&alive).unwrap();
+        store.set_project_profile(&alive, "default").unwrap();
+        store.set_project_profile(&deleted, "default").unwrap();
+
+        let map = store.known_workspace_map();
+        assert!(!map.contains_key("service"));
+        assert_eq!(map.get("aide").map(PathBuf::as_path), Some(alive.as_path()));
     }
 }

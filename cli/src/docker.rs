@@ -154,6 +154,7 @@ pub struct LaunchOptions {
     pub profile: String,
     pub resume_session_id: Option<String>,
     pub ssh_agent_enabled: bool,
+    pub container_workspace_name: Option<String>,
 }
 
 pub fn docker_available() -> bool {
@@ -514,7 +515,12 @@ pub fn launch_tool(store: &ProfileStore, opts: &LaunchOptions, dry_run: bool) ->
     store.sync_gitconfig(git_sync_dir);
     store.sync_ghconfig(&paths.gh_config);
 
-    let workspace_name = store.unique_workspace_name(&resolved_ws);
+    let workspace_name = opts
+        .container_workspace_name
+        .as_deref()
+        .filter(|s| !s.is_empty() && *s != "." && *s != ".." && !s.contains('/') && !s.contains('\\'))
+        .map(str::to_string)
+        .unwrap_or_else(|| store.unique_workspace_name(&resolved_ws));
     let tz_value = detect_timezone();
     let ssh_sock = if opts.ssh_agent_enabled {
         Some(detect_ssh_auth_sock())
@@ -710,6 +716,7 @@ mod tests {
             profile: "work".to_string(),
             resume_session_id: Some("sess-abc-123".to_string()),
             ssh_agent_enabled: true,
+            container_workspace_name: None,
         };
 
         let args = build_docker_run_args(

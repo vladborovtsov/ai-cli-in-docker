@@ -127,7 +127,43 @@ pub fn parse_rollout_file(
         let entry_type = val.get("type").and_then(Value::as_str).unwrap_or("");
         let payload = val.get("payload").unwrap_or(&Value::Null);
 
+        let mut state_ctx = ParseState {
+            cwd: &mut cwd,
+            first_prompt: &mut first_prompt,
+            last_prompt: &mut last_prompt,
+            message_count: &mut message_count,
+            pending_calls: &mut pending_calls,
+            last_event: &mut last_event,
+            turns: &mut turns,
+        };
+
         match entry_type {
+            "" => {
+                // Legacy (2025) Codex header line: {"id": "...", "timestamp": "...", "git": {...}}
+                if let Some(id) = val.get("id").and_then(Value::as_str) {
+                    if !id.is_empty() {
+                        session_id = id.to_string();
+                    }
+                }
+                if state_ctx.cwd.is_none() {
+                    if let Some(c) = val.get("cwd").and_then(Value::as_str) {
+                        if !c.is_empty() {
+                            *state_ctx.cwd = Some(c.to_string());
+                        }
+                    }
+                }
+                if git_branch.is_none() {
+                    if let Some(branch) = val
+                        .pointer("/git/branch")
+                        .and_then(Value::as_str)
+                        .or_else(|| val.get("git_branch").and_then(Value::as_str))
+                    {
+                        if !branch.is_empty() {
+                            git_branch = Some(branch.to_string());
+                        }
+                    }
+                }
+            }
             "session_meta" => {
                 if let Some(id) = payload.get("id").and_then(Value::as_str) {
                     if !id.is_empty() {
@@ -136,7 +172,7 @@ pub fn parse_rollout_file(
                 }
                 if let Some(c) = payload.get("cwd").and_then(Value::as_str) {
                     if !c.is_empty() {
-                        cwd = Some(c.to_string());
+                        *state_ctx.cwd = Some(c.to_string());
                     }
                 }
                 if let Some(branch) = payload
@@ -150,10 +186,10 @@ pub fn parse_rollout_file(
                 }
             }
             "turn_context" => {
-                if cwd.is_none() {
+                if state_ctx.cwd.is_none() {
                     if let Some(c) = payload.get("cwd").and_then(Value::as_str) {
                         if !c.is_empty() {
-                            cwd = Some(c.to_string());
+                            *state_ctx.cwd = Some(c.to_string());
                         }
                     }
                 }
@@ -169,13 +205,13 @@ pub fn parse_rollout_file(
                         {
                             let clean = collapse_whitespace(msg);
                             if !clean.is_empty() {
-                                message_count += 1;
-                                if first_prompt.is_none() {
-                                    first_prompt = Some(truncate_chars(&clean, 140));
+                                *state_ctx.message_count += 1;
+                                if state_ctx.first_prompt.is_none() {
+                                    *state_ctx.first_prompt = Some(truncate_chars(&clean, 140));
                                 }
-                                last_prompt = Some(truncate_chars(&clean, 140));
-                                push_turn(&mut turns, "user", ts, truncate_chars(&clean, 240));
-                                last_event = Some(CodexEvent::User);
+                                *state_ctx.last_prompt = Some(truncate_chars(&clean, 140));
+                                push_turn(state_ctx.turns, "user", ts, truncate_chars(&clean, 240));
+                                *state_ctx.last_event = Some(CodexEvent::User);
                             }
                         }
                     }
@@ -187,10 +223,15 @@ pub fn parse_rollout_file(
                         {
                             let clean = collapse_whitespace(msg);
                             if !clean.is_empty() {
-                                message_count += 1;
-                                push_turn(&mut turns, "assistant", ts, truncate_chars(&clean, 240));
-                                if pending_calls.is_empty() {
-                                    last_event = Some(CodexEvent::Assistant);
+                                *state_ctx.message_count += 1;
+                                push_turn(
+                                    state_ctx.turns,
+                                    "assistant",
+                                    ts,
+                                    truncate_chars(&clean, 240),
+                                );
+                                if state_ctx.pending_calls.is_empty() {
+                                    *state_ctx.last_event = Some(CodexEvent::Assistant);
                                 }
                             }
                         }
@@ -218,72 +259,16 @@ pub fn parse_rollout_file(
                 }
             }
             "response_item" => {
-                let ptype = payload.get("type").and_then(Value::as_str).unwrap_or("");
-                match ptype {
-                    "function_call" | "custom_tool_call" => {
-                        let call_id = payload
-                            .get("call_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("call")
-                            .to_string();
-                        let name = payload
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("tool")
-                            .to_string();
-                        pending_calls.retain(|(id, _)| id != &call_id);
-                        pending_calls.push((call_id, name.clone()));
-                        push_turn(&mut turns, "tool", ts, format!("Called tool: {name}"));
-                        last_event = Some(CodexEvent::ToolCall);
-                    }
-                    "function_call_output" | "custom_tool_call_output" => {
-                        if let Some(call_id) = payload.get("call_id").and_then(Value::as_str) {
-                            pending_calls.retain(|(id, _)| id != call_id);
-                        }
-                        last_event = Some(CodexEvent::ToolOutput);
-                    }
-                    "message" => {
-                        let role = payload.get("role").and_then(Value::as_str).unwrap_or("");
-                        if let Some(text) = extract_response_message_text(payload.get("content")) {
-                            let clean = collapse_whitespace(&text);
-                            if !clean.is_empty() && !is_codex_system_preamble(&clean) {
-                                match role {
-                                    "user" => {
-                                        if first_prompt.is_none() {
-                                            first_prompt = Some(truncate_chars(&clean, 140));
-                                        }
-                                        // Avoid duplicate if event_msg already recorded same turn
-                                        let dup = turns
-                                            .last()
-                                            .map(|t| t.role == "user" && t.text == truncate_chars(&clean, 240))
-                                            .unwrap_or(false);
-                                        if !dup {
-                                            message_count += 1;
-                                            last_prompt = Some(truncate_chars(&clean, 140));
-                                            push_turn(&mut turns, "user", ts, truncate_chars(&clean, 240));
-                                            last_event = Some(CodexEvent::User);
-                                        }
-                                    }
-                                    "assistant" => {
-                                        let dup = turns
-                                            .last()
-                                            .map(|t| t.role == "assistant" && t.text == truncate_chars(&clean, 240))
-                                            .unwrap_or(false);
-                                        if !dup {
-                                            message_count += 1;
-                                            push_turn(&mut turns, "assistant", ts, truncate_chars(&clean, 240));
-                                            if pending_calls.is_empty() {
-                                                last_event = Some(CodexEvent::Assistant);
-                                            }
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+                process_response_item(payload, ts, &mut state_ctx);
+            }
+            "message"
+            | "function_call"
+            | "custom_tool_call"
+            | "function_call_output"
+            | "custom_tool_call_output"
+            | "local_shell_call" => {
+                // Legacy (2025) unwrapped top-level Responses API records
+                process_response_item(&val, ts, &mut state_ctx);
             }
             _ => {}
         }
@@ -314,6 +299,7 @@ pub fn parse_rollout_file(
         container_cwd: cwd,
         workspace_name,
         host_workspace,
+        host_workspace_exists: false,
         git_branch,
         summary: None,
         first_prompt,
@@ -328,6 +314,142 @@ pub fn parse_rollout_file(
         recent_turns: turns,
         transcript_path: Some(path.to_path_buf()),
     })
+}
+
+struct ParseState<'a> {
+    cwd: &'a mut Option<String>,
+    first_prompt: &'a mut Option<String>,
+    last_prompt: &'a mut Option<String>,
+    message_count: &'a mut usize,
+    pending_calls: &'a mut Vec<(String, String)>,
+    last_event: &'a mut Option<CodexEvent>,
+    turns: &'a mut Vec<SessionTurn>,
+}
+
+fn process_response_item(item: &Value, ts: Option<DateTime<Utc>>, state: &mut ParseState<'_>) {
+    let ptype = item.get("type").and_then(Value::as_str).unwrap_or("");
+    match ptype {
+        "function_call" | "custom_tool_call" => {
+            let call_id = item
+                .get("call_id")
+                .and_then(Value::as_str)
+                .unwrap_or("call")
+                .to_string();
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_string();
+            state.pending_calls.retain(|(id, _)| id != &call_id);
+            state.pending_calls.push((call_id, name.clone()));
+            push_turn(state.turns, "tool", ts, format!("Called tool: {name}"));
+            *state.last_event = Some(CodexEvent::ToolCall);
+        }
+        "local_shell_call" => {
+            let call_id = item
+                .get("call_id")
+                .and_then(Value::as_str)
+                .unwrap_or("shell")
+                .to_string();
+            if state.cwd.is_none() {
+                if let Some(wd) = item
+                    .pointer("/action/working_directory")
+                    .and_then(Value::as_str)
+                {
+                    if !wd.is_empty() {
+                        *state.cwd = Some(wd.to_string());
+                    }
+                }
+            }
+            state.pending_calls.retain(|(id, _)| id != &call_id);
+            state.pending_calls.push((call_id, "shell".to_string()));
+            push_turn(state.turns, "tool", ts, "Called tool: shell".to_string());
+            *state.last_event = Some(CodexEvent::ToolCall);
+        }
+        "function_call_output" | "custom_tool_call_output" => {
+            if let Some(call_id) = item.get("call_id").and_then(Value::as_str) {
+                state.pending_calls.retain(|(id, _)| id != call_id);
+            }
+            *state.last_event = Some(CodexEvent::ToolOutput);
+        }
+        "message" => {
+            let role = item.get("role").and_then(Value::as_str).unwrap_or("");
+            if let Some(text) = extract_response_message_text(item.get("content")) {
+                // Extract <cwd> from <environment_context> before skipping system preambles
+                if state.cwd.is_none() {
+                    if let Some(extracted_cwd) = extract_cwd_from_env_context(&text) {
+                        *state.cwd = Some(extracted_cwd);
+                    }
+                }
+                let clean = collapse_whitespace(&text);
+                if !clean.is_empty() && !is_codex_system_preamble(&clean) {
+                    match role {
+                        "user" => {
+                            if state.first_prompt.is_none() {
+                                *state.first_prompt = Some(truncate_chars(&clean, 140));
+                            }
+                            let dup = state
+                                .turns
+                                .last()
+                                .map(|t| t.role == "user" && t.text == truncate_chars(&clean, 240))
+                                .unwrap_or(false);
+                            if !dup {
+                                *state.message_count += 1;
+                                *state.last_prompt = Some(truncate_chars(&clean, 140));
+                                push_turn(state.turns, "user", ts, truncate_chars(&clean, 240));
+                                *state.last_event = Some(CodexEvent::User);
+                            }
+                        }
+                        "assistant" => {
+                            let dup = state
+                                .turns
+                                .last()
+                                .map(|t| {
+                                    t.role == "assistant" && t.text == truncate_chars(&clean, 240)
+                                })
+                                .unwrap_or(false);
+                            if !dup {
+                                *state.message_count += 1;
+                                push_turn(
+                                    state.turns,
+                                    "assistant",
+                                    ts,
+                                    truncate_chars(&clean, 240),
+                                );
+                                if state.pending_calls.is_empty() {
+                                    *state.last_event = Some(CodexEvent::Assistant);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_cwd_from_env_context(text: &str) -> Option<String> {
+    if let Some(start) = text.find("<cwd>") {
+        let rest = &text[start + "<cwd>".len()..];
+        if let Some(end) = rest.find("</cwd>") {
+            let val = rest[..end].trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Current working directory:") {
+            let val = rest.trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -385,6 +507,8 @@ fn extract_response_message_text(content: Option<&Value>) -> Option<String> {
 fn is_codex_system_preamble(text: &str) -> bool {
     text.starts_with("<environment_context>")
         || text.starts_with("<permissions instructions>")
+        || text.starts_with("<user_instructions>")
+        || text.starts_with("<INSTRUCTIONS>")
         || text.starts_with("# AGENTS.md")
 }
 
@@ -492,5 +616,76 @@ mod tests {
                 tool: "exec_command".to_string()
             }
         );
+    }
+
+    #[test]
+    fn parses_legacy_unwrapped_codex_rollout_and_extracts_cwd() {
+        let tmp = TempDir::new().unwrap();
+        let store = ProfileStore::with_home(tmp.path().to_path_buf());
+        let paths = store.ensure_profile_dirs("default").unwrap();
+
+        let rollout_dir = paths
+            .codex_config
+            .join("sessions")
+            .join("2025")
+            .join("09")
+            .join("06");
+        fs::create_dir_all(&rollout_dir).unwrap();
+
+        let lines = vec![
+            json!({
+                "id": "56982848-legacy-uuid",
+                "timestamp": "2025-09-06T12:00:00Z",
+                "instructions": null,
+                "git": { "branch": "legacy-branch" }
+            })
+            .to_string(),
+            json!({
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_text",
+                        "text": "<environment_context>\n  <cwd>/workspace/IdeaProjects-old-app</cwd>\n</environment_context>"
+                    }
+                ]
+            })
+            .to_string(),
+            json!({
+                "type": "message",
+                "role": "user",
+                "content": [
+                    { "type": "input_text", "text": "Fix webpack config" }
+                ]
+            })
+            .to_string(),
+            json!({
+                "type": "local_shell_call",
+                "call_id": "sh_1",
+                "action": { "working_directory": "/workspace/IdeaProjects-old-app", "command": ["npm", "test"] }
+            })
+            .to_string(),
+            json!({
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    { "type": "output_text", "text": "Updated webpack config." }
+                ]
+            })
+            .to_string(),
+        ];
+
+        let file = rollout_dir.join("rollout-2025-09-06T12-00-00-56982848-legacy-uuid.jsonl");
+        fs::write(&file, lines.join("\n")).unwrap();
+
+        let sessions = scan_all_sessions(&store, None, Some(SessionTool::Codex), &[]);
+        assert_eq!(sessions.len(), 1);
+        let s = &sessions[0];
+        assert_eq!(s.session_id, "56982848-legacy-uuid");
+        assert_eq!(s.workspace_name, "IdeaProjects-old-app");
+        assert_eq!(s.git_branch.as_deref(), Some("legacy-branch"));
+        assert_eq!(s.first_prompt.as_deref(), Some("Fix webpack config"));
+        assert_eq!(s.message_count, 2);
+        assert_eq!(s.recent_turns.len(), 3);
     }
 }

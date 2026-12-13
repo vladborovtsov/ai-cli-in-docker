@@ -265,6 +265,7 @@ pub fn parse_transcript_file(
         container_cwd: cwd,
         workspace_name,
         host_workspace,
+        host_workspace_exists: false,
         git_branch: None,
         summary: None,
         first_prompt,

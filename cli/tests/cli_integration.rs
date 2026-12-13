@@ -254,6 +254,53 @@ fn end_to_end_cli_profiles_hooks_sessions_and_dry_run_launch() {
     assert!(codex_txt.contains("[CODEX]"));
     assert!(codex_txt.contains("Optimize query plan"));
     assert!(!codex_txt.contains("[CLAUDE]"));
+    assert!(!codex_txt.contains("(missing host dir)"));
+
+    // Seed a legacy pre-7b99b7b basename Codex rollout AND an unknown-dir Codex rollout
+    fs::write(
+        codex_dir.join("rollout-2026-05-20T08-00-00-codex-legacy.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({
+                "timestamp": "2026-05-20T08:00:00Z",
+                "type": "session_meta",
+                "payload": { "id": "codex-legacy", "cwd": "/workspace/sample-repo" }
+            }),
+            json!({
+                "timestamp": "2026-05-20T08:00:05Z",
+                "type": "event_msg",
+                "payload": { "type": "user_message", "message": "Legacy mount prompt" }
+            })
+        ),
+    )
+    .unwrap();
+    fs::write(
+        codex_dir.join("rollout-2026-05-20T09-00-00-codex-gone.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({
+                "timestamp": "2026-05-20T09:00:00Z",
+                "type": "session_meta",
+                "payload": { "id": "codex-gone", "cwd": "/workspace/deleted-temp-dir" }
+            }),
+            json!({
+                "timestamp": "2026-05-20T09:00:05Z",
+                "type": "event_msg",
+                "payload": { "type": "user_message", "message": "Gone dir prompt" }
+            })
+        ),
+    )
+    .unwrap();
+
+    let legacy_check = bin()
+        .env("HOME", home)
+        .args(["sessions", "--profile", "work", "--tool", "codex"])
+        .output()
+        .unwrap();
+    assert!(legacy_check.status.success());
+    let legacy_txt = String::from_utf8_lossy(&legacy_check.stdout);
+    assert!(legacy_txt.contains("Legacy mount prompt"));
+    assert!(legacy_txt.contains("/workspace/deleted-temp-dir (missing host dir)"));
 
     // Verify dry-run resume for Codex, OpenCode, and Antigravity
     let codex_resume = bin()

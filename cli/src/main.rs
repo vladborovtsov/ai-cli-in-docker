@@ -238,7 +238,11 @@ fn cmd_sessions(
         let live_mark = if s.is_live() { "●" } else { "○" };
         let branch = s.git_branch.as_deref().unwrap_or("-");
         let src = s.state_source.short_label();
-        let full_ws = s.display_workspace_full(store);
+        let full_ws = if s.has_missing_host_dir() {
+            format!("{} (missing host dir)", s.display_workspace_full(store))
+        } else {
+            s.display_workspace_full(store)
+        };
         let session_name = s.display_session_name();
         let summary = truncate(s.title(), 72);
 
@@ -300,6 +304,7 @@ fn cmd_launch(
         profile,
         resume_session_id: resume,
         ssh_agent_enabled,
+        container_workspace_name: None,
     };
 
     let status = launch_tool(store, &opts, dry_run)?;

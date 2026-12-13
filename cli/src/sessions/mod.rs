@@ -227,6 +227,8 @@ pub struct AiSession {
     pub container_cwd: Option<String>,
     pub workspace_name: String,
     pub host_workspace: Option<PathBuf>,
+    #[serde(default)]
+    pub host_workspace_exists: bool,
     pub git_branch: Option<String>,
     pub summary: Option<String>,
     pub first_prompt: Option<String>,
@@ -245,6 +247,32 @@ pub struct AiSession {
 impl AiSession {
     pub fn is_live(&self) -> bool {
         self.live_container.is_some()
+    }
+
+    pub fn has_missing_host_dir(&self) -> bool {
+        !self.host_workspace_exists
+    }
+
+    /// Original `/workspace/<name>` mount segment recorded for this session, if any.
+    /// Preserving this on resume lets pre-7b99b7b `/workspace/<basename>` sessions
+    /// resume inside the exact container path expected by Claude/OpenCode.
+    pub fn container_workspace_mount_name(&self) -> Option<String> {
+        let cwd = self.container_cwd.as_deref()?;
+        let rest = cwd.strip_prefix("/workspace/")?;
+        let seg = rest.split('/').next().unwrap_or("");
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\') {
+            return None;
+        }
+        Some(seg.to_string())
+    }
+
+    pub fn is_blank_historical(&self) -> bool {
+        !self.is_live()
+            && self.message_count == 0
+            && self.first_prompt.is_none()
+            && self.last_prompt.is_none()
+            && self.summary.is_none()
+            && self.custom_title.is_none()
     }
 
     /// Best human-readable session name: custom title -> auto slug -> short session ID.
@@ -336,6 +364,23 @@ pub fn scan_all_sessions_cached(
         tool_filter,
         &known_workspaces,
     );
+
+    // Resolve any newly-known host workspaces and check host directory existence once per unique path
+    let mut dir_exists_cache: HashMap<PathBuf, bool> = HashMap::new();
+    for s in &mut sessions {
+        if s.host_workspace.is_none() {
+            s.host_workspace = known_workspaces.get(&s.workspace_name).cloned();
+        }
+        s.host_workspace_exists = match &s.host_workspace {
+            Some(p) => *dir_exists_cache
+                .entry(p.clone())
+                .or_insert_with(|| p.is_dir()),
+            None => false,
+        };
+    }
+
+    // Hide empty historical sessions (e.g., container opened and closed before any prompt/message)
+    sessions.retain(|s| !s.is_blank_historical());
 
     // Sort: live containers first (permission requests at very top), then most recently updated
     sessions.sort_by(|a, b| {
@@ -540,6 +585,7 @@ fn correlate_containers_and_hooks(
             container_cwd,
             workspace_name,
             host_workspace,
+            host_workspace_exists: false,
             git_branch: None,
             summary: Some(format!("{} — {}", tool.display_name(), c.status)),
             first_prompt: None,
@@ -677,5 +723,113 @@ mod tests {
         // Tool filter excludes it when filtering to Claude
         let claude_only = scan_all_sessions(&store, None, Some(SessionTool::Claude), &running);
         assert!(claude_only.is_empty());
+    }
+
+    #[test]
+    fn filters_blank_historical_sessions_but_keeps_live_and_titled_sessions() {
+        let tmp = TempDir::new().unwrap();
+        let store = ProfileStore::with_home(tmp.path().to_path_buf());
+        let paths = store.ensure_profile_dirs("default").unwrap();
+
+        // 1. Truly blank historical Codex rollout (only session_meta, 0 messages)
+        let codex_dir = paths.codex_config.join("sessions").join("2025").join("09").join("01");
+        fs::create_dir_all(&codex_dir).unwrap();
+        fs::write(
+            codex_dir.join("rollout-2025-09-01T00-00-00-blank-1.jsonl"),
+            "{\"id\":\"blank-1\",\"timestamp\":\"2025-09-01T00:00:00Z\"}\n",
+        )
+        .unwrap();
+
+        // 2. Non-blank historical Codex rollout
+        fs::write(
+            codex_dir.join("rollout-2025-09-01T00-01-00-real-1.jsonl"),
+            "{\"id\":\"real-1\",\"timestamp\":\"2025-09-01T00:01:00Z\"}\n\
+             {\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Hello Codex\"}]}\n",
+        )
+        .unwrap();
+
+        // Without running container: blank-1 is filtered out, real-1 remains
+        let hist = scan_all_sessions(&store, None, Some(SessionTool::Codex), &[]);
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0].session_id, "real-1");
+
+        // With a live container attached to blank-1: blank-1 IS shown because it's live
+        let running = vec![RunningContainer {
+            id: "112233445566".to_string(),
+            name: "fresh_codex".to_string(),
+            image: "my-codex-image".to_string(),
+            status: "Up 5 seconds".to_string(),
+            tool: Some("codex".to_string()),
+            profile: Some("default".to_string()),
+            workspace: Some("/Users/dev/app".to_string()),
+            workspace_name: Some("app".to_string()),
+            session_id: Some("blank-1".to_string()),
+        }];
+        let with_live = scan_all_sessions(&store, None, Some(SessionTool::Codex), &running);
+        assert_eq!(with_live.len(), 2);
+        assert!(with_live.iter().any(|s| s.session_id == "blank-1" && s.is_live()));
+    }
+
+    #[test]
+    fn tracks_host_workspace_existence_for_resolved_deleted_and_unresolved_sessions() {
+        let tmp = TempDir::new().unwrap();
+        let home = fs::canonicalize(tmp.path()).unwrap();
+        let store = ProfileStore::with_home(home.clone());
+        let paths = store.ensure_profile_dirs("default").unwrap();
+
+        let existing_ws = home.join("IdeaProjects").join("ai-cli-in-docker");
+        let deleted_ws = home.join("IdeaProjects").join("old-removed");
+        fs::create_dir_all(&existing_ws).unwrap();
+        store.set_project_profile(&existing_ws, "default").unwrap();
+        store.set_project_profile(&deleted_ws, "default").unwrap();
+
+        let codex_dir = paths.codex_config.join("sessions").join("2026").join("05").join("20");
+        fs::create_dir_all(&codex_dir).unwrap();
+
+        // Legacy basename mount pointing to existing dir
+        fs::write(
+            codex_dir.join("rollout-2026-05-20T00-00-00-legacy-ok.jsonl"),
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"legacy-ok\",\"cwd\":\"/workspace/ai-cli-in-docker\"}}\n\
+             {\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"Hi\"}}\n",
+        )
+        .unwrap();
+
+        // Resolved known path whose directory was deleted from disk
+        fs::write(
+            codex_dir.join("rollout-2026-05-20T00-01-00-deleted-dir.jsonl"),
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"deleted-dir\",\"cwd\":\"/workspace/old-removed\"}}\n\
+             {\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"Bye\"}}\n",
+        )
+        .unwrap();
+
+        // Completely unknown directory
+        fs::write(
+            codex_dir.join("rollout-2026-05-20T00-02-00-unknown-dir.jsonl"),
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"unknown-dir\",\"cwd\":\"/workspace/temp999\"}}\n\
+             {\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"Who\"}}\n",
+        )
+        .unwrap();
+
+        let sessions = scan_all_sessions(&store, None, Some(SessionTool::Codex), &[]);
+        let by_id = |id: &str| sessions.iter().find(|s| s.session_id == id).unwrap();
+
+        let ok_s = by_id("legacy-ok");
+        assert_eq!(ok_s.host_workspace.as_deref(), Some(existing_ws.as_path()));
+        assert!(ok_s.host_workspace_exists);
+        assert!(!ok_s.has_missing_host_dir());
+        assert_eq!(
+            ok_s.container_workspace_mount_name().as_deref(),
+            Some("ai-cli-in-docker")
+        );
+
+        let del_s = by_id("deleted-dir");
+        assert_eq!(del_s.host_workspace.as_deref(), Some(deleted_ws.as_path()));
+        assert!(!del_s.host_workspace_exists);
+        assert!(del_s.has_missing_host_dir());
+
+        let unk_s = by_id("unknown-dir");
+        assert!(unk_s.host_workspace.is_none());
+        assert!(!unk_s.host_workspace_exists);
+        assert!(unk_s.has_missing_host_dir());
     }
 }

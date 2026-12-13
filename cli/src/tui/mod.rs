@@ -1,3 +1,4 @@
+pub mod dir_picker;
 pub mod views;
 pub mod worker;
 
@@ -7,6 +8,7 @@ use crate::docker::{
 };
 use crate::hooks::{hooks_installed, install_hooks, uninstall_hooks};
 use crate::sessions::{AiSession, SessionTool, StateSource};
+use dir_picker::{autocomplete_directory_input, DirPicker};
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::execute;
@@ -100,6 +102,24 @@ pub struct LaunchItem {
     pub action: LaunchAction,
 }
 
+#[derive(Debug, Clone)]
+pub struct ResumeInDirModal {
+    pub tool: Tool,
+    pub session_tool: SessionTool,
+    pub session_id: String,
+    pub session_name: String,
+    pub profile: String,
+    pub container_workspace_name: Option<String>,
+    pub reason: String,
+    pub input: String,
+    pub suggestions: Vec<PathBuf>,
+    pub suggestion_idx: Option<usize>,
+    pub confirm_create_path: Option<PathBuf>,
+    pub hint: Option<String>,
+    pub error: Option<String>,
+    pub dir_picker: Option<DirPicker>,
+}
+
 enum UiEffect {
     Launch(LaunchOptions),
     Attach {
@@ -139,6 +159,7 @@ pub struct App {
     pub is_refreshing: bool,
     pub status_message: Option<String>,
     pub creating_profile_input: Option<String>,
+    pub resume_in_dir_modal: Option<ResumeInDirModal>,
     pub should_quit: bool,
 }
 
@@ -170,6 +191,7 @@ impl App {
             is_refreshing: true,
             status_message: None,
             creating_profile_input: None,
+            resume_in_dir_modal: None,
             should_quit: false,
         };
         app.refresh_local_config();
@@ -361,6 +383,11 @@ impl App {
             return None;
         }
 
+        // Handle inline "Resume in Directory" modal input if active
+        if self.resume_in_dir_modal.is_some() {
+            return self.handle_resume_in_dir_key(key);
+        }
+
         // Handle inline "Create New Profile" modal input if active
         if let Some(mut buf) = self.creating_profile_input.take() {
             match key.code {
@@ -496,6 +523,7 @@ impl App {
                                 profile: self.active_profile.clone(),
                                 resume_session_id: None,
                                 ssh_agent_enabled: self.ssh_enabled,
+                                container_workspace_name: None,
                             }));
                         }
                         LaunchAction::ToggleSsh => {
@@ -604,6 +632,28 @@ impl App {
                     }
                 }
             }
+            KeyCode::Char('w') => {
+                let selected = self
+                    .filtered_sessions()
+                    .get(self.sessions_selected)
+                    .cloned()
+                    .cloned();
+                if let Some(sess) = selected {
+                    if sess.state_source == StateSource::Container {
+                        self.status_message = Some(
+                            "Live container has no recorded session ID yet. Press 'a' to attach."
+                                .into(),
+                        );
+                        return None;
+                    }
+                    let tool = sess.tool.default_launch_tool();
+                    self.open_resume_in_dir_modal(
+                        &sess,
+                        tool,
+                        "Pick or enter a host directory to continue this session in:".into(),
+                    );
+                }
+            }
             KeyCode::Enter | KeyCode::Char('A') | KeyCode::Char('D') => {
                 let selected = self
                     .filtered_sessions()
@@ -644,18 +694,21 @@ impl App {
                         _ => sess.tool.default_launch_tool(),
                     };
 
-                    let ws = sess
-                        .host_workspace
-                        .clone()
-                        .unwrap_or_else(|| self.active_workspace.clone());
-                    if !ws.is_dir() {
-                        self.status_message = Some(format!(
-                            "Cannot resume: host workspace '{}' not found on disk.",
-                            ws.display()
-                        ));
+                    let resolved_existing = sess.host_workspace.as_ref().filter(|p| p.is_dir());
+                    let Some(ws) = resolved_existing.cloned() else {
+                        let missing_label = sess.display_workspace_full(&self.store);
+                        self.open_resume_in_dir_modal(
+                            &sess,
+                            tool,
+                            format!(
+                                "Host dir '{missing_label}' is missing — pick or enter a directory to continue in:"
+                            ),
+                        );
                         return None;
-                    }
+                    };
+
                     let ssh_enabled = self.store.should_mount_ssh_agent(&ws);
+                    let container_workspace_name = sess.container_workspace_mount_name();
                     let resume_id = if sess.state_source == StateSource::Container {
                         None
                     } else {
@@ -667,11 +720,306 @@ impl App {
                         profile: sess.profile,
                         resume_session_id: resume_id,
                         ssh_agent_enabled: ssh_enabled,
+                        container_workspace_name,
                     }));
                 }
             }
             _ => {}
         }
+        None
+    }
+
+    fn open_resume_in_dir_modal(&mut self, sess: &AiSession, tool: Tool, reason: String) {
+        let mut suggestions: Vec<PathBuf> = Vec::new();
+        if self.active_workspace.is_dir() {
+            suggestions.push(self.active_workspace.clone());
+        }
+        for recent in &self.recents {
+            if recent.path.is_dir() && !suggestions.contains(&recent.path) {
+                suggestions.push(recent.path.clone());
+            }
+        }
+        let initial_input = suggestions
+            .first()
+            .map(|p| self.store.format_display_path(p))
+            .unwrap_or_else(|| self.store.format_display_path(&self.active_workspace));
+        let suggestion_idx = if suggestions.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
+
+        self.resume_in_dir_modal = Some(ResumeInDirModal {
+            tool,
+            session_tool: sess.tool,
+            session_id: sess.session_id.clone(),
+            session_name: sess.display_session_name(),
+            profile: sess.profile.clone(),
+            container_workspace_name: sess.container_workspace_mount_name(),
+            reason,
+            input: initial_input,
+            suggestions,
+            suggestion_idx,
+            confirm_create_path: None,
+            hint: None,
+            error: None,
+            dir_picker: None,
+        });
+    }
+
+    pub fn expand_user_path(&self, raw: &str) -> Option<PathBuf> {
+        let mut trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+        {
+            trimmed = &trimmed[1..trimmed.len() - 1];
+            if trimmed.is_empty() {
+                return None;
+            }
+        }
+        let candidate = if trimmed == "~" {
+            self.store.home_dir.clone()
+        } else if let Some(rest) = trimmed
+            .strip_prefix("~/")
+            .or_else(|| trimmed.strip_prefix("~\\"))
+        {
+            self.store.home_dir.join(rest)
+        } else {
+            let p = PathBuf::from(trimmed);
+            if p.is_relative() {
+                self.active_workspace.join(p)
+            } else {
+                p
+            }
+        };
+        Some(if candidate.is_dir() {
+            resolve_path(&candidate)
+        } else {
+            candidate
+        })
+    }
+
+    fn handle_resume_in_dir_key(&mut self, key: KeyEvent) -> Option<UiEffect> {
+        let Some(mut modal) = self.resume_in_dir_modal.take() else {
+            return None;
+        };
+
+        // If Directory Browser mode is open inside the modal, route keys to DirPicker
+        if let Some(mut picker) = modal.dir_picker.take() {
+            match key.code {
+                KeyCode::Esc => {
+                    // Return to text input / recents view
+                    modal.hint = None;
+                }
+                KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    modal.hint = None;
+                }
+                KeyCode::Up => {
+                    picker.move_up();
+                    modal.dir_picker = Some(picker);
+                }
+                KeyCode::Down => {
+                    picker.move_down();
+                    modal.dir_picker = Some(picker);
+                }
+                KeyCode::Left => {
+                    picker.go_parent();
+                    modal.dir_picker = Some(picker);
+                }
+                KeyCode::Right => {
+                    // Only drill into a subdirectory (never auto-select UseCurrent on Right)
+                    let entries = picker.visible_entries();
+                    if matches!(
+                        entries.get(picker.selected),
+                        Some(dir_picker::DirPickerEntry::Subdir { .. })
+                    ) {
+                        picker.activate_selected();
+                    }
+                    modal.dir_picker = Some(picker);
+                }
+                KeyCode::Enter => {
+                    if let Some(chosen) = picker.activate_selected() {
+                        modal.input = self.store.format_display_path(&chosen);
+                        modal.suggestion_idx = None;
+                        modal.confirm_create_path = None;
+                        modal.error = None;
+                        modal.hint =
+                            Some("Directory selected — press Enter to resume.".to_string());
+                    } else {
+                        modal.dir_picker = Some(picker);
+                    }
+                }
+                KeyCode::Char(' ') => {
+                    let chosen = picker.pick_highlighted();
+                    modal.input = self.store.format_display_path(&chosen);
+                    modal.suggestion_idx = None;
+                    modal.confirm_create_path = None;
+                    modal.error = None;
+                    modal.hint = Some("Directory selected — press Enter to resume.".to_string());
+                }
+                KeyCode::Backspace => {
+                    if !picker.pop_filter_char() {
+                        picker.go_parent();
+                    }
+                    modal.dir_picker = Some(picker);
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    picker.clear_filter();
+                    modal.dir_picker = Some(picker);
+                }
+                KeyCode::Char('h') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    picker.toggle_hidden();
+                    modal.dir_picker = Some(picker);
+                }
+                KeyCode::Char(c)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    picker.push_filter_char(c);
+                    modal.dir_picker = Some(picker);
+                }
+                _ => {
+                    modal.dir_picker = Some(picker);
+                }
+            }
+            self.resume_in_dir_modal = Some(modal);
+            return None;
+        }
+
+        match key.code {
+            KeyCode::Esc => {
+                self.status_message = Some("Canceled resume.".into());
+                return None;
+            }
+            KeyCode::Tab => {
+                if let Some(comp) =
+                    autocomplete_directory_input(&self.store, &self.active_workspace, &modal.input)
+                {
+                    modal.input = comp.completed_input;
+                    modal.hint = comp.hint;
+                    modal.suggestion_idx = None;
+                    modal.confirm_create_path = None;
+                    modal.error = None;
+                }
+            }
+            KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let start = self.expand_user_path(&modal.input);
+                modal.dir_picker = Some(DirPicker::open(start.as_deref(), &self.active_workspace));
+                modal.hint = None;
+                modal.error = None;
+            }
+            KeyCode::Up => {
+                if !modal.suggestions.is_empty() {
+                    let next = match modal.suggestion_idx {
+                        Some(0) | None => modal.suggestions.len() - 1,
+                        Some(i) => i - 1,
+                    };
+                    modal.suggestion_idx = Some(next);
+                    modal.input = self.store.format_display_path(&modal.suggestions[next]);
+                    modal.confirm_create_path = None;
+                    modal.hint = None;
+                    modal.error = None;
+                }
+            }
+            KeyCode::Down => {
+                if !modal.suggestions.is_empty() {
+                    let next = match modal.suggestion_idx {
+                        None => 0,
+                        Some(i) => (i + 1) % modal.suggestions.len(),
+                    };
+                    modal.suggestion_idx = Some(next);
+                    modal.input = self.store.format_display_path(&modal.suggestions[next]);
+                    modal.confirm_create_path = None;
+                    modal.hint = None;
+                    modal.error = None;
+                }
+            }
+            KeyCode::Backspace => {
+                modal.input.pop();
+                modal.suggestion_idx = None;
+                modal.confirm_create_path = None;
+                modal.hint = None;
+                modal.error = None;
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                modal.input.clear();
+                modal.suggestion_idx = None;
+                modal.confirm_create_path = None;
+                modal.hint = None;
+                modal.error = None;
+            }
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                modal.input.push(c);
+                modal.suggestion_idx = None;
+                modal.confirm_create_path = None;
+                modal.hint = None;
+                modal.error = None;
+            }
+            KeyCode::Enter => {
+                let Some(target) = self.expand_user_path(&modal.input) else {
+                    modal.error = Some("Directory path cannot be empty.".into());
+                    self.resume_in_dir_modal = Some(modal);
+                    return None;
+                };
+
+                if target.is_dir() {
+                    let ssh_enabled = self.store.should_mount_ssh_agent(&target);
+                    return Some(UiEffect::Launch(LaunchOptions {
+                        tool: modal.tool,
+                        workspace: target,
+                        profile: modal.profile,
+                        resume_session_id: Some(modal.session_id),
+                        ssh_agent_enabled: ssh_enabled,
+                        container_workspace_name: modal.container_workspace_name,
+                    }));
+                }
+
+                if target.exists() {
+                    modal.error = Some("Path exists and is not a directory.".into());
+                    modal.confirm_create_path = None;
+                    self.resume_in_dir_modal = Some(modal);
+                    return None;
+                }
+
+                if modal.confirm_create_path.as_ref() == Some(&target) {
+                    match std::fs::create_dir_all(&target) {
+                        Ok(()) => {
+                            let resolved = resolve_path(&target);
+                            let ssh_enabled = self.store.should_mount_ssh_agent(&resolved);
+                            return Some(UiEffect::Launch(LaunchOptions {
+                                tool: modal.tool,
+                                workspace: resolved,
+                                profile: modal.profile,
+                                resume_session_id: Some(modal.session_id),
+                                ssh_agent_enabled: ssh_enabled,
+                                container_workspace_name: modal.container_workspace_name,
+                            }));
+                        }
+                        Err(e) => {
+                            modal.error = Some(format!("Failed to create directory: {e}"));
+                            modal.confirm_create_path = None;
+                            self.resume_in_dir_modal = Some(modal);
+                            return None;
+                        }
+                    }
+                } else {
+                    modal.confirm_create_path = Some(target);
+                    modal.hint = None;
+                    modal.error = None;
+                    self.resume_in_dir_modal = Some(modal);
+                    return None;
+                }
+            }
+            _ => {}
+        }
+
+        self.resume_in_dir_modal = Some(modal);
         None
     }
 
@@ -895,6 +1243,7 @@ mod tests {
             container_cwd: Some("/workspace/app".to_string()),
             workspace_name: "app".to_string(),
             host_workspace: None,
+            host_workspace_exists: false,
             git_branch: None,
             summary: None,
             first_prompt: Some(format!("Prompt for {id}")),
@@ -935,5 +1284,184 @@ mod tests {
         assert_eq!(app.sessions_selected, 2);
         let filtered = app.filtered_sessions();
         assert_eq!(filtered[app.sessions_selected].session_id, "s2");
+    }
+
+    #[test]
+    fn resume_opens_dir_modal_when_host_dir_missing_supports_mkdir_and_preserves_legacy_mount() {
+        let tmp = TempDir::new().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let active_dir = home.join("current-project");
+        let legacy_host_dir = home.join("IdeaProjects").join("ai-cli-in-docker");
+        let deleted_host_dir = home.join("deleted-project");
+        std::fs::create_dir_all(&active_dir).unwrap();
+        std::fs::create_dir_all(&legacy_host_dir).unwrap();
+
+        let store = ProfileStore::with_home(home.clone());
+        let mut app = App::new(store, active_dir.clone(), Tab::Sessions);
+
+        // 1. Unresolved host_workspace (None) -> Enter opens modal instead of silent launch
+        let mut unresolved = dummy_session(SessionTool::Codex, "codex-missing");
+        unresolved.container_cwd = Some("/workspace/temp2".to_string());
+        unresolved.workspace_name = "temp2".to_string();
+
+        // 2. Resolved host_workspace that was deleted from disk -> Enter opens modal
+        let mut deleted = dummy_session(SessionTool::OpenCode, "oc-deleted");
+        deleted.container_cwd = Some("/workspace/old-oc".to_string());
+        deleted.workspace_name = "old-oc".to_string();
+        deleted.host_workspace = Some(deleted_host_dir);
+        deleted.host_workspace_exists = false;
+
+        // 3. Resolved legacy pre-7b99b7b mount (/workspace/ai-cli-in-docker -> ~/IdeaProjects/ai-cli-in-docker)
+        let mut legacy = dummy_session(SessionTool::Claude, "claude-legacy");
+        legacy.container_cwd = Some("/workspace/ai-cli-in-docker".to_string());
+        legacy.workspace_name = "ai-cli-in-docker".to_string();
+        legacy.host_workspace = Some(legacy_host_dir.clone());
+        legacy.host_workspace_exists = true;
+
+        app.apply_snapshot(Vec::new(), vec![unresolved, deleted, legacy], None);
+
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+
+        // Selecting index 0 (unresolved): first Enter opens modal, does NOT immediately launch
+        app.sessions_selected = 0;
+        assert!(app.handle_key(enter).is_none());
+        let modal = app.resume_in_dir_modal.as_ref().expect("modal should open");
+        assert_eq!(modal.session_id, "codex-missing");
+        assert_eq!(modal.container_workspace_name.as_deref(), Some("temp2"));
+        assert_eq!(modal.input, "~/current-project");
+
+        // Pressing Enter inside modal confirms active_dir and preserves /workspace/temp2 mount
+        match app.handle_key(enter) {
+            Some(UiEffect::Launch(opts)) => {
+                assert_eq!(opts.workspace, active_dir);
+                assert_eq!(opts.resume_session_id.as_deref(), Some("codex-missing"));
+                assert_eq!(opts.container_workspace_name.as_deref(), Some("temp2"));
+            }
+            other => panic!("Expected UiEffect::Launch, got {:?}", other.is_some()),
+        }
+        assert!(app.resume_in_dir_modal.is_none());
+
+        // Selecting index 1 (deleted): Enter opens modal; typing a brand-new dir asks confirm then mkdirs
+        app.sessions_selected = 1;
+        assert!(app.handle_key(enter).is_none());
+        assert!(app.resume_in_dir_modal.is_some());
+
+        // Clear input with Ctrl+U and type "~/brand-new-dir"
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        for ch in "~/brand-new-dir".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+
+        let new_dir = home.join("brand-new-dir");
+        assert!(!new_dir.exists());
+
+        // First Enter asks for confirmation without creating yet
+        assert!(app.handle_key(enter).is_none());
+        assert!(!new_dir.exists());
+        assert_eq!(
+            app.resume_in_dir_modal
+                .as_ref()
+                .and_then(|m| m.confirm_create_path.as_deref()),
+            Some(new_dir.as_path())
+        );
+
+        // Second Enter creates the directory and launches
+        match app.handle_key(enter) {
+            Some(UiEffect::Launch(opts)) => {
+                assert!(new_dir.is_dir());
+                assert_eq!(opts.workspace, new_dir);
+                assert_eq!(opts.resume_session_id.as_deref(), Some("oc-deleted"));
+                assert_eq!(opts.container_workspace_name.as_deref(), Some("old-oc"));
+            }
+            other => panic!("Expected UiEffect::Launch, got {:?}", other.is_some()),
+        }
+
+        // Selecting index 2 (resolved legacy): 'w' opens modal on demand, Esc cancels cleanly
+        app.sessions_selected = 2;
+        assert!(app
+            .handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE))
+            .is_none());
+        assert!(app.resume_in_dir_modal.is_some());
+        assert!(app.handle_key(esc).is_none());
+        assert!(app.resume_in_dir_modal.is_none());
+
+        // Pressing Enter on index 2 launches directly in legacy_host_dir preserving container mount
+        match app.handle_key(enter) {
+            Some(UiEffect::Launch(opts)) => {
+                assert_eq!(opts.workspace, legacy_host_dir);
+                assert_eq!(opts.resume_session_id.as_deref(), Some("claude-legacy"));
+                assert_eq!(
+                    opts.container_workspace_name.as_deref(),
+                    Some("ai-cli-in-docker")
+                );
+            }
+            other => panic!("Expected UiEffect::Launch, got {:?}", other.is_some()),
+        }
+    }
+
+    #[test]
+    fn resume_modal_supports_tab_autocomplete_and_ctrl_b_directory_picker() {
+        let tmp = TempDir::new().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let active_dir = home.join("current");
+        let picked_dir = home.join("projects").join("target-repo");
+        std::fs::create_dir_all(&active_dir).unwrap();
+        std::fs::create_dir_all(&picked_dir).unwrap();
+
+        let store = ProfileStore::with_home(home.clone());
+        let mut app = App::new(store, active_dir, Tab::Sessions);
+
+        let mut sess = dummy_session(SessionTool::Claude, "sess-browse");
+        sess.container_cwd = Some("/workspace/Volumes-Lexar".to_string());
+        sess.workspace_name = "Volumes-Lexar".to_string();
+        app.apply_snapshot(Vec::new(), vec![sess], None);
+
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        app.sessions_selected = 0;
+        assert!(app.handle_key(enter).is_none());
+
+        // Clear input, type "~/proj", press Tab -> autocompletes to "~/projects/"
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        for ch in "~/proj".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(
+            app.resume_in_dir_modal.as_ref().unwrap().input,
+            "~/projects/"
+        );
+
+        // Press Ctrl+B -> opens DirPicker at ~/projects
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        let picker = app
+            .resume_in_dir_modal
+            .as_ref()
+            .unwrap()
+            .dir_picker
+            .as_ref()
+            .expect("DirPicker should be open");
+        assert_eq!(picker.current_dir, home.join("projects"));
+
+        // Type "targ" to filter -> Space picks ~/projects/target-repo and returns to input view
+        for ch in "targ".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        let modal = app.resume_in_dir_modal.as_ref().unwrap();
+        assert!(modal.dir_picker.is_none());
+        assert_eq!(modal.input, "~/projects/target-repo");
+
+        // Pressing Enter now launches with picked_dir mounted at /workspace/Volumes-Lexar
+        match app.handle_key(enter) {
+            Some(UiEffect::Launch(opts)) => {
+                assert_eq!(opts.workspace, picked_dir);
+                assert_eq!(
+                    opts.container_workspace_name.as_deref(),
+                    Some("Volumes-Lexar")
+                );
+            }
+            other => panic!("Expected UiEffect::Launch, got {:?}", other.is_some()),
+        }
     }
 }

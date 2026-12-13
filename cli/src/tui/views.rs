@@ -1,5 +1,6 @@
 use crate::sessions::{format_relative_time, SessionState, SessionTool};
-use crate::tui::{App, Tab, WorkspacePane};
+use crate::tui::dir_picker::{DirPicker, DirPickerEntry};
+use crate::tui::{App, ResumeInDirModal, Tab, WorkspacePane};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -30,6 +31,8 @@ pub fn render(frame: &mut Frame, app: &App) {
 
     if let Some(input) = &app.creating_profile_input {
         render_create_profile_modal(frame, input);
+    } else if let Some(modal) = &app.resume_in_dir_modal {
+        render_resume_in_dir_modal(frame, app, modal);
     }
 }
 
@@ -251,29 +254,39 @@ fn render_sessions_tab(frame: &mut Frame, app: &App, area: Rect) {
             let branch = s.git_branch.as_deref().unwrap_or("-");
             let updated = format_relative_time(s.updated_at);
 
-            let line1 = Line::from(vec![
+            let ws_style = if s.has_missing_host_dir() {
+                Style::default().fg(Color::DarkGray)
+            } else {
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            };
+
+            let mut line1_spans = vec![
                 live_span,
                 tool_span,
                 Span::raw(" "),
                 state_span,
                 Span::raw(" "),
-                Span::styled(
-                    full_workspace,
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
+                Span::styled(full_workspace, ws_style),
+            ];
+            if s.has_missing_host_dir() {
+                line1_spans.push(Span::styled(
+                    " (missing host dir)",
+                    Style::default().fg(Color::Red),
+                ));
+            }
+            line1_spans.push(Span::styled(
+                format!(
+                    "  ({} · {} · {} tok · {})",
+                    s.profile,
+                    branch,
+                    s.tokens.format_compact(),
+                    updated
                 ),
-                Span::styled(
-                    format!(
-                        "  ({} · {} · {} tok · {})",
-                        s.profile,
-                        branch,
-                        s.tokens.format_compact(),
-                        updated
-                    ),
-                    Style::default().fg(Color::DarkGray),
-                ),
-            ]);
+                Style::default().fg(Color::DarkGray),
+            ));
+            let line1 = Line::from(line1_spans);
 
             let session_name = s.display_session_name();
             let name_style = if s.custom_title.is_some() {
@@ -333,7 +346,10 @@ fn render_sessions_tab(frame: &mut Frame, app: &App, area: Rect) {
 
         let container_line = match &sess.live_container {
             Some(c) => format!("{} ({}, {})", c.id, c.name, c.status),
-            None => "None (historical — press Enter to resume)".to_string(),
+            None if sess.has_missing_host_dir() => {
+                "None (historical — missing host dir; Enter to resume in another dir)".to_string()
+            }
+            None => "None (historical — press Enter to resume, 'w' for another dir)".to_string(),
         };
 
         let source_label = sess.state_source.long_label();
@@ -344,6 +360,17 @@ fn render_sessions_tab(frame: &mut Frame, app: &App, area: Rect) {
             (None, Some(slug)) => format!("{slug} (auto)"),
             (None, None) => "(unnamed)".to_string(),
         };
+
+        let mut workspace_spans = vec![
+            Span::styled("Workspace  : ", Style::default().fg(Color::Cyan)),
+            Span::raw(ws_host),
+        ];
+        if sess.has_missing_host_dir() {
+            workspace_spans.push(Span::styled(
+                " (missing host dir)",
+                Style::default().fg(Color::Red),
+            ));
+        }
 
         let mut meta_lines = vec![
             Line::from(vec![
@@ -368,10 +395,7 @@ fn render_sessions_tab(frame: &mut Frame, app: &App, area: Rect) {
                 Span::styled("Session ID : ", Style::default().fg(Color::Cyan)),
                 Span::raw(sess.session_id.clone()),
             ]),
-            Line::from(vec![
-                Span::styled("Workspace  : ", Style::default().fg(Color::Cyan)),
-                Span::raw(ws_host),
-            ]),
+            Line::from(workspace_spans),
             Line::from(vec![
                 Span::styled("Container  : ", Style::default().fg(Color::Cyan)),
                 Span::raw(container_line),
@@ -580,7 +604,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             "↑/↓: Move | Enter: Run | s: SSH Toggle | h: Hooks Toggle | Tab/1-3: Tabs | r: Refresh | q: Quit"
         }
         Tab::Sessions => {
-            "↑/↓: Select | Enter: Resume/Attach | A/D: Claude Auto/Danger | a: Attach tmux | x: Stop | f: Filter | t: Tool | h: Hooks | r: Refresh | q: Quit"
+            "↑/↓: Select | Enter: Resume/Attach | w: Resume in Dir | A/D: Claude Auto/Danger | a: Attach | x: Stop | f: Filter | t: Tool | h: Hooks | r: Refresh | q: Quit"
         }
         Tab::Workspaces => {
             "←/→/Space: Switch Pane | ↑/↓: Move | Enter: Activate | n: New Profile | Tab/1-3: Tabs | q: Quit"
@@ -624,12 +648,15 @@ fn render_create_profile_modal(frame: &mut Frame, input: &str) {
     let modal = Paragraph::new(vec![
         Line::from("Enter new profile name (alphanumeric, '-', '_'):"),
         Line::from(""),
-        Line::from(Span::styled(
-            format!("> {input}_"),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        )),
+        Line::from(vec![
+            Span::styled(
+                format!("> {input}"),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" ", Style::default().bg(Color::Yellow)),
+        ]),
         Line::from(""),
         Line::from(Span::styled(
             "Enter: Create & Activate  |  Esc: Cancel",
@@ -643,6 +670,296 @@ fn render_create_profile_modal(frame: &mut Frame, input: &str) {
             .title(" New Profile "),
     );
     frame.render_widget(modal, area);
+}
+
+fn render_resume_in_dir_modal(frame: &mut Frame, app: &App, modal: &ResumeInDirModal) {
+    if let Some(picker) = &modal.dir_picker {
+        render_dir_picker_modal(frame, app, modal, picker);
+        return;
+    }
+
+    let max_suggestions = 5usize;
+    let shown_suggestions = modal.suggestions.len().min(max_suggestions);
+    // Base rows (reason, session, input label + box line, mount, status/confirm, help, spacing, borders) + suggestions
+    let desired_height = (12 + if shown_suggestions > 0 { shown_suggestions + 2 } else { 0 }) as u16;
+    let height = desired_height.min(frame.area().height.saturating_sub(2)).max(10);
+    let width_pct = if frame.area().width < 90 { 90 } else { 74 };
+    let area = centered_rect(width_pct, height, frame.area());
+    frame.render_widget(Clear, area);
+
+    let mount_preview = match app.expand_user_path(&modal.input) {
+        Some(target) => {
+            let host_disp = app.store.format_display_path(&target);
+            let container_name = modal
+                .container_workspace_name
+                .clone()
+                .unwrap_or_else(|| app.store.unique_workspace_name(&target));
+            format!("{host_disp}  ->  /workspace/{container_name}")
+        }
+        None => "(type a host directory path, or press Ctrl+B to browse)".to_string(),
+    };
+
+    let mut lines: Vec<Line> = vec![
+        Line::from(Span::styled(
+            modal.reason.clone(),
+            Style::default().fg(Color::White),
+        )),
+        Line::from(vec![
+            Span::styled("Session : ", Style::default().fg(Color::Cyan)),
+            Span::styled(
+                format!("[{}] {}", modal.session_tool.badge(), modal.session_name),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  (profile: {})", modal.profile),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("Host Dir ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "(editable — type any path, Tab: complete, Ctrl+B: browse folders):",
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("  > ", Style::default().fg(Color::Yellow)),
+            Span::styled(
+                modal.input.clone(),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" ", Style::default().bg(Color::Yellow)),
+        ]),
+        Line::from(vec![
+            Span::styled("Mount   : ", Style::default().fg(Color::Cyan)),
+            Span::styled(mount_preview, Style::default().fg(Color::Green)),
+        ]),
+    ];
+
+    if let Some(err) = &modal.error {
+        lines.push(Line::from(Span::styled(
+            format!("Error: {err}"),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )));
+    } else if let Some(create_path) = &modal.confirm_create_path {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "Directory '{}' does not exist. Press Enter again to create it & resume.",
+                app.store.format_display_path(create_path)
+            ),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )));
+    } else if let Some(hint) = &modal.hint {
+        lines.push(Line::from(Span::styled(
+            hint.clone(),
+            Style::default().fg(Color::Cyan),
+        )));
+    } else {
+        lines.push(Line::from(""));
+    }
+
+    if !modal.suggestions.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "Recent workspaces (↑/↓ to pick):",
+            Style::default().fg(Color::DarkGray),
+        )));
+
+        // Keep highlighted suggestion visible within the 5-item window
+        let start = modal
+            .suggestion_idx
+            .map(|idx| idx.saturating_sub(max_suggestions - 1))
+            .unwrap_or(0);
+        for (offset, path) in modal
+            .suggestions
+            .iter()
+            .skip(start)
+            .take(max_suggestions)
+            .enumerate()
+        {
+            let idx = start + offset;
+            let selected = modal.suggestion_idx == Some(idx);
+            let marker = if selected { "▸ " } else { "  " };
+            let tag = if *path == app.active_workspace {
+                " (current)"
+            } else {
+                ""
+            };
+            let style = if selected {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
+            lines.push(Line::from(Span::styled(
+                format!("{marker}{}{tag}", app.store.format_display_path(path)),
+                style,
+            )));
+        }
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Enter: Resume | ↑/↓: Recents | Tab: Complete | Ctrl+B: Browse Dirs | Ctrl+U: Clear | Esc: Cancel",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    let widget = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Yellow))
+                .title(format!(" Resume {} in Host Directory ", modal.tool.display_name())),
+        )
+        .wrap(Wrap { trim: false });
+    frame.render_widget(widget, area);
+}
+
+fn render_dir_picker_modal(
+    frame: &mut Frame,
+    app: &App,
+    modal: &ResumeInDirModal,
+    picker: &DirPicker,
+) {
+    let entries = picker.visible_entries();
+    let max_rows = frame
+        .area()
+        .height
+        .saturating_sub(13)
+        .clamp(5, 12) as usize;
+    let height = (max_rows + 9)
+        .min(frame.area().height.saturating_sub(2) as usize)
+        .max(11) as u16;
+    let width_pct = if frame.area().width < 90 { 90 } else { 76 };
+    let area = centered_rect(width_pct, height, frame.area());
+    frame.render_widget(Clear, area);
+
+    let current_disp = app.store.format_display_path(&picker.current_dir);
+    let highlighted_path = picker.pick_highlighted();
+    let highlighted_disp = app.store.format_display_path(&highlighted_path);
+    let container_name = modal
+        .container_workspace_name
+        .clone()
+        .unwrap_or_else(|| app.store.unique_workspace_name(&highlighted_path));
+
+    let pos_label = if entries.is_empty() {
+        "0/0".to_string()
+    } else {
+        format!("{}/{}", picker.selected + 1, entries.len())
+    };
+    let hidden_label = if picker.show_hidden { "on" } else { "off" };
+
+    let filter_line = if picker.filter.is_empty() {
+        Line::from(vec![
+            Span::styled("Filter  : ", Style::default().fg(Color::Cyan)),
+            Span::styled(
+                "(type to filter subdirectories)",
+                Style::default().fg(Color::DarkGray),
+            ),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("Filter  : ", Style::default().fg(Color::Cyan)),
+            Span::styled(
+                picker.filter.clone(),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" ", Style::default().bg(Color::Yellow)),
+        ])
+    };
+
+    let mut lines: Vec<Line> = vec![
+        Line::from(vec![
+            Span::styled("Current : ", Style::default().fg(Color::Cyan)),
+            Span::styled(
+                current_disp,
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  ({pos_label} · hidden: {hidden_label})"),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]),
+        filter_line,
+        Line::from(vec![
+            Span::styled("Mount   : ", Style::default().fg(Color::Cyan)),
+            Span::styled(
+                format!("{highlighted_disp}  ->  /workspace/{container_name}"),
+                Style::default().fg(Color::Green),
+            ),
+        ]),
+    ];
+
+    if let Some(err) = &picker.read_error {
+        lines.push(Line::from(Span::styled(
+            err.clone(),
+            Style::default().fg(Color::Red),
+        )));
+    } else {
+        lines.push(Line::from(""));
+    }
+
+    let start = picker.selected.saturating_sub(max_rows.saturating_sub(1));
+    for (offset, entry) in entries.iter().skip(start).take(max_rows).enumerate() {
+        let idx = start + offset;
+        let is_sel = idx == picker.selected;
+        let marker = if is_sel { "▸ " } else { "  " };
+        let label = match entry {
+            DirPickerEntry::UseCurrent => format!("{marker}✓ .  (use current directory)"),
+            DirPickerEntry::Parent => format!("{marker}← .. (parent directory)"),
+            DirPickerEntry::Subdir { name, .. } => format!("{marker}  {name}/"),
+        };
+        let style = if is_sel {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            match entry {
+                DirPickerEntry::UseCurrent => Style::default().fg(Color::Green),
+                DirPickerEntry::Parent => Style::default().fg(Color::Yellow),
+                DirPickerEntry::Subdir { .. } => Style::default().fg(Color::Gray),
+            }
+        };
+        lines.push(Line::from(Span::styled(label, style)));
+    }
+
+    // Pad remaining list rows so footer stays anchored at bottom of modal
+    let rendered_rows = entries.len().saturating_sub(start).min(max_rows);
+    for _ in rendered_rows..max_rows {
+        lines.push(Line::from(""));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "↑/↓: Move | Enter/→: Open | ←: Parent | Space: Pick Dir | Ctrl+H: Hidden | Esc: Back",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    let widget = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan))
+                .title(format!(
+                    " Browse Host Directory — {} ",
+                    modal.tool.display_name()
+                )),
+        )
+        .wrap(Wrap { trim: false });
+    frame.render_widget(widget, area);
 }
 
 fn centered_rect(percent_x: u16, height: u16, r: Rect) -> Rect {
