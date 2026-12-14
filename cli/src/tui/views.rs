@@ -1,4 +1,4 @@
-use crate::docker::{is_valid_repo_dir, Tool, BUILDABLE_TOOLS};
+use crate::docker::{is_valid_repo_dir, ImageStatus, Tool, BUILDABLE_TOOLS};
 use crate::sessions::{format_relative_time, SessionState, SessionTool};
 use crate::tui::dir_picker::{DirPicker, DirPickerEntry};
 use crate::tui::grouping::{
@@ -9,6 +9,7 @@ use crate::tui::{
     ActiveBuild, App, BuildModal, DirPromptModal, DirPromptPurpose, LaunchAction,
     ProfilePickerModal, SessionFilter, Tab, TerminalSwitcherModal, WorkspacePane,
 };
+use chrono::Local;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -216,7 +217,7 @@ fn render_launch_tab(frame: &mut Frame, app: &App, area: Rect) {
     // Bottom: Left (Launch AI Tool) + Right (Docker Images & Running Containers)
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+        .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
         .split(sections[1]);
 
     let spinner = app.spinner_char();
@@ -265,39 +266,41 @@ fn render_launch_tab(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_stateful_widget(list, cols[0], &mut list_state);
 
     // Right: split between Docker Images and Running Containers
+    let images_box_height = if cols[1].width < 46 { 10 } else { 6 };
     let right_rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(6), Constraint::Min(6)])
+        .constraints([Constraint::Length(images_box_height), Constraint::Min(6)])
         .split(cols[1]);
 
-    let status_badge = |built: Option<bool>| -> Span<'static> {
-        match built {
-            Some(true) => Span::styled("Built", Style::default().fg(Color::Green)),
-            Some(false) => Span::styled("Not Built", Style::default().fg(Color::Red)),
-            None => Span::styled(
+    let status_spans = |status: Option<&ImageStatus>| -> Vec<Span<'static>> {
+        match status {
+            Some(s) if s.built => {
+                let mut spans = vec![Span::styled("Built", Style::default().fg(Color::Green))];
+                let detail = format_image_built_detail(s);
+                if !detail.is_empty() {
+                    spans.push(Span::styled(detail, Style::default().fg(Color::DarkGray)));
+                }
+                spans
+            }
+            Some(_) => vec![Span::styled("Not Built", Style::default().fg(Color::Red))],
+            None => vec![Span::styled(
                 format!("{spinner} Checking..."),
                 Style::default().fg(Color::DarkGray),
-            ),
+            )],
         }
     };
 
+    let make_image_line = |label: &'static str, tool: Tool| {
+        let mut spans = vec![Span::raw(label)];
+        spans.extend(status_spans(app.tool_image_status(tool)));
+        Line::from(spans)
+    };
+
     let image_lines = vec![
-        Line::from(vec![
-            Span::raw("  Claude Code  : "),
-            status_badge(app.tool_image_built(Tool::Claude)),
-        ]),
-        Line::from(vec![
-            Span::raw("  Antigravity  : "),
-            status_badge(app.tool_image_built(Tool::Antigravity)),
-        ]),
-        Line::from(vec![
-            Span::raw("  OpenAI Codex : "),
-            status_badge(app.tool_image_built(Tool::Codex)),
-        ]),
-        Line::from(vec![
-            Span::raw("  OpenCode     : "),
-            status_badge(app.tool_image_built(Tool::OpenCode)),
-        ]),
+        make_image_line("  Claude Code  : ", Tool::Claude),
+        make_image_line("  Antigravity  : ", Tool::Antigravity),
+        make_image_line("  OpenAI Codex : ", Tool::Codex),
+        make_image_line("  OpenCode     : ", Tool::OpenCode),
     ];
 
     let images_panel = Paragraph::new(image_lines)
@@ -1600,7 +1603,7 @@ fn render_terminal_switcher_modal(
     let height = desired_height
         .min(frame.area().height.saturating_sub(2))
         .max(7);
-    let width_pct = if frame.area().width < 90 { 90 } else { 72 };
+    let width_pct = if frame.area().width < 100 { 92 } else { 78 };
     let area = centered_rect(width_pct, height, frame.area());
     frame.render_widget(Clear, area);
 
@@ -2147,7 +2150,7 @@ fn render_dir_picker_modal(
 
 fn render_build_picker_modal(frame: &mut Frame, app: &App, modal: &BuildModal) {
     let height = 14u16.min(frame.area().height.saturating_sub(2)).max(11);
-    let width_pct = if frame.area().width < 90 { 90 } else { 72 };
+    let width_pct = if frame.area().width < 100 { 92 } else { 78 };
     let area = centered_rect(width_pct, height, frame.area());
     frame.render_widget(Clear, area);
 
@@ -2196,16 +2199,19 @@ fn render_build_picker_modal(frame: &mut Frame, app: &App, modal: &BuildModal) {
     for (idx, &tool) in BUILDABLE_TOOLS.iter().enumerate() {
         let selected = modal.selected == idx;
         let marker = if selected { "▸ " } else { "  " };
-        let built = app.tool_image_built(tool);
+        let status = app.tool_image_status(tool);
         let label = format!(
-            "{marker}{:<24} ({})",
+            "{marker}{:<14} ({})",
             tool.display_name(),
             tool.image_name()
         );
         if selected {
-            let badge = match built {
-                Some(true) => " [Built]".to_string(),
-                Some(false) => " [Not Built]".to_string(),
+            let badge = match status {
+                Some(s) if s.built => match format_image_built_date_age(s) {
+                    Some(info) => format!(" [Built · {info}]"),
+                    None => " [Built]".to_string(),
+                },
+                Some(_) => " [Not Built]".to_string(),
                 None => format!(" [{spinner} Checking...]"),
             };
             lines.push(Line::from(Span::styled(
@@ -2216,15 +2222,29 @@ fn render_build_picker_modal(frame: &mut Frame, app: &App, modal: &BuildModal) {
                     .add_modifier(Modifier::BOLD),
             )));
         } else {
-            let badge_span = match built {
-                Some(true) => Span::styled(" [Built]", Style::default().fg(Color::Green)),
-                Some(false) => Span::styled(" [Not Built]", Style::default().fg(Color::Red)),
-                None => Span::styled(
-                    format!(" [{spinner} Checking...]"),
-                    Style::default().fg(Color::DarkGray),
-                ),
-            };
-            lines.push(Line::from(vec![Span::raw(label), badge_span]));
+            let mut spans = vec![Span::raw(label)];
+            match status {
+                Some(s) if s.built => {
+                    spans.push(Span::styled(" [Built", Style::default().fg(Color::Green)));
+                    if let Some(info) = format_image_built_date_age(s) {
+                        spans.push(Span::styled(
+                            format!(" · {info}"),
+                            Style::default().fg(Color::DarkGray),
+                        ));
+                    }
+                    spans.push(Span::styled("]", Style::default().fg(Color::Green)));
+                }
+                Some(_) => {
+                    spans.push(Span::styled(" [Not Built]", Style::default().fg(Color::Red)));
+                }
+                None => {
+                    spans.push(Span::styled(
+                        format!(" [{spinner} Checking...]"),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+            }
+            lines.push(Line::from(spans));
         }
     }
 
@@ -2418,4 +2438,44 @@ fn centered_rect(percent_x: u16, height: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(vert[1])[1]
+}
+
+fn format_image_built_date_age(status: &ImageStatus) -> Option<String> {
+    let ts = status.created_at?;
+    let date = ts.with_timezone(&Local).format("%Y-%m-%d");
+    let age = format_relative_time(Some(ts));
+    Some(format!("{date} · {age}"))
+}
+
+fn format_image_built_detail(status: &ImageStatus) -> String {
+    match format_image_built_date_age(status) {
+        Some(info) => format!(" ({info})"),
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Duration, Utc};
+
+    #[test]
+    fn format_image_built_detail_formats_date_and_relative_age() {
+        let ts = Utc::now() - Duration::days(3);
+        let status = ImageStatus {
+            built: true,
+            created_at: Some(ts),
+        };
+        let expected_date = ts.with_timezone(&Local).format("%Y-%m-%d").to_string();
+        assert_eq!(
+            format_image_built_detail(&status),
+            format!(" ({expected_date} · 3d ago)")
+        );
+
+        let without_ts = ImageStatus {
+            built: true,
+            created_at: None,
+        };
+        assert_eq!(format_image_built_detail(&without_ts), "");
+    }
 }

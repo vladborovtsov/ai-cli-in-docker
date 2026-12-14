@@ -7,8 +7,8 @@ pub mod worker;
 
 use crate::config::{resolve_path, ProfileStore, RecentProject};
 use crate::docker::{
-    is_valid_repo_dir, launch_tool_detached, resolve_repo_dir, ImageStatuses, LaunchOptions,
-    RunningContainer, Tool, BUILDABLE_TOOLS,
+    is_valid_repo_dir, launch_tool_detached, resolve_repo_dir, ImageStatus, ImageStatuses,
+    LaunchOptions, RunningContainer, Tool, BUILDABLE_TOOLS,
 };
 use crate::hooks::{hooks_installed, install_hooks, uninstall_hooks};
 use crate::sessions::{AiSession, SessionTool, StateSource};
@@ -542,14 +542,12 @@ impl App {
         }
     }
 
+    pub fn tool_image_status(&self, tool: Tool) -> Option<&ImageStatus> {
+        self.image_statuses.as_ref().map(|imgs| imgs.for_tool(tool))
+    }
+
     pub fn tool_image_built(&self, tool: Tool) -> Option<bool> {
-        let imgs = self.image_statuses.as_ref()?;
-        Some(match tool {
-            Tool::Claude | Tool::ClaudeAuto | Tool::ClaudeDangerous => imgs.claude,
-            Tool::Antigravity => imgs.antigravity,
-            Tool::Codex => imgs.codex,
-            Tool::OpenCode => imgs.opencode,
-        })
+        self.tool_image_status(tool).map(|s| s.built)
     }
 
     pub fn spinner_char(&self) -> char {

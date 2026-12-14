@@ -1,6 +1,7 @@
 use crate::config::{resolve_path, ProfilePaths, ProfileStore};
 use anyhow::{bail, Context, Result};
 use base64::Engine;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -126,12 +127,43 @@ impl Tool {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageStatus {
+    pub built: bool,
+    pub created_at: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ImageStatuses {
-    pub claude: bool,
-    pub antigravity: bool,
-    pub codex: bool,
-    pub opencode: bool,
+    pub claude: ImageStatus,
+    pub antigravity: ImageStatus,
+    pub codex: ImageStatus,
+    pub opencode: ImageStatus,
+}
+
+impl ImageStatuses {
+    pub fn for_tool(&self, tool: Tool) -> &ImageStatus {
+        match tool {
+            Tool::Claude | Tool::ClaudeAuto | Tool::ClaudeDangerous => &self.claude,
+            Tool::Antigravity => &self.antigravity,
+            Tool::Codex => &self.codex,
+            Tool::OpenCode => &self.opencode,
+        }
+    }
+
+    fn slot_for_repo_mut(&mut self, repo: &str) -> Option<&mut ImageStatus> {
+        if repo == CLAUDE_IMAGE_NAME {
+            Some(&mut self.claude)
+        } else if repo == ANTIGRAVITY_IMAGE_NAME {
+            Some(&mut self.antigravity)
+        } else if repo == CODEX_IMAGE_NAME {
+            Some(&mut self.codex)
+        } else if repo == OPENCODE_IMAGE_NAME {
+            Some(&mut self.opencode)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -168,27 +200,87 @@ pub fn docker_available() -> bool {
 }
 
 pub fn check_image_statuses() -> ImageStatuses {
-    let mut statuses = ImageStatuses::default();
     let Ok(output) = Command::new("docker")
-        .args(["images", "--format", "{{.Repository}}"])
+        .args(["images", "--format", "{{.Repository}}\t{{.Tag}}\t{{.CreatedAt}}"])
         .output()
     else {
-        return statuses;
+        return ImageStatuses::default();
     };
     if !output.status.success() {
-        return statuses;
+        return ImageStatuses::default();
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_docker_images_output(&stdout)
+}
+
+/// Parses Docker CLI `CreatedAt` values like `"2026-12-14 12:42:41 +0100 CET"` or RFC 3339 strings.
+pub fn parse_docker_created_at(raw: &str) -> Option<DateTime<Utc>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    let mut parts = trimmed.split_whitespace();
+    if let (Some(date), Some(time), Some(offset)) = (parts.next(), parts.next(), parts.next()) {
+        let prefix = format!("{date} {time} {offset}");
+        if let Ok(dt) = DateTime::parse_from_str(&prefix, "%Y-%m-%d %H:%M:%S %z") {
+            return Some(dt.with_timezone(&Utc));
+        }
+    }
+    None
+}
+
+pub fn parse_docker_images_output(stdout: &str) -> ImageStatuses {
+    let mut statuses = ImageStatuses::default();
+    let mut saw_latest: [bool; 4] = [false; 4];
+
     for line in stdout.lines() {
-        let repo = line.trim();
-        if repo == CLAUDE_IMAGE_NAME {
-            statuses.claude = true;
+        let mut fields = line.splitn(3, '\t');
+        let repo = fields.next().unwrap_or("").trim();
+        let tag = fields.next().unwrap_or("").trim();
+        let created_raw = fields.next().unwrap_or("");
+
+        let slot_idx = if repo == CLAUDE_IMAGE_NAME {
+            0
         } else if repo == ANTIGRAVITY_IMAGE_NAME {
-            statuses.antigravity = true;
+            1
         } else if repo == CODEX_IMAGE_NAME {
-            statuses.codex = true;
+            2
         } else if repo == OPENCODE_IMAGE_NAME {
-            statuses.opencode = true;
+            3
+        } else {
+            continue;
+        };
+
+        // Skip dangling `<none>` tags if a valid tag exists or wait for tagged rows
+        if tag == "<none>" {
+            continue;
+        }
+
+        let Some(slot) = statuses.slot_for_repo_mut(repo) else {
+            continue;
+        };
+        let parsed_ts = parse_docker_created_at(created_raw);
+        let is_latest = tag == "latest" || tag.is_empty();
+
+        slot.built = true;
+        if is_latest {
+            if !saw_latest[slot_idx] {
+                slot.created_at = parsed_ts;
+                saw_latest[slot_idx] = true;
+            } else if let (Some(prev), Some(next)) = (slot.created_at, parsed_ts) {
+                slot.created_at = Some(prev.max(next));
+            } else if slot.created_at.is_none() {
+                slot.created_at = parsed_ts;
+            }
+        } else if !saw_latest[slot_idx] {
+            slot.created_at = match (slot.created_at, parsed_ts) {
+                (Some(prev), Some(next)) => Some(prev.max(next)),
+                (None, next) => next,
+                (prev, None) => prev,
+            };
         }
     }
     statuses
@@ -1019,5 +1111,38 @@ mod tests {
             .last()
             .unwrap()
             .contains("exec tmux -u attach -t 'demo'"));
+    }
+
+    #[test]
+    fn parses_docker_images_timestamps_and_prefers_latest() {
+        let sample = "\
+my-claude-image\told\t2026-10-01 09:00:00 +0200 CEST
+my-claude-image\t<none>\t2026-12-14 13:00:00 +0100 CET
+my-claude-image\tlatest\t2026-12-14 12:40:08 +0100 CET
+my-codex-image\tlatest\t2026-12-14 11:41:41 +0000 UTC
+my-opencode-image\tlatest\t2026-12-14T10:00:00Z
+other-repo\tlatest\t2026-12-14 12:00:00 +0100 CET
+";
+        let statuses = parse_docker_images_output(sample);
+
+        assert!(statuses.claude.built);
+        assert_eq!(
+            statuses.claude.created_at.unwrap().to_rfc3339(),
+            "2026-12-14T11:40:08+00:00"
+        );
+        assert!(!statuses.antigravity.built);
+        assert!(statuses.antigravity.created_at.is_none());
+
+        assert!(statuses.codex.built);
+        assert_eq!(
+            statuses.codex.created_at.unwrap().to_rfc3339(),
+            "2026-12-14T11:41:41+00:00"
+        );
+
+        assert!(statuses.opencode.built);
+        assert_eq!(
+            statuses.opencode.created_at.unwrap().to_rfc3339(),
+            "2026-12-14T10:00:00+00:00"
+        );
     }
 }
