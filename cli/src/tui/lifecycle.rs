@@ -36,6 +36,15 @@ pub enum RestoreEvent {
     Finished,
 }
 
+#[derive(Debug, Clone)]
+pub enum RestartSshEvent {
+    Step(String),
+    Done {
+        entry: SuspendedSession,
+        result: Result<String, String>,
+    },
+}
+
 pub fn container_id_matches(a: &str, b: &str) -> bool {
     !a.is_empty() && !b.is_empty() && (a == b || a.starts_with(b) || b.starts_with(a))
 }
@@ -123,7 +132,9 @@ pub fn collect_suspended_sessions(
             .and_then(AiSession::container_workspace_mount_name)
             .or_else(|| c.workspace_name.clone());
 
-        let ssh_agent_enabled = store.should_mount_ssh_agent(&resolved_ws);
+        let ssh_agent_enabled = c
+            .ssh_enabled
+            .unwrap_or_else(|| store.should_mount_ssh_agent(&resolved_ws));
 
         let term_pos = terminals
             .iter()
@@ -267,6 +278,48 @@ fn restore_one_session(
     launch_tool_detached(store, &opts, pty_rows, pty_cols).map_err(|e| format!("{e}"))
 }
 
+pub fn start_ssh_restart_job(
+    store: ProfileStore,
+    entry: SuspendedSession,
+    pty_rows: u16,
+    pty_cols: u16,
+) -> Receiver<RestartSshEvent> {
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("ai-docker-ssh-restart".into())
+        .spawn(move || {
+            if !docker_available() {
+                let _ = tx.send(RestartSshEvent::Done {
+                    entry,
+                    result: Err("Docker daemon is not available.".into()),
+                });
+                return;
+            }
+
+            let label = format!("{}:{}", entry.tool_id, entry.workspace_name);
+            let _ = tx.send(RestartSshEvent::Step(format!(
+                "Stopping container {label} ({})...",
+                entry.container_id
+            )));
+            if let Err(err) = stop_container(&entry.container_id) {
+                let _ = tx.send(RestartSshEvent::Done {
+                    entry,
+                    result: Err(format!("Failed to stop container: {err}")),
+                });
+                return;
+            }
+
+            let target_state = if entry.ssh_agent_enabled { "ON" } else { "OFF" };
+            let _ = tx.send(RestartSshEvent::Step(format!(
+                "Launching {label} with SSH {target_state}..."
+            )));
+            let result = restore_one_session(&store, &entry, pty_rows, pty_cols);
+            let _ = tx.send(RestartSshEvent::Done { entry, result });
+        })
+        .ok();
+    rx
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,6 +378,7 @@ mod tests {
             workspace: Some(ws1.display().to_string()),
             workspace_name: Some("ws1".into()),
             session_id: None,
+            ssh_enabled: None,
         };
         let c2 = RunningContainer {
             id: "ctr-2222".into(),
@@ -336,6 +390,7 @@ mod tests {
             workspace: Some(ws2.display().to_string()),
             workspace_name: Some("ws2".into()),
             session_id: Some("codex-sess-2".into()),
+            ssh_enabled: None,
         };
         let c3 = RunningContainer {
             id: "ctr-3333".into(),
@@ -347,6 +402,7 @@ mod tests {
             workspace: Some(ws1.display().to_string()),
             workspace_name: Some("ws1".into()),
             session_id: None,
+            ssh_enabled: None,
         };
 
         let sess1 = AiSession {

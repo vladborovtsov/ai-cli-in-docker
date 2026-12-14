@@ -397,6 +397,7 @@ mod tests {
                 workspace: host_ws.as_ref().map(|p| p.to_string_lossy().into_owned()),
                 workspace_name: Some("repo".to_string()),
                 session_id: Some(id.to_string()),
+                ssh_enabled: None,
             })
         } else {
             None

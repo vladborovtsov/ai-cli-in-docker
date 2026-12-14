@@ -7,8 +7,8 @@ pub mod views;
 pub mod worker;
 
 use crate::config::{
-    resolve_path, AppOptions, ProfileStore, QuitBehavior, RecentProject, SessionStartMode,
-    SuspendedSession, SuspendedSnapshot,
+    next_recent_limit, prev_recent_limit, resolve_path, AppOptions, ProfileStore, QuitBehavior,
+    RecentProject, SessionStartMode, SuspendedSession, SuspendedSnapshot,
 };
 use crate::docker::{
     is_valid_repo_dir, launch_tool_detached, list_running_containers, resolve_repo_dir,
@@ -24,8 +24,9 @@ use grouping::{
     SessionGroupBy, SessionRow,
 };
 use lifecycle::{
-    collect_suspended_sessions, container_id_matches, start_restore_job, start_suspend_job,
-    suspend_targets_from_containers, RestoreEvent, SuspendEvent, SuspendTarget,
+    collect_suspended_sessions, container_id_matches, start_restore_job, start_ssh_restart_job,
+    start_suspend_job, suspend_targets_from_containers, RestartSshEvent, RestoreEvent, SuspendEvent,
+    SuspendTarget,
 };
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -287,6 +288,20 @@ pub enum LifecycleModal {
         finished: bool,
         receiver: Option<Receiver<RestoreEvent>>,
     },
+    RestartSshConfirm {
+        terminal_idx: usize,
+        entry: SuspendedSession,
+        target_enable: bool,
+    },
+    RestartingSsh {
+        terminal_idx: usize,
+        label: String,
+        target_enable: bool,
+        step: String,
+        error: Option<String>,
+        finished: bool,
+        receiver: Option<Receiver<RestartSshEvent>>,
+    },
 }
 
 impl LifecycleModal {
@@ -295,6 +310,8 @@ impl LifecycleModal {
             Self::RestorePrompt { .. } => false,
             Self::Suspending { finished, .. } => !finished,
             Self::Restoring { finished, .. } => !finished,
+            Self::RestartSshConfirm { .. } => false,
+            Self::RestartingSsh { finished, .. } => !finished,
         }
     }
 }
@@ -433,6 +450,8 @@ impl App {
 
     /// Fast (<1ms) synchronous refresh of tiny local config files only — never runs Docker or parses transcripts.
     pub fn refresh_local_config(&mut self) {
+        self.options = self.store.load_options();
+        self.store.max_recents = self.store.effective_max_recents(self.options.max_recents);
         self.profiles = self.store.list_profiles();
         self.recents = self.store.list_recents(&self.active_profile);
         self.ssh_enabled = self.store.should_mount_ssh_agent(&self.active_workspace);
@@ -447,7 +466,6 @@ impl App {
                 .insert(p.clone(), hooks_installed(&dir));
         }
         self.active_profile_hooks_installed = self.profile_has_hooks(&self.active_profile);
-        self.options = self.store.load_options();
         self.saved_snapshot = self.store.load_suspended_snapshot();
         self.clamp_selections();
     }
@@ -1059,6 +1077,53 @@ impl App {
         })
     }
 
+    pub fn container_for_terminal(&self, term: &EmbeddedTerminal) -> Option<&RunningContainer> {
+        self.running_containers
+            .iter()
+            .find(|c| container_id_matches(&c.id, &term.container_id))
+            .or_else(|| {
+                self.session_for_terminal(term)
+                    .and_then(|s| s.live_container.as_ref())
+            })
+    }
+
+    pub fn terminal_ssh_enabled(&self, term: &EmbeddedTerminal) -> bool {
+        if let Some(ctr) = self.container_for_terminal(term) {
+            if let Some(ssh) = ctr.ssh_enabled {
+                return ssh;
+            }
+            if let Some(ws) = ctr.workspace.as_deref().filter(|w| !w.is_empty()) {
+                return self
+                    .store
+                    .should_mount_ssh_agent(&resolve_path(std::path::Path::new(ws)));
+            }
+        }
+        if let Some(ws) = self
+            .session_for_terminal(term)
+            .and_then(|s| s.host_workspace.as_deref())
+        {
+            return self.store.should_mount_ssh_agent(ws);
+        }
+        self.store
+            .should_mount_ssh_agent(&self.active_workspace)
+    }
+
+    pub fn manager_ssh_enabled(&self) -> bool {
+        if self.tab == Tab::Sessions {
+            if let Some(sess) = self.selected_session() {
+                if let Some(ctr) = &sess.live_container {
+                    if let Some(ssh) = ctr.ssh_enabled {
+                        return ssh;
+                    }
+                }
+                if let Some(ws) = &sess.host_workspace {
+                    return self.store.should_mount_ssh_agent(ws);
+                }
+            }
+        }
+        self.ssh_enabled
+    }
+
     pub fn toggle_mouse_capture(&mut self) {
         self.mouse_capture_enabled = !self.mouse_capture_enabled;
         self.status_message = Some(if self.mouse_capture_enabled {
@@ -1210,9 +1275,52 @@ impl App {
                     self.switch_tab(Tab::Terminal);
                 }
             }
+            KeyCode::Char('s') | KeyCode::Char('S') => {
+                let selected_idx = self
+                    .terminal_switcher_modal
+                    .as_ref()
+                    .map(|m| m.selected.min(len - 1))
+                    .unwrap_or(0);
+                self.open_restart_ssh_confirm_for_terminal(selected_idx);
+            }
             _ => {}
         }
         None
+    }
+
+    fn open_restart_ssh_confirm_for_terminal(&mut self, terminal_idx: usize) {
+        let Some(term) = self.terminals.get(terminal_idx) else {
+            return;
+        };
+        let Some(ctr) = self.container_for_terminal(term).cloned() else {
+            self.terminal_switcher_modal = None;
+            self.status_message = Some(
+                "Container is not running — cannot restart to toggle SSH.".into(),
+            );
+            return;
+        };
+        let current_ssh = self.terminal_ssh_enabled(term);
+        let target_enable = !current_ssh;
+        let entries = collect_suspended_sessions(
+            &self.store,
+            &[ctr],
+            &self.all_sessions,
+            &self.terminals,
+            self.active_terminal_idx,
+        );
+        let Some(entry) = entries.into_iter().next() else {
+            self.terminal_switcher_modal = None;
+            self.status_message = Some(
+                "Cannot resolve workspace or tool info for this container.".into(),
+            );
+            return;
+        };
+        self.terminal_switcher_modal = None;
+        self.lifecycle_modal = Some(LifecycleModal::RestartSshConfirm {
+            terminal_idx,
+            entry,
+            target_enable,
+        });
     }
 
     fn attach_effect_for_session(&self, sess: &AiSession) -> Option<UiEffect> {
@@ -2245,12 +2353,128 @@ impl App {
                     self.lifecycle_modal = Some(modal);
                 }
             }
-            LifecycleModal::RestorePrompt { .. } => {
+            LifecycleModal::RestorePrompt { .. } | LifecycleModal::RestartSshConfirm { .. } => {
                 self.lifecycle_modal = Some(modal);
+            }
+            LifecycleModal::RestartingSsh {
+                terminal_idx,
+                label,
+                target_enable,
+                step,
+                error,
+                finished,
+                receiver,
+            } => {
+                let mut auto_close = false;
+                let mut attach_result: Option<(SuspendedSession, String)> = None;
+                if let Some(rx) = receiver.as_ref() {
+                    while let Ok(ev) = rx.try_recv() {
+                        match ev {
+                            RestartSshEvent::Step(msg) => {
+                                *step = msg;
+                            }
+                            RestartSshEvent::Done { entry, result } => {
+                                *finished = true;
+                                refresh_needed = true;
+                                match result {
+                                    Ok(new_cid) => {
+                                        attach_result = Some((entry, new_cid));
+                                    }
+                                    Err(err) => {
+                                        *error = Some(err);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if *finished {
+                    *receiver = None;
+                }
+                if let Some((entry, new_cid)) = attach_result {
+                    let ws_disp = self.store.format_display_path(&entry.workspace);
+                    let existing_label = self
+                        .terminals
+                        .get(*terminal_idx)
+                        .map(|t| t.label.clone())
+                        .unwrap_or_else(|| label.clone());
+                    let (rows, cols) = self.terminal_viewport;
+                    let id = self.next_terminal_id;
+                    match crate::tui::terminal::EmbeddedTerminal::spawn_docker_attach(
+                        id,
+                        new_cid.clone(),
+                        existing_label.clone(),
+                        ws_disp,
+                        entry.profile.clone(),
+                        None,
+                        rows,
+                        cols,
+                    ) {
+                        Ok(new_term) => {
+                            self.next_terminal_id += 1;
+                            if *terminal_idx < self.terminals.len() {
+                                self.terminals[*terminal_idx] = new_term;
+                            } else {
+                                self.terminals.push(new_term);
+                                *terminal_idx = self.terminals.len().saturating_sub(1);
+                            }
+                            self.running_containers
+                                .retain(|c| !container_id_matches(&c.id, &entry.container_id));
+                            self.running_containers.push(RunningContainer {
+                                id: new_cid.clone(),
+                                name: entry.container_name.clone(),
+                                image: Tool::from_id(&entry.tool_id)
+                                    .map(|t| t.image_name().to_string())
+                                    .unwrap_or_default(),
+                                status: "Up 1 second".to_string(),
+                                tool: Some(entry.tool_id.clone()),
+                                profile: Some(entry.profile.clone()),
+                                workspace: Some(entry.workspace.display().to_string()),
+                                workspace_name: Some(entry.workspace_name.clone()),
+                                session_id: entry.session_id.clone(),
+                                ssh_enabled: Some(*target_enable),
+                            });
+                            for sess in &mut self.all_sessions {
+                                if let Some(lc) = &mut sess.live_container {
+                                    if container_id_matches(&lc.id, &entry.container_id) {
+                                        lc.id = new_cid.clone();
+                                        lc.ssh_enabled = Some(*target_enable);
+                                    }
+                                }
+                            }
+                            self.active_terminal_idx =
+                                (*terminal_idx).min(self.terminals.len().saturating_sub(1));
+                            if self.tab != Tab::Terminal {
+                                self.switch_tab(Tab::Terminal);
+                            }
+                            self.status_message = Some(format!(
+                                "Restarted '{existing_label}' with SSH Agent {}.",
+                                if *target_enable { "ON" } else { "OFF" }
+                            ));
+                            auto_close = true;
+                        }
+                        Err(err) => {
+                            *error = Some(format!(
+                                "Container restarted ({new_cid}), but attach failed: {err}"
+                            ));
+                        }
+                    }
+                }
+                if !auto_close {
+                    self.lifecycle_modal = Some(modal);
+                }
             }
         }
 
         refresh_needed
+    }
+
+    fn apply_max_recents_option(&mut self, next_limit: usize) {
+        self.options.max_recents = next_limit;
+        let _ = self.store.save_options(&self.options);
+        self.store.max_recents = self.store.effective_max_recents(self.options.max_recents);
+        self.recents = self.store.list_recents(&self.active_profile);
+        self.clamp_selections();
     }
 
     fn handle_options_modal_key(&mut self, key: KeyEvent) -> Option<UiEffect> {
@@ -2258,7 +2482,7 @@ impl App {
             return None;
         };
         let has_saved = self.saved_snapshot.is_some();
-        let row_count = if has_saved { 7 } else { 5 };
+        let row_count = if has_saved { 8 } else { 6 };
         if modal.selected >= row_count {
             modal.selected = row_count - 1;
         }
@@ -2302,7 +2526,7 @@ impl App {
                 let _ = self.store.clear_suspended_snapshot();
                 self.saved_snapshot = None;
                 self.status_message = Some("Discarded saved suspended snapshot.".into());
-                modal.selected = modal.selected.min(4);
+                modal.selected = modal.selected.min(5);
             }
             KeyCode::Left if modal.selected == 0 => {
                 self.options.quit_behavior = self.options.quit_behavior.prev();
@@ -2315,6 +2539,14 @@ impl App {
             KeyCode::Left | KeyCode::Right if modal.selected == 1 => {
                 self.options.launch_session_mode = self.options.launch_session_mode.toggle();
                 let _ = self.store.save_options(&self.options);
+            }
+            KeyCode::Left if modal.selected == 4 => {
+                let next = prev_recent_limit(self.options.max_recents);
+                self.apply_max_recents_option(next);
+            }
+            KeyCode::Right if modal.selected == 4 => {
+                let next = next_recent_limit(self.options.max_recents);
+                self.apply_max_recents_option(next);
             }
             KeyCode::Enter | KeyCode::Char(' ') => match modal.selected {
                 0 => {
@@ -2335,6 +2567,10 @@ impl App {
                     let _ = self.store.save_options(&self.options);
                 }
                 4 => {
+                    let next = next_recent_limit(self.options.max_recents);
+                    self.apply_max_recents_option(next);
+                }
+                5 => {
                     let entries = collect_suspended_sessions(
                         &self.store,
                         &self.running_containers,
@@ -2349,17 +2585,17 @@ impl App {
                         return None;
                     }
                 }
-                5 if has_saved => {
+                6 if has_saved => {
                     if let Some(snap) = self.saved_snapshot.clone() {
                         self.begin_restore_snapshot(snap);
                         return None;
                     }
                 }
-                6 if has_saved => {
+                7 if has_saved => {
                     let _ = self.store.clear_suspended_snapshot();
                     self.saved_snapshot = None;
                     self.status_message = Some("Discarded saved suspended snapshot.".into());
-                    modal.selected = 4;
+                    modal.selected = 5;
                 }
                 _ => {}
             },
@@ -2478,6 +2714,49 @@ impl App {
                         }
                     }
                 } else {
+                    self.lifecycle_modal = Some(modal);
+                }
+            }
+            LifecycleModal::RestartSshConfirm {
+                terminal_idx,
+                entry,
+                target_enable,
+            } => match key.code {
+                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    if let Err(err) = self
+                        .store
+                        .set_project_ssh_agent(&entry.workspace, *target_enable)
+                    {
+                        self.status_message = Some(format!("Failed to update SSH setting: {err}"));
+                        return None;
+                    }
+                    if resolve_path(&entry.workspace) == resolve_path(&self.active_workspace) {
+                        self.ssh_enabled = *target_enable;
+                    }
+                    let mut next_entry = entry.clone();
+                    next_entry.ssh_agent_enabled = *target_enable;
+                    let label = format!("{}:{}", next_entry.tool_id, next_entry.workspace_name);
+                    let (rows, cols) = self.terminal_viewport;
+                    let rx = start_ssh_restart_job(self.store.clone(), next_entry, rows, cols);
+                    self.lifecycle_modal = Some(LifecycleModal::RestartingSsh {
+                        terminal_idx: *terminal_idx,
+                        label,
+                        target_enable: *target_enable,
+                        step: "Stopping container...".into(),
+                        error: None,
+                        finished: false,
+                        receiver: Some(rx),
+                    });
+                }
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('q') => {
+                    self.status_message = Some("Cancelled SSH container restart.".into());
+                }
+                _ => {
+                    self.lifecycle_modal = Some(modal);
+                }
+            },
+            LifecycleModal::RestartingSsh { finished, .. } => {
+                if !*finished || !matches!(key.code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q')) {
                     self.lifecycle_modal = Some(modal);
                 }
             }
@@ -4132,6 +4411,7 @@ mod tests {
             workspace: Some(ws.display().to_string()),
             workspace_name: Some("app".into()),
             session_id: Some("sess-live".into()),
+            ssh_enabled: None,
         });
 
         let mut offline = dummy_session(SessionTool::Claude, "sess-offline");
@@ -4262,6 +4542,7 @@ mod tests {
             workspace: Some(ws.display().to_string()),
             workspace_name: Some("demo".into()),
             session_id: Some("s-perm".into()),
+            ssh_enabled: None,
         });
         app.all_sessions = vec![sess];
         let matched = app.session_for_terminal(&app.terminals[1]).unwrap();
@@ -4401,6 +4682,7 @@ mod tests {
             workspace: Some(ws.display().to_string()),
             workspace_name: Some("demo".into()),
             session_id: Some("sess-q1".into()),
+            ssh_enabled: None,
         };
         let mut sess = dummy_session(SessionTool::Claude, "sess-q1");
         sess.host_workspace = Some(ws);
@@ -4429,6 +4711,17 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
         assert!(!app.options.auto_restore_on_launch);
+        // Move to row 4 (Recent projects limit): default 100 -> 200 -> 100 -> 50 -> 30
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.options.max_recents, 100);
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(app.options.max_recents, 200);
+        assert_eq!(store.load_options().max_recents, 200);
+        assert_eq!(app.store.max_recents, 200);
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(app.options.max_recents, 50);
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.options_modal.is_none());
 
@@ -4478,6 +4771,7 @@ mod tests {
                 launch_session_mode: SessionStartMode::New,
                 auto_restore_on_launch: false,
                 reopen_terminals_on_restore: true,
+                max_recents: 100,
             })
             .unwrap();
         store
@@ -4551,5 +4845,82 @@ mod tests {
         // Right/Left arrows also toggle cleanly back to New
         app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
         assert_eq!(app.options.launch_session_mode, SessionStartMode::New);
+    }
+
+    #[test]
+    fn terminal_switcher_s_opens_ssh_restart_confirm_and_cancels_cleanly() {
+        let tmp = TempDir::new().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let ws = home.join("demo");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let store = ProfileStore::with_home(home);
+        let mut app = App::new(store.clone(), ws.clone(), Tab::Terminal);
+
+        let mut cmd = portable_pty::CommandBuilder::new("cat");
+        cmd.arg("-");
+        let term = EmbeddedTerminal::spawn_command(
+            1,
+            "ctr-ssh-1".into(),
+            "claude:demo".into(),
+            "~/demo".into(),
+            "default".into(),
+            None,
+            cmd,
+            24,
+            80,
+        )
+        .unwrap();
+        app.terminals.push(term);
+
+        let ctr = RunningContainer {
+            id: "ctr-ssh-1".into(),
+            name: "ai-claude-demo".into(),
+            image: "my-claude-image:latest".into(),
+            status: "Up 1m".into(),
+            tool: Some("claude-auto".into()),
+            profile: Some("default".into()),
+            workspace: Some(ws.display().to_string()),
+            workspace_name: Some("demo".into()),
+            session_id: Some("sess-ssh-99".into()),
+            ssh_enabled: Some(false),
+        };
+        let mut sess = dummy_session(SessionTool::Claude, "sess-ssh-99");
+        sess.host_workspace = Some(ws.clone());
+        sess.host_workspace_exists = true;
+        sess.live_container = Some(ctr.clone());
+        app.apply_snapshot(vec![ctr], vec![sess], None);
+
+        assert!(!app.terminal_ssh_enabled(&app.terminals[0]));
+
+        // F8 must NOT be intercepted in Tab 4
+        app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
+        assert!(!app.has_modal_open());
+
+        // Ctrl+] opens terminal switcher, 's' opens RestartSshConfirm targeting ON
+        app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL));
+        assert!(app.terminal_switcher_modal.is_some());
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        assert!(app.terminal_switcher_modal.is_none());
+        match &app.lifecycle_modal {
+            Some(LifecycleModal::RestartSshConfirm {
+                terminal_idx,
+                entry,
+                target_enable,
+            }) => {
+                assert_eq!(*terminal_idx, 0);
+                assert!(*target_enable);
+                assert_eq!(entry.session_id.as_deref(), Some("sess-ssh-99"));
+                assert_eq!(entry.tool_id, "claude-auto");
+            }
+            _ => panic!("expected RestartSshConfirm modal"),
+        }
+
+        // Esc cancels cleanly without modifying workspace SSH config or removing terminal
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.lifecycle_modal.is_none());
+        assert_eq!(app.terminals.len(), 1);
+        assert!(!store.should_mount_ssh_agent(&ws));
     }
 }

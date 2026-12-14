@@ -597,6 +597,7 @@ mod tests {
             workspace: Some("/Users/dev/IdeaProjects/api".to_string()),
             workspace_name: Some("IdeaProjects-api".to_string()),
             session_id: None,
+            ssh_enabled: None,
         }];
 
         let sessions = scan_all_sessions(&store, None, Some(SessionTool::Codex), &running);

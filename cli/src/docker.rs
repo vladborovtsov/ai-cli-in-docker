@@ -21,6 +21,7 @@ pub const LABEL_PROFILE: &str = "ai-docker.profile";
 pub const LABEL_WORKSPACE: &str = "ai-docker.workspace";
 pub const LABEL_WORKSPACE_NAME: &str = "ai-docker.workspace-name";
 pub const LABEL_SESSION_ID: &str = "ai-docker.session-id";
+pub const LABEL_SSH: &str = "ai-docker.ssh";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -198,6 +199,7 @@ pub struct RunningContainer {
     pub workspace: Option<String>,
     pub workspace_name: Option<String>,
     pub session_id: Option<String>,
+    pub ssh_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -369,8 +371,13 @@ pub fn list_running_containers() -> Vec<RunningContainer> {
         let workspace = labels.get(LABEL_WORKSPACE).cloned();
         let workspace_name = labels.get(LABEL_WORKSPACE_NAME).cloned();
         let session_id = labels.get(LABEL_SESSION_ID).cloned();
+        let ssh_enabled = labels.get(LABEL_SSH).and_then(|v| match v.as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        });
 
-        if workspace.is_none() || profile.is_none() {
+        if workspace.is_none() || profile.is_none() || ssh_enabled.is_none() {
             unlabeled_ids.push(id.clone());
         }
 
@@ -384,6 +391,7 @@ pub fn list_running_containers() -> Vec<RunningContainer> {
             workspace,
             workspace_name,
             session_id,
+            ssh_enabled,
         });
     }
 
@@ -423,7 +431,8 @@ fn enrich_legacy_containers(containers: &mut [RunningContainer], ids: &[String])
             continue;
         };
 
-        // Inspect env for AI_DOCKER_PROFILE / TMUX_SESSION
+        // Inspect env for AI_DOCKER_PROFILE / TMUX_SESSION / SSH_AUTH_SOCK
+        let mut has_ssh_env = false;
         if let Some(envs) = item
             .pointer("/Config/Env")
             .and_then(Value::as_array)
@@ -443,10 +452,16 @@ fn enrich_legacy_containers(containers: &mut [RunningContainer], ids: &[String])
                         }
                     }
                 }
+                if e.strip_prefix("SSH_AUTH_SOCK=")
+                    .is_some_and(|val| !val.is_empty())
+                {
+                    has_ssh_env = true;
+                }
             }
         }
 
-        // Inspect mounts for /workspace/<name>
+        // Inspect mounts for /workspace/<name> and host SSH agent socket
+        let mut has_ssh_mount = false;
         if let Some(mounts) = item.get("Mounts").and_then(Value::as_array) {
             for m in mounts {
                 let dst = m
@@ -457,6 +472,9 @@ fn enrich_legacy_containers(containers: &mut [RunningContainer], ids: &[String])
                     .get("Source")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                if dst == "/run/host-services/ssh-auth.sock" {
+                    has_ssh_mount = true;
+                }
                 if let Some(ws_name) = dst.strip_prefix("/workspace/") {
                     if target.workspace.is_none() && !src.is_empty() {
                         target.workspace = Some(src.to_string());
@@ -466,6 +484,9 @@ fn enrich_legacy_containers(containers: &mut [RunningContainer], ids: &[String])
                     }
                 }
             }
+        }
+        if target.ssh_enabled.is_none() {
+            target.ssh_enabled = Some(has_ssh_env || has_ssh_mount);
         }
     }
 }
@@ -498,6 +519,8 @@ pub fn build_docker_run_args(
         args.push("--label".into());
         args.push(format!("{LABEL_SESSION_ID}={sid}"));
     }
+    args.push("--label".into());
+    args.push(format!("{LABEL_SSH}={}", opts.ssh_agent_enabled));
 
     let env_file = match opts.tool {
         Tool::Claude | Tool::ClaudeAuto | Tool::ClaudeDangerous => {
@@ -1021,21 +1044,37 @@ mod tests {
         assert!(args.contains(&format!("{LABEL_TOOL}=claude-auto")));
         assert!(args.contains(&format!("{LABEL_PROFILE}=work")));
         assert!(args.contains(&format!("{LABEL_SESSION_ID}=sess-abc-123")));
+        assert!(args.contains(&format!("{LABEL_SSH}=true")));
         assert!(args.contains(&"SSH_AUTH_SOCK=/run/host-services/ssh-auth.sock".to_string()));
         assert!(args
             .iter()
             .any(|a| a == "AI_COMMAND=claude --permission-mode auto --resume 'sess-abc-123'"));
         assert!(args.contains(&CLAUDE_IMAGE_NAME.to_string()));
+
+        let mut opts_off = opts;
+        opts_off.ssh_agent_enabled = false;
+        let args_off = build_docker_run_args(
+            &opts_off,
+            &paths,
+            "my-repo",
+            "UTC",
+            Some("/run/host-services/ssh-auth.sock"),
+            false,
+        );
+        assert!(args_off.contains(&format!("{LABEL_SSH}=false")));
+        assert!(!args_off.iter().any(|a| a.starts_with("SSH_AUTH_SOCK=")));
+        assert!(!args_off.iter().any(|a| a.contains("ssh-auth.sock")));
     }
 
     #[test]
     fn parse_docker_labels_splits_key_values() {
         let labels = parse_docker_labels(
-            "ai-docker.managed=true,ai-docker.profile=work,ai-docker.tool=claude",
+            "ai-docker.managed=true,ai-docker.profile=work,ai-docker.tool=claude,ai-docker.ssh=false",
         );
         assert_eq!(labels.get(LABEL_MANAGED).map(String::as_str), Some("true"));
         assert_eq!(labels.get(LABEL_PROFILE).map(String::as_str), Some("work"));
         assert_eq!(labels.get(LABEL_TOOL).map(String::as_str), Some("claude"));
+        assert_eq!(labels.get(LABEL_SSH).map(String::as_str), Some("false"));
     }
 
     #[test]

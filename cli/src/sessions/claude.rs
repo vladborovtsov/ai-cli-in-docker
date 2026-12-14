@@ -749,6 +749,7 @@ mod tests {
             workspace: Some("/Users/dev/my-app".to_string()),
             workspace_name: Some("my-app".to_string()),
             session_id: None,
+            ssh_enabled: None,
         }];
 
         let sessions = scan_all_sessions(&store, None, None, &running);

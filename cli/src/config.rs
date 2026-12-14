@@ -7,10 +7,32 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_PROFILE: &str = "default";
-pub const DEFAULT_MAX_RECENTS: usize = 30;
+pub const DEFAULT_MAX_RECENTS: usize = 100;
+pub const RECENT_PROJECT_LIMIT_PRESETS: [usize; 5] = [30, 50, 100, 200, 500];
+
+pub fn next_recent_limit(current: usize) -> usize {
+    RECENT_PROJECT_LIMIT_PRESETS
+        .iter()
+        .copied()
+        .find(|&n| n > current)
+        .unwrap_or(RECENT_PROJECT_LIMIT_PRESETS[0])
+}
+
+pub fn prev_recent_limit(current: usize) -> usize {
+    RECENT_PROJECT_LIMIT_PRESETS
+        .iter()
+        .rev()
+        .copied()
+        .find(|&n| n < current)
+        .unwrap_or(*RECENT_PROJECT_LIMIT_PRESETS.last().unwrap_or(&DEFAULT_MAX_RECENTS))
+}
 
 fn default_true() -> bool {
     true
+}
+
+fn default_max_recents() -> usize {
+    DEFAULT_MAX_RECENTS
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,6 +138,9 @@ pub struct AppOptions {
     /// Re-open restored containers inside Tab 4 embedded terminals.
     #[serde(default = "default_true")]
     pub reopen_terminals_on_restore: bool,
+    /// Maximum number of recent project entries retained and listed per profile.
+    #[serde(default = "default_max_recents")]
+    pub max_recents: usize,
 }
 
 impl Default for AppOptions {
@@ -125,6 +150,7 @@ impl Default for AppOptions {
             launch_session_mode: SessionStartMode::New,
             auto_restore_on_launch: true,
             reopen_terminals_on_restore: true,
+            max_recents: DEFAULT_MAX_RECENTS,
         }
     }
 }
@@ -177,6 +203,7 @@ pub struct ProfileStore {
     pub home_dir: PathBuf,
     pub env_profile_override: Option<String>,
     pub env_ssh_override: Option<bool>,
+    pub env_max_recents_override: Option<usize>,
     pub max_recents: usize,
 }
 
@@ -200,18 +227,20 @@ impl ProfileStore {
                 _ => None,
             });
 
-        let max_recents = env::var("AI_DOCKER_MAX_RECENTS")
+        let env_max_recents_override = env::var("AI_DOCKER_MAX_RECENTS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or(DEFAULT_MAX_RECENTS);
+            .filter(|&n| n > 0);
 
-        Ok(Self {
+        let mut store = Self {
             home_dir,
             env_profile_override,
             env_ssh_override,
-            max_recents,
-        })
+            env_max_recents_override,
+            max_recents: env_max_recents_override.unwrap_or(DEFAULT_MAX_RECENTS),
+        };
+        store.max_recents = store.effective_max_recents(store.load_options().max_recents);
+        Ok(store)
     }
 
     #[cfg(test)]
@@ -220,8 +249,14 @@ impl ProfileStore {
             home_dir,
             env_profile_override: None,
             env_ssh_override: None,
+            env_max_recents_override: None,
             max_recents: DEFAULT_MAX_RECENTS,
         }
+    }
+
+    pub fn effective_max_recents(&self, configured: usize) -> usize {
+        self.env_max_recents_override
+            .unwrap_or_else(|| configured.max(1))
     }
 
     pub fn profiles_root(&self) -> PathBuf {
@@ -265,6 +300,9 @@ impl ProfileStore {
             return AppOptions::default();
         };
         let mut opts: AppOptions = serde_json::from_str(&content).unwrap_or_default();
+        if opts.max_recents == 0 {
+            opts.max_recents = DEFAULT_MAX_RECENTS;
+        }
         if let Ok(raw) = serde_json::from_str::<serde_json::Value>(&content) {
             if raw.get("quit_behavior").is_none()
                 && raw.get("suspend_on_quit").and_then(|v| v.as_bool()) == Some(false)
@@ -992,20 +1030,23 @@ mod tests {
         let home = fs::canonicalize(tmp.path()).unwrap();
         let store = ProfileStore::with_home(home.clone());
 
-        // Defaults are StopAndSave + New + auto_restore + reopen_terminals
+        // Defaults are StopAndSave + New + auto_restore + reopen_terminals + max_recents=100
         let def = store.load_options();
         assert_eq!(def, AppOptions::default());
         assert_eq!(def.quit_behavior, QuitBehavior::StopAndSave);
         assert_eq!(def.launch_session_mode, SessionStartMode::New);
         assert!(def.auto_restore_on_launch);
         assert!(def.reopen_terminals_on_restore);
+        assert_eq!(def.max_recents, 100);
+        assert_eq!(DEFAULT_MAX_RECENTS, 100);
 
-        // Cycle through QuitBehavior + SessionStartMode variants and persist
+        // Cycle through QuitBehavior + SessionStartMode + max_recents and persist
         let custom = AppOptions {
             quit_behavior: QuitBehavior::StopNoSave,
             launch_session_mode: SessionStartMode::ContinueRecent,
             auto_restore_on_launch: false,
             reopen_terminals_on_restore: true,
+            max_recents: 200,
         };
         store.save_options(&custom).unwrap();
         assert_eq!(store.load_options(), custom);

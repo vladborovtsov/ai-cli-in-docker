@@ -708,6 +708,7 @@ mod tests {
             workspace: Some("/Users/dev/ml-lab".to_string()),
             workspace_name: Some("ml-lab".to_string()),
             session_id: None,
+            ssh_enabled: None,
         }];
 
         let sessions = scan_all_sessions(&store, None, None, &running);
@@ -764,6 +765,7 @@ mod tests {
             workspace: Some("/Users/dev/app".to_string()),
             workspace_name: Some("app".to_string()),
             session_id: Some("blank-1".to_string()),
+            ssh_enabled: None,
         }];
         let with_live = scan_all_sessions(&store, None, Some(SessionTool::Codex), &running);
         assert_eq!(with_live.len(), 2);

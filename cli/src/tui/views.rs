@@ -1,4 +1,4 @@
-use crate::config::{QuitBehavior, SessionStartMode};
+use crate::config::{QuitBehavior, SessionStartMode, RECENT_PROJECT_LIMIT_PRESETS};
 use crate::docker::{is_valid_repo_dir, ImageStatus, Tool, BUILDABLE_TOOLS};
 use crate::sessions::{format_relative_time, SessionState, SessionTool};
 use crate::tui::dir_picker::{DirPicker, DirPickerEntry};
@@ -1138,12 +1138,36 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         status_spans.push(bg_span);
     }
     let status_line = Line::from(status_spans);
+    let ssh_on = app.manager_ssh_enabled();
+    let ssh_span = if ssh_on {
+        Span::styled(
+            " [SSH: ON] ",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled("[SSH: OFF] ", Style::default().fg(Color::DarkGray))
+    };
 
-    let footer = Paragraph::new(vec![
-        status_line,
-        Line::from(Span::styled(help, Style::default().fg(Color::Cyan))),
-    ]);
-    frame.render_widget(footer, area);
+    let footer_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Length(1)])
+        .split(area);
+    frame.render_widget(Paragraph::new(status_line), footer_rows[0]);
+
+    let help_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(10), Constraint::Length(12)])
+        .split(footer_rows[1]);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(help, Style::default().fg(Color::Cyan)))),
+        help_cols[0],
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(ssh_span)).alignment(ratatui::layout::Alignment::Right),
+        help_cols[1],
+    );
 }
 
 fn render_empty_terminal_tab(frame: &mut Frame, area: Rect) {
@@ -1356,6 +1380,27 @@ fn render_embedded_terminal_workspace(frame: &mut Frame, app: &App, modal_open: 
     }
 
     // Bottom 1-line bar
+    let ssh_on = app
+        .terminals
+        .get(active_idx)
+        .is_some_and(|t| app.terminal_ssh_enabled(t));
+    let ssh_badge = if ssh_on {
+        Span::styled(
+            " [SSH: ON] ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled(" [SSH: OFF] ", Style::default().fg(Color::DarkGray))
+    };
+
+    let bottom_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(10), Constraint::Length(12)])
+        .split(chunks[2]);
+
     let bottom_line = if app
         .terminals
         .get(active_idx)
@@ -1390,7 +1435,7 @@ fn render_embedded_terminal_workspace(frame: &mut Frame, app: &App, modal_open: 
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                " | Ctrl+]: Switcher | Ctrl+6/F11: Next | Ctrl+Alt+W: Close | ",
+                " | Ctrl+]: Switch/SSH | Ctrl+6/F11: Next | Ctrl+Alt+W: Close | ",
                 Style::default().fg(Color::DarkGray),
             ),
         ];
@@ -1416,7 +1461,13 @@ fn render_embedded_terminal_workspace(frame: &mut Frame, app: &App, modal_open: 
     };
     frame.render_widget(
         Paragraph::new(bottom_line).style(Style::default().bg(Color::Black)),
-        chunks[2],
+        bottom_cols[0],
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(ssh_badge))
+            .style(Style::default().bg(Color::Black))
+            .alignment(ratatui::layout::Alignment::Right),
+        bottom_cols[1],
     );
 }
 
@@ -1669,6 +1720,8 @@ fn render_terminal_switcher_modal(
             .and_then(|s| s.git_branch.as_deref())
             .map(|b| format!(" · {b}"))
             .unwrap_or_default();
+        let ssh_on = app.terminal_ssh_enabled(term);
+        let ssh_tag = if ssh_on { "[SSH: ON]" } else { "[SSH: OFF]" };
 
         if is_selected {
             let row_style = Style::default()
@@ -1677,7 +1730,7 @@ fn render_terminal_switcher_modal(
                 .add_modifier(Modifier::BOLD);
             lines.push(Line::from(Span::styled(
                 format!(
-                    "{marker}{active_mark}[{}] {}  [{}]  {} ({}{})",
+                    "{marker}{active_mark}[{}] {}  [{}]  {} ({}{})  {ssh_tag}",
                     idx + 1,
                     term.label,
                     badge.detail_label,
@@ -1715,6 +1768,17 @@ fn render_terminal_switcher_modal(
                     ),
                     Style::default().fg(Color::DarkGray),
                 ),
+                Span::raw("  "),
+                Span::styled(
+                    ssh_tag,
+                    if ssh_on {
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(Color::DarkGray)
+                    },
+                ),
             ];
             if is_active {
                 spans.push(Span::styled(
@@ -1744,7 +1808,7 @@ fn render_terminal_switcher_modal(
 
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "Enter / 1-9: Switch | Tab / Ctrl+]: Next | Shift+Tab: Prev | Esc: Close",
+        "Enter / 1-9: Switch | s: SSH (restart) | Tab / Ctrl+]: Next | Esc: Close",
         Style::default().fg(Color::DarkGray),
     )));
 
@@ -2485,7 +2549,7 @@ fn format_epoch_date_age(epoch_secs: u64) -> String {
 
 fn render_options_modal(frame: &mut Frame, app: &App, modal: &OptionsModal) {
     let has_saved = app.saved_snapshot.is_some();
-    let total_rows = if has_saved { 7usize } else { 5usize };
+    let total_rows = if has_saved { 8usize } else { 6usize };
     // 3 header lines + (label + hint + blank spacer) per option + 1 footer line + 2 borders
     let desired_height = (3 + total_rows * 3 + 1 + 2) as u16;
     let height = desired_height
@@ -2613,7 +2677,7 @@ fn render_options_modal(frame: &mut Frame, app: &App, modal: &OptionsModal) {
         lines.push(Line::from(""));
     }
 
-    let mut row_defs: Vec<(usize, String, &'static str, Color)> = vec![
+    let pre_action_rows: Vec<(usize, String, &'static str, Color)> = vec![
         (
             2,
             format!(
@@ -2632,31 +2696,107 @@ fn render_options_modal(frame: &mut Frame, app: &App, modal: &OptionsModal) {
             "Reattach previously opened Tab 4 terminal tabs automatically",
             Color::White,
         ),
-        (
-            4,
-            format!(
-                "Stop, Save & Quit Now [S]  ({live_count} live container{})",
-                if live_count == 1 { "" } else { "s" }
-            ),
-            "Immediately save live sessions to disk, stop containers, and quit",
-            if live_count > 0 {
-                Color::Yellow
-            } else {
-                Color::DarkGray
-            },
-        ),
     ];
+
+    for (idx, label, desc, color) in pre_action_rows {
+        let is_sel = idx == selected;
+        let marker = if is_sel { "▸ " } else { "  " };
+        if is_sel {
+            lines.push(Line::from(Span::styled(
+                format!("{marker}{label}"),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                format!("{marker}{label}"),
+                Style::default().fg(color),
+            )));
+        }
+        lines.push(Line::from(Span::styled(
+            format!("     {desc}"),
+            Style::default().fg(if is_sel { Color::Gray } else { Color::DarkGray }),
+        )));
+        lines.push(Line::from(""));
+    }
+
+    // Row 4: Inline Recent projects limit selector
+    {
+        let is_sel = selected == 4;
+        let marker = if is_sel { "▸ " } else { "  " };
+        let mut spans = vec![Span::styled(
+            format!("{marker}Recent projects: "),
+            if is_sel {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::White)
+            },
+        )];
+        let mut presets: Vec<usize> = RECENT_PROJECT_LIMIT_PRESETS.to_vec();
+        if !presets.contains(&app.options.max_recents) {
+            presets.push(app.options.max_recents);
+            presets.sort_unstable();
+        }
+        for preset in presets {
+            let active = app.options.max_recents == preset;
+            let pill = if active {
+                format!(" [{preset}] ")
+            } else {
+                format!("  {preset}  ")
+            };
+            let style = if active {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
+            spans.push(Span::styled(pill, style));
+            spans.push(Span::raw(" "));
+        }
+        lines.push(Line::from(spans));
+        let limit_desc = match app.store.env_max_recents_override {
+            Some(env_n) => format!(
+                "     Max recent projects tracked per profile (AI_DOCKER_MAX_RECENTS={env_n} overrides this)"
+            ),
+            None => "     Max recent projects tracked per profile in Tab 3 (default: 100)".to_string(),
+        };
+        lines.push(Line::from(Span::styled(
+            limit_desc,
+            Style::default().fg(if is_sel { Color::Gray } else { Color::DarkGray }),
+        )));
+        lines.push(Line::from(""));
+    }
+
+    let mut row_defs: Vec<(usize, String, &'static str, Color)> = vec![(
+        5,
+        format!(
+            "Stop, Save & Quit Now [S]  ({live_count} live container{})",
+            if live_count == 1 { "" } else { "s" }
+        ),
+        "Immediately save live sessions to disk, stop containers, and quit",
+        if live_count > 0 {
+            Color::Yellow
+        } else {
+            Color::DarkGray
+        },
+    )];
 
     if let Some(snap) = &app.saved_snapshot {
         let count = snap.sessions.len();
         row_defs.push((
-            5,
+            6,
             format!("Restore Saved Snapshot Now [R]  ({count} saved)"),
             "Relaunch saved suspended containers right now",
             Color::Green,
         ));
         row_defs.push((
-            6,
+            7,
             "Discard Saved Snapshot [X]".to_string(),
             "Clear suspended-sessions.json without launching",
             Color::Red,
@@ -2928,6 +3068,152 @@ fn render_lifecycle_modal(frame: &mut Frame, app: &App, modal: &LifecycleModal) 
                         .borders(Borders::ALL)
                         .border_style(Style::default().fg(Color::Cyan))
                         .title(" Restoring Suspended Sessions "),
+                )
+                .wrap(Wrap { trim: false });
+            frame.render_widget(widget, area);
+        }
+        LifecycleModal::RestartSshConfirm {
+            entry,
+            target_enable,
+            ..
+        } => {
+            let width_pct = if frame.area().width < 95 { 92 } else { 72 };
+            let area = centered_rect(width_pct, 12, frame.area());
+            frame.render_widget(Clear, area);
+
+            let ws_disp = app.store.format_display_path(&entry.workspace);
+            let (from_str, to_str, to_color) = if *target_enable {
+                ("OFF", "ON", Color::Green)
+            } else {
+                ("ON", "OFF", Color::Red)
+            };
+            let sess_line = match (&entry.session_name, &entry.session_id) {
+                (Some(name), Some(sid)) => Line::from(vec![
+                    Span::styled("Session  : ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        format!("{name} ({sid}) — will resume automatically"),
+                        Style::default().fg(Color::Green),
+                    ),
+                ]),
+                (None, Some(sid)) => Line::from(vec![
+                    Span::styled("Session  : ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        format!("{sid} — will resume automatically"),
+                        Style::default().fg(Color::Green),
+                    ),
+                ]),
+                _ => Line::from(vec![
+                    Span::styled("Session  : ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        "No tracked session ID — container will launch a new tool session",
+                        Style::default().fg(Color::Yellow),
+                    ),
+                ]),
+            };
+
+            let lines = vec![
+                Line::from(vec![
+                    Span::styled(
+                        format!("Restart {}:{} with SSH Agent ", entry.tool_id, entry.workspace_name),
+                        Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(from_str, Style::default().fg(Color::DarkGray)),
+                    Span::raw(" -> "),
+                    Span::styled(
+                        to_str,
+                        Style::default().fg(to_color).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw("?"),
+                ]),
+                Line::from(""),
+                Line::from(format!("Workspace: {ws_disp}  (profile: {})", entry.profile)),
+                sess_line,
+                Line::from(Span::styled(
+                    if *target_enable {
+                        "Host SSH agent socket will be mounted into the restarted container."
+                    } else {
+                        "SSH agent socket will NOT be mounted (full isolation)."
+                    },
+                    Style::default().fg(Color::DarkGray),
+                )),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "Enter / y: Stop & Restart Container   |   Esc / n: Cancel",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                )),
+            ];
+
+            let widget = Paragraph::new(lines)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(Color::Yellow))
+                        .title(" Toggle SSH Agent (Restart Container) "),
+                )
+                .wrap(Wrap { trim: false });
+            frame.render_widget(widget, area);
+        }
+        LifecycleModal::RestartingSsh {
+            label,
+            target_enable,
+            step,
+            error,
+            finished,
+            ..
+        } => {
+            let width_pct = if frame.area().width < 95 { 90 } else { 68 };
+            let area = centered_rect(width_pct, 8, frame.area());
+            frame.render_widget(Clear, area);
+
+            let state_label = if *target_enable { "ON" } else { "OFF" };
+            let header = if let Some(err) = error {
+                Span::styled(
+                    format!("Failed to restart {label} with SSH {state_label}: {err}"),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )
+            } else if *finished {
+                Span::styled(
+                    format!("Restarted {label} with SSH {state_label}."),
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::styled(
+                    format!("{spinner} Restarting {label} with SSH {state_label}..."),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                )
+            };
+
+            let mut lines = vec![
+                Line::from(header),
+                Line::from(Span::styled(
+                    format!("  {step}"),
+                    Style::default().fg(Color::DarkGray),
+                )),
+            ];
+            if *finished {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    "Enter / Esc: Dismiss",
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+
+            let widget = Paragraph::new(lines)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(if error.is_some() {
+                            Color::Red
+                        } else {
+                            Color::Cyan
+                        }))
+                        .title(" Restarting Container for SSH "),
                 )
                 .wrap(Wrap { trim: false });
             frame.render_widget(widget, area);
