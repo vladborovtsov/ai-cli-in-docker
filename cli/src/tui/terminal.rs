@@ -6,6 +6,7 @@ use crossterm::event::{
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -13,6 +14,7 @@ pub const DEFAULT_PTY_ROWS: u16 = 30;
 pub const DEFAULT_PTY_COLS: u16 = 100;
 pub const DEFAULT_PTY_SCROLLBACK_LEN: usize = 10_000;
 const LOCAL_WHEEL_SCROLL_LINES: isize = 3;
+const PTY_WRITE_CHUNK_BYTES: usize = 4096;
 
 /// An interactive embedded PTY session attached to a running Docker container (`docker exec -it ... tmux attach`).
 /// Dropping `EmbeddedTerminal` closes only the host-side `docker exec` client, leaving the detached
@@ -27,9 +29,10 @@ pub struct EmbeddedTerminal {
     pub exited: Arc<AtomicBool>,
     pub exit_code: Option<u32>,
     master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    input_tx: Option<Sender<Vec<u8>>>,
     child: Option<Box<dyn Child + Send + Sync>>,
     _reader_handle: Option<JoinHandle<()>>,
+    _writer_handle: Option<JoinHandle<()>>,
     last_size: (u16, u16),
 }
 
@@ -99,10 +102,27 @@ impl EmbeddedTerminal {
             .master
             .try_clone_reader()
             .context("Failed to clone PTY reader")?;
-        let writer = pair
+        let mut writer = pair
             .master
             .take_writer()
             .context("Failed to open PTY writer")?;
+
+        let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>();
+        let writer_handle = thread::Builder::new()
+            .name(format!("ai-docker-pty-in-{id}"))
+            .spawn(move || {
+                while let Ok(bytes) = input_rx.recv() {
+                    for chunk in bytes.chunks(PTY_WRITE_CHUNK_BYTES) {
+                        if writer.write_all(chunk).is_err() {
+                            return;
+                        }
+                    }
+                    if writer.flush().is_err() {
+                        return;
+                    }
+                }
+            })
+            .ok();
 
         let parser = Arc::new(Mutex::new(vt100::Parser::new(
             rows,
@@ -145,9 +165,10 @@ impl EmbeddedTerminal {
             exited,
             exit_code: None,
             master: pair.master,
-            writer,
+            input_tx: Some(input_tx),
             child: Some(child),
             _reader_handle: reader_handle,
+            _writer_handle: writer_handle,
             last_size: (rows, cols),
         })
     }
@@ -174,6 +195,13 @@ impl EmbeddedTerminal {
         self.parser
             .lock()
             .map(|p| p.screen().application_cursor())
+            .unwrap_or(false)
+    }
+
+    pub fn bracketed_paste(&self) -> bool {
+        self.parser
+            .lock()
+            .map(|p| p.screen().bracketed_paste())
             .unwrap_or(false)
     }
 
@@ -217,6 +245,15 @@ impl EmbeddedTerminal {
         }
     }
 
+    fn write_bytes(&self, bytes: Vec<u8>) {
+        if bytes.is_empty() || self.is_exited() {
+            return;
+        }
+        if let Some(tx) = &self.input_tx {
+            let _ = tx.send(bytes);
+        }
+    }
+
     pub fn send_key(&mut self, key: KeyEvent) {
         if self.is_exited() {
             return;
@@ -224,9 +261,20 @@ impl EmbeddedTerminal {
         self.reset_scrollback();
         let app_cursor = self.application_cursor();
         if let Some(bytes) = key_event_to_bytes(key, app_cursor) {
-            let _ = self.writer.write_all(&bytes);
-            let _ = self.writer.flush();
+            self.write_bytes(bytes);
         }
+    }
+
+    /// Forwards pasted clipboard text into the embedded PTY.
+    /// Wraps payloads in `\x1b[200~...\x1b[201~` when the child program has enabled DECSET `?2004h`.
+    pub fn send_paste(&mut self, text: &str) {
+        if self.is_exited() || text.is_empty() {
+            return;
+        }
+        self.reset_scrollback();
+        let bracketed = self.bracketed_paste();
+        let bytes = paste_text_to_bytes(text, bracketed);
+        self.write_bytes(bytes);
     }
 
     /// Routes a host mouse event into the embedded PTY viewport.
@@ -257,8 +305,7 @@ impl EmbeddedTerminal {
                 return;
             }
             if let Some(bytes) = mouse_event_to_bytes(mouse, col, row, mode, encoding) {
-                let _ = self.writer.write_all(&bytes);
-                let _ = self.writer.flush();
+                self.write_bytes(bytes);
             }
             return;
         }
@@ -291,12 +338,30 @@ impl EmbeddedTerminal {
 
 impl Drop for EmbeddedTerminal {
     fn drop(&mut self) {
+        self.input_tx.take();
         // Kill only the host-side `docker exec` attach client; the detached container keeps running.
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
     }
+}
+
+/// Encodes clipboard paste text for PTY delivery, wrapping in CSI 200~/201~ when
+/// bracketed paste mode (`DECSET ?2004h`) is active on the child virtual screen.
+pub fn paste_text_to_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    let normalized = text.replace("\r\n", "\n");
+    if !bracketed {
+        return normalized.into_bytes();
+    }
+    let sanitized = normalized
+        .replace("\x1b[200~", "")
+        .replace("\x1b[201~", "");
+    let mut out = Vec::with_capacity(sanitized.len() + 12);
+    out.extend_from_slice(b"\x1b[200~");
+    out.extend_from_slice(sanitized.as_bytes());
+    out.extend_from_slice(b"\x1b[201~");
+    out
 }
 
 fn mouse_button_code(button: MouseButton) -> u8 {
@@ -934,5 +999,95 @@ mod tests {
         // Sending key input automatically resets scrollback to live bottom
         term.send_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(term.scrollback_offset(), 0);
+    }
+
+    #[test]
+    fn paste_text_to_bytes_wraps_when_bracketed_and_sanitizes() {
+        // Bracketed paste wraps with ESC[200~ ... ESC[201~, normalizes CRLF, strips injected markers
+        let raw = "line1\r\nline2\x1b[201~injected\x1b[200~tail\nline3";
+        let bytes = paste_text_to_bytes(raw, true);
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            "\x1b[200~line1\nline2injectedtail\nline3\x1b[201~"
+        );
+
+        // Unbracketed paste sends normalized text cleanly without CSI markers
+        let unbracketed = paste_text_to_bytes("hello\r\nworld", false);
+        assert_eq!(String::from_utf8(unbracketed).unwrap(), "hello\nworld");
+
+        // Verify AcsTranslator preserves DECSET ?2004h / ?2004l for vt100::Parser
+        let mut tr = AcsTranslator::default();
+        let mut out = Vec::new();
+        let mut parser = vt100::Parser::new(24, 80, 0);
+        assert!(!parser.screen().bracketed_paste());
+
+        tr.translate(b"\x1b[?2004h", &mut out);
+        parser.process(&out);
+        assert!(parser.screen().bracketed_paste());
+
+        tr.translate(b"\x1b[?2004l", &mut out);
+        parser.process(&out);
+        assert!(!parser.screen().bracketed_paste());
+    }
+
+    #[test]
+    fn embedded_terminal_forwards_large_bracketed_paste_intact() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let capture_path = tmp.path().join("pasted.bin");
+
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.arg("-c");
+        cmd.arg(format!(
+            "stty raw -echo 2>/dev/null || true; printf '\\033[?2004hREADY\\r\\n'; exec cat > '{}'",
+            capture_path.display()
+        ));
+
+        let mut term = EmbeddedTerminal::spawn_command(
+            1,
+            "ctr-paste".into(),
+            "claude:paste".into(),
+            "~/paste".into(),
+            "default".into(),
+            None,
+            cmd,
+            24,
+            80,
+        )
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if term.bracketed_paste() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(term.bracketed_paste(), "expected child ?2004h to be tracked");
+
+        let line = "This is a long multiline block pasted into Claude Code.\n";
+        let payload = line.repeat(700); // > 38 KB (exceeds multiple 4KB PTY chunks)
+        let expected_len = payload.len() + "\x1b[200~\x1b[201~".len();
+
+        term.send_paste(&payload);
+
+        let write_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut captured = Vec::new();
+        while std::time::Instant::now() < write_deadline {
+            if let Ok(bytes) = std::fs::read(&capture_path) {
+                captured = bytes;
+                if captured.len() >= expected_len && captured.ends_with(b"\x1b[201~") {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        assert_eq!(captured.len(), expected_len);
+        assert!(captured.starts_with(b"\x1b[200~"));
+        assert!(captured.ends_with(b"\x1b[201~"));
+        assert_eq!(
+            &captured[6..captured.len() - 6],
+            payload.as_bytes()
+        );
     }
 }

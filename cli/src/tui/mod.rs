@@ -32,8 +32,8 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, MouseEvent, MouseEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -1421,6 +1421,51 @@ impl App {
             "Mouse capture OFF ([SEL MODE] plain drag-to-copy active; F9/Ctrl+_ to restore wheel)."
                 .into()
         });
+    }
+
+    pub fn handle_paste(&mut self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        if self.tab == Tab::Terminal && !self.has_modal_open() {
+            if let Some(term) = self.terminals.get_mut(self.active_terminal_idx) {
+                term.send_paste(&text);
+            }
+            return;
+        }
+
+        let single_line: String = text.chars().filter(|&c| c != '\r' && c != '\n').collect();
+        if single_line.is_empty() {
+            return;
+        }
+
+        if let Some(buf) = &mut self.creating_profile_input {
+            buf.push_str(&single_line);
+            return;
+        }
+        if let Some(modal) = &mut self.dir_prompt_modal {
+            if modal.dir_picker.is_none() {
+                modal.input.push_str(&single_line);
+                modal.confirm_create_path = None;
+                modal.error = None;
+                modal.hint = None;
+            }
+            return;
+        }
+
+        let search_text: String = text
+            .chars()
+            .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+            .collect();
+        if self.tab == Tab::Sessions && self.session_search_active {
+            self.session_search_query.push_str(search_text.trim());
+            self.sessions_selected = 0;
+            self.clamp_selections();
+        } else if self.tab == Tab::Workspaces && self.recent_search_active {
+            self.recent_search_query.push_str(search_text.trim());
+            self.recents_selected = 0;
+            self.clamp_selections();
+        }
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent, frame_width: u16, frame_height: u16) {
@@ -3911,7 +3956,12 @@ impl App {
 pub fn run_tui(store: ProfileStore, workspace: PathBuf, initial_tab: Tab) -> Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -3925,7 +3975,8 @@ pub fn run_tui(store: ProfileStore, workspace: PathBuf, initial_tab: Tab) -> Res
     execute!(
         terminal.backend_mut(),
         LeaveAlternateScreen,
-        DisableMouseCapture
+        DisableMouseCapture,
+        DisableBracketedPaste
     )?;
     terminal.show_cursor()?;
 
@@ -4105,6 +4156,9 @@ fn run_loop(
                         if let Ok(size) = terminal.size() {
                             app.handle_mouse(mouse, size.width, size.height);
                         }
+                    }
+                    Event::Paste(text) => {
+                        app.handle_paste(text);
                     }
                     _ => {}
                 }
@@ -5440,5 +5494,38 @@ mod tests {
         assert!(app.session_search_query.is_empty());
         assert!(!app.should_quit);
         assert_eq!(app.filtered_sessions().len(), 2);
+    }
+
+    #[test]
+    fn handle_paste_routes_to_search_dir_prompt_and_terminal() {
+        let tmp = TempDir::new().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let ws = home.join("demo-proj");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let store = ProfileStore::with_home(home);
+        let mut app = App::new(store, ws.clone(), Tab::Workspaces);
+
+        // 1. Pasting while Tab 3 inline search is active appends text cleanly
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        assert!(app.recent_search_active);
+        app.handle_paste("demo-proj\n".into());
+        assert_eq!(app.recent_search_query, "demo-proj");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        // 2. Pasting while DirPromptModal is open populates modal input without newlines
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        // Tab 3 doesn't use 'w', switch to Tab 1 ('w' opens DirPromptModal)
+        app.switch_tab(Tab::Launch);
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        assert!(app.dir_prompt_modal.is_some());
+        if let Some(m) = &mut app.dir_prompt_modal {
+            m.input.clear();
+        }
+        app.handle_paste("~/workspace/new-dir\r\n".into());
+        assert_eq!(
+            app.dir_prompt_modal.as_ref().unwrap().input,
+            "~/workspace/new-dir"
+        );
     }
 }
