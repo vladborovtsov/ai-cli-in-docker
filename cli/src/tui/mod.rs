@@ -1,13 +1,14 @@
 pub mod build_runner;
 pub mod dir_picker;
 pub mod grouping;
+pub mod terminal;
 pub mod views;
 pub mod worker;
 
 use crate::config::{resolve_path, ProfileStore, RecentProject};
 use crate::docker::{
-    attach_container_tmux, is_valid_repo_dir, launch_tool, resolve_repo_dir, ImageStatuses,
-    LaunchOptions, RunningContainer, Tool, BUILDABLE_TOOLS,
+    is_valid_repo_dir, launch_tool_detached, resolve_repo_dir, ImageStatuses, LaunchOptions,
+    RunningContainer, Tool, BUILDABLE_TOOLS,
 };
 use crate::hooks::{hooks_installed, install_hooks, uninstall_hooks};
 use crate::sessions::{AiSession, SessionTool, StateSource};
@@ -19,7 +20,7 @@ use grouping::{
     SessionGroupBy, SessionRow,
 };
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -30,15 +31,18 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
+use terminal::{EmbeddedTerminal, DEFAULT_PTY_COLS, DEFAULT_PTY_ROWS};
 use worker::{RefreshWorker, WorkerEvent};
 
 const UI_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const TERMINAL_POLL_INTERVAL: Duration = Duration::from_millis(16);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Launch,
     Sessions,
     Workspaces,
+    Terminal,
 }
 
 impl Tab {
@@ -47,6 +51,7 @@ impl Tab {
             Self::Launch => 0,
             Self::Sessions => 1,
             Self::Workspaces => 2,
+            Self::Terminal => 3,
         }
     }
 
@@ -54,15 +59,17 @@ impl Tab {
         match self {
             Self::Launch => Self::Sessions,
             Self::Sessions => Self::Workspaces,
-            Self::Workspaces => Self::Launch,
+            Self::Workspaces => Self::Terminal,
+            Self::Terminal => Self::Launch,
         }
     }
 
     pub fn prev(self) -> Self {
         match self {
-            Self::Launch => Self::Workspaces,
+            Self::Launch => Self::Terminal,
             Self::Sessions => Self::Launch,
             Self::Workspaces => Self::Sessions,
+            Self::Terminal => Self::Workspaces,
         }
     }
 }
@@ -242,6 +249,9 @@ enum UiEffect {
     Attach {
         container_id: String,
         tmux_session: Option<String>,
+        label: String,
+        workspace_display: String,
+        profile: String,
     },
     TriggerRefresh {
         include_images: bool,
@@ -254,6 +264,7 @@ pub struct App {
     pub active_workspace: PathBuf,
     pub active_profile: String,
     pub tab: Tab,
+    pub prev_manager_tab: Tab,
 
     pub launch_selected: usize,
     pub sessions_selected: usize,
@@ -277,6 +288,11 @@ pub struct App {
     pub profile_hooks_status: HashMap<String, bool>,
     pub last_tool: Option<Tool>,
 
+    pub terminals: Vec<EmbeddedTerminal>,
+    pub active_terminal_idx: usize,
+    pub next_terminal_id: usize,
+    pub terminal_viewport: (u16, u16),
+
     pub initial_load_done: bool,
     pub is_refreshing: bool,
     pub spinner_tick: usize,
@@ -293,11 +309,17 @@ impl App {
     pub fn new(store: ProfileStore, workspace: PathBuf, initial_tab: Tab) -> Self {
         let resolved_ws = resolve_path(&workspace);
         let active_profile = store.resolve_active_profile(&resolved_ws);
+        let prev_manager_tab = if initial_tab == Tab::Terminal {
+            Tab::Launch
+        } else {
+            initial_tab
+        };
         let mut app = Self {
             store,
             active_workspace: resolved_ws,
             active_profile,
             tab: initial_tab,
+            prev_manager_tab,
             launch_selected: 0,
             sessions_selected: 0,
             recents_selected: 0,
@@ -318,6 +340,10 @@ impl App {
             active_profile_hooks_installed: false,
             profile_hooks_status: HashMap::new(),
             last_tool: None,
+            terminals: Vec::new(),
+            active_terminal_idx: 0,
+            next_terminal_id: 1,
+            terminal_viewport: (DEFAULT_PTY_ROWS, DEFAULT_PTY_COLS),
             initial_load_done: false,
             is_refreshing: true,
             spinner_tick: 0,
@@ -646,6 +672,79 @@ impl App {
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Option<UiEffect> {
+        let is_toggle_terminal = key.code == KeyCode::F(12)
+            || (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('\\'));
+
+        // Embedded Terminal tab captures nearly all keys directly — EXCEPT when a modal overlay is open,
+        // or when switching back to the Manager with F12 / Ctrl+\, cycling terminals, or closing an ended tab.
+        let modal_open = self.active_build.as_ref().is_some_and(|b| b.visible)
+            || self.build_modal.is_some()
+            || self.dir_prompt_modal.is_some()
+            || self.profile_picker_modal.is_some()
+            || self.creating_profile_input.is_some();
+
+        if self.tab == Tab::Terminal && !modal_open && !self.terminals.is_empty() {
+            if is_toggle_terminal {
+                self.tab = self.prev_manager_tab;
+                return None;
+            }
+            if key.code == KeyCode::F(11)
+                || (key.modifiers.contains(KeyModifiers::CONTROL)
+                    && key.code == KeyCode::PageDown)
+            {
+                if self.terminals.len() > 1 {
+                    self.active_terminal_idx = (self.active_terminal_idx + 1) % self.terminals.len();
+                }
+                return None;
+            }
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::PageUp {
+                if self.terminals.len() > 1 {
+                    self.active_terminal_idx = if self.active_terminal_idx == 0 {
+                        self.terminals.len() - 1
+                    } else {
+                        self.active_terminal_idx - 1
+                    };
+                }
+                return None;
+            }
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && key.modifiers.contains(KeyModifiers::ALT)
+                && matches!(key.code, KeyCode::Char('w') | KeyCode::Char('W'))
+            {
+                self.close_active_terminal();
+                return None;
+            }
+
+            if let Some(term) = self.terminals.get_mut(self.active_terminal_idx) {
+                if term.is_exited() {
+                    match key.code {
+                        KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q') => {
+                            self.close_active_terminal();
+                        }
+                        KeyCode::Char('r') => {
+                            let cid = term.container_id.clone();
+                            let tmux_session = term.tmux_session.clone();
+                            let label = term.label.clone();
+                            let ws = term.workspace_display.clone();
+                            let profile = term.profile.clone();
+                            self.close_active_terminal();
+                            return Some(UiEffect::Attach {
+                                container_id: cid,
+                                tmux_session,
+                                label,
+                                workspace_display: ws,
+                                profile,
+                            });
+                        }
+                        _ => {}
+                    }
+                    return None;
+                }
+                term.send_key(key);
+            }
+            return None;
+        }
+
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.should_quit = true;
             return None;
@@ -716,6 +815,22 @@ impl App {
             return None;
         }
 
+        // Toggle back into Tab::Terminal with F12 / Ctrl+\ when terminals are open
+        if is_toggle_terminal {
+            if self.tab == Tab::Terminal {
+                self.tab = self.prev_manager_tab;
+            } else if !self.terminals.is_empty() {
+                self.prev_manager_tab = self.tab;
+                self.tab = Tab::Terminal;
+            } else {
+                self.status_message = Some(
+                    "No open terminal tabs yet. Launch a tool or press 'a' on a live session."
+                        .into(),
+                );
+            }
+            return None;
+        }
+
         // Global navigation keys
         match key.code {
             KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => {
@@ -723,23 +838,27 @@ impl App {
                 return None;
             }
             KeyCode::Char('1') => {
-                self.tab = Tab::Launch;
+                self.switch_tab(Tab::Launch);
                 return None;
             }
             KeyCode::Char('2') => {
-                self.tab = Tab::Sessions;
+                self.switch_tab(Tab::Sessions);
                 return None;
             }
             KeyCode::Char('3') => {
-                self.tab = Tab::Workspaces;
+                self.switch_tab(Tab::Workspaces);
+                return None;
+            }
+            KeyCode::Char('4') => {
+                self.switch_tab(Tab::Terminal);
                 return None;
             }
             KeyCode::Tab => {
-                self.tab = self.tab.next();
+                self.switch_tab(self.tab.next());
                 return None;
             }
             KeyCode::BackTab => {
-                self.tab = self.tab.prev();
+                self.switch_tab(self.tab.prev());
                 return None;
             }
             KeyCode::Char('r') => {
@@ -760,6 +879,123 @@ impl App {
             Tab::Launch => self.handle_launch_key(key),
             Tab::Sessions => self.handle_sessions_key(key),
             Tab::Workspaces => self.handle_workspaces_key(key),
+            Tab::Terminal => None,
+        }
+    }
+
+    pub fn switch_tab(&mut self, next: Tab) {
+        if self.tab != Tab::Terminal {
+            self.prev_manager_tab = self.tab;
+        }
+        self.tab = next;
+    }
+
+    pub fn close_active_terminal(&mut self) {
+        if self.terminals.is_empty() {
+            return;
+        }
+        let idx = self.active_terminal_idx.min(self.terminals.len() - 1);
+        let removed = self.terminals.remove(idx);
+        if self.terminals.is_empty() {
+            self.active_terminal_idx = 0;
+            if self.tab == Tab::Terminal {
+                self.tab = self.prev_manager_tab;
+            }
+            self.status_message = Some(format!(
+                "Closed terminal tab '{}' (container {} stays running unless stopped).",
+                removed.label, removed.container_id
+            ));
+        } else if self.active_terminal_idx >= self.terminals.len() {
+            self.active_terminal_idx = self.terminals.len() - 1;
+        }
+    }
+
+    pub fn open_terminal_for_container(
+        &mut self,
+        container_id: String,
+        tmux_session: Option<String>,
+        label: String,
+        workspace_display: String,
+        profile: String,
+    ) {
+        // Focus existing non-exited terminal tab if already attached to this container
+        if let Some(existing_idx) = self.terminals.iter().position(|t| {
+            !t.is_exited()
+                && (t.container_id == container_id
+                    || t.container_id.starts_with(&container_id)
+                    || container_id.starts_with(&t.container_id))
+        }) {
+            self.active_terminal_idx = existing_idx;
+            self.switch_tab(Tab::Terminal);
+            self.status_message = Some(format!("Focused active terminal '{label}'."));
+            return;
+        }
+
+        let (rows, cols) = self.terminal_viewport;
+        let id = self.next_terminal_id;
+        match EmbeddedTerminal::spawn_docker_attach(
+            id,
+            container_id.clone(),
+            label.clone(),
+            workspace_display,
+            profile,
+            tmux_session,
+            rows,
+            cols,
+        ) {
+            Ok(term) => {
+                self.next_terminal_id += 1;
+                self.terminals.push(term);
+                self.active_terminal_idx = self.terminals.len() - 1;
+                self.switch_tab(Tab::Terminal);
+                self.status_message = Some(format!(
+                    "Attached '{}' inside Tab 4 (Ctrl+\\ or F12: back to Manager).",
+                    label
+                ));
+            }
+            Err(e) => {
+                self.status_message = Some(format!("Failed to attach embedded terminal: {e}"));
+            }
+        }
+    }
+
+    /// Polls open embedded PTY sessions for exit; clean exit (e.g. `Ctrl+B d` detach) auto-closes the tab.
+    pub fn poll_terminals(&mut self) -> bool {
+        let mut any_exited = false;
+        let mut i = 0;
+        while i < self.terminals.len() {
+            if self.terminals[i].poll_exit() {
+                any_exited = true;
+                if self.terminals[i].exit_code == Some(0) {
+                    let removed = self.terminals.remove(i);
+                    if self.terminals.is_empty() {
+                        self.active_terminal_idx = 0;
+                        if self.tab == Tab::Terminal {
+                            self.tab = self.prev_manager_tab;
+                        }
+                    } else if self.active_terminal_idx >= self.terminals.len() {
+                        self.active_terminal_idx = self.terminals.len() - 1;
+                    }
+                    self.status_message = Some(format!(
+                        "Terminal '{}' detached/ended.",
+                        removed.label
+                    ));
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        any_exited
+    }
+
+    pub fn resize_active_terminal(&mut self, frame_width: u16, frame_height: u16) {
+        let rows = frame_height.saturating_sub(2).max(4);
+        let cols = frame_width.max(20);
+        self.terminal_viewport = (rows, cols);
+        if self.tab == Tab::Terminal {
+            if let Some(term) = self.terminals.get_mut(self.active_terminal_idx) {
+                term.resize(rows, cols);
+            }
         }
     }
 
@@ -1017,10 +1253,18 @@ impl App {
             KeyCode::Char('a') => {
                 let selected = self.selected_session().cloned();
                 if let Some(sess) = selected {
-                    if let Some(container) = sess.live_container {
+                    if let Some(container) = sess.live_container.clone() {
+                        let ws_disp = sess.display_workspace_full(&self.store);
+                        let ws_short = ws_disp
+                            .rsplit(['/', '\\'])
+                            .find(|p| !p.is_empty())
+                            .unwrap_or("ws");
                         return Some(UiEffect::Attach {
                             container_id: container.id,
                             tmux_session: None,
+                            label: format!("{}:{ws_short}", sess.tool.badge().to_ascii_lowercase()),
+                            workspace_display: ws_disp,
+                            profile: sess.profile,
                         });
                     } else {
                         self.status_message = Some(
@@ -1080,10 +1324,21 @@ impl App {
                 let selected = self.selected_session().cloned();
                 if let Some(sess) = selected {
                     if sess.state_source == StateSource::Container && key.code == KeyCode::Enter {
-                        if let Some(container) = sess.live_container {
+                        if let Some(container) = sess.live_container.clone() {
+                            let ws_disp = sess.display_workspace_full(&self.store);
+                            let ws_short = ws_disp
+                                .rsplit(['/', '\\'])
+                                .find(|p| !p.is_empty())
+                                .unwrap_or("ws");
                             return Some(UiEffect::Attach {
                                 container_id: container.id,
                                 tmux_session: None,
+                                label: format!(
+                                    "{}:{ws_short}",
+                                    sess.tool.badge().to_ascii_lowercase()
+                                ),
+                                workspace_display: ws_disp,
+                                profile: sess.profile,
                             });
                         }
                     }
@@ -2193,6 +2448,14 @@ fn run_loop(
             worker.trigger_refresh(true);
         }
 
+        if app.poll_terminals() {
+            worker.trigger_refresh(false);
+        }
+
+        if let Ok(size) = terminal.size() {
+            app.resize_active_terminal(size.width, size.height);
+        }
+
         if !app.initial_load_done
             || app.image_statuses.is_none()
             || app.active_build.as_ref().is_some_and(ActiveBuild::is_running)
@@ -2202,66 +2465,84 @@ fn run_loop(
 
         terminal.draw(|frame| views::render(frame, app))?;
 
-        if event::poll(UI_POLL_INTERVAL)? {
-            if let Event::Key(key) = event::read()? {
-                if let Some(effect) = app.handle_key(key) {
-                    match effect {
-                        UiEffect::TriggerRefresh { include_images } => {
-                            worker.trigger_refresh(include_images);
-                        }
-                        UiEffect::StopContainer(cid) => {
-                            worker.stop_container(cid);
-                        }
-                        UiEffect::Launch(opts) => {
-                            worker.set_paused(true);
-                            disable_raw_mode()?;
-                            execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-                            terminal.show_cursor()?;
+        let poll_timeout = if app.tab == Tab::Terminal && !app.terminals.is_empty() {
+            TERMINAL_POLL_INTERVAL
+        } else {
+            UI_POLL_INTERVAL
+        };
 
-                            let exec_res = launch_tool(&app.store, &opts, false).map(|_| ());
-
-                            enable_raw_mode()?;
-                            execute!(terminal.backend_mut(), EnterAlternateScreen)?;
-                            terminal.clear()?;
-
-                            if let Err(e) = exec_res {
-                                app.status_message = Some(format!("Docker command failed: {e}"));
-                            } else {
-                                app.status_message =
-                                    Some("Returned from container session.".into());
+        if event::poll(poll_timeout)? {
+            loop {
+                match event::read()? {
+                    Event::Key(key) if key.kind != KeyEventKind::Release => {
+                        if let Some(effect) = app.handle_key(key) {
+                            match effect {
+                                UiEffect::TriggerRefresh { include_images } => {
+                                    worker.trigger_refresh(include_images);
+                                }
+                                UiEffect::StopContainer(cid) => {
+                                    worker.stop_container(cid);
+                                }
+                                UiEffect::Launch(opts) => {
+                                    app.status_message = Some(format!(
+                                        "Starting {} container...",
+                                        opts.tool.display_name()
+                                    ));
+                                    let _ = terminal.draw(|frame| views::render(frame, app));
+                                    let (rows, cols) = app.terminal_viewport;
+                                    match launch_tool_detached(&app.store, &opts, rows, cols) {
+                                        Ok(container_id) => {
+                                            let ws_disp =
+                                                app.store.format_display_path(&opts.workspace);
+                                            let ws_short = opts
+                                                .workspace
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or("ws");
+                                            let label = format!("{}:{ws_short}", opts.tool.ai_name());
+                                            app.open_terminal_for_container(
+                                                container_id,
+                                                None,
+                                                label,
+                                                ws_disp,
+                                                opts.profile,
+                                            );
+                                            app.refresh_local_config();
+                                            worker.trigger_refresh(false);
+                                        }
+                                        Err(e) => {
+                                            app.status_message =
+                                                Some(format!("Docker launch failed: {e}"));
+                                        }
+                                    }
+                                }
+                                UiEffect::Attach {
+                                    container_id,
+                                    tmux_session,
+                                    label,
+                                    workspace_display,
+                                    profile,
+                                } => {
+                                    app.open_terminal_for_container(
+                                        container_id,
+                                        tmux_session,
+                                        label,
+                                        workspace_display,
+                                        profile,
+                                    );
+                                    app.refresh_local_config();
+                                    worker.trigger_refresh(false);
+                                }
                             }
-                            app.refresh_local_config();
-                            worker.set_paused(false);
-                            worker.trigger_refresh(true);
-                        }
-                        UiEffect::Attach {
-                            container_id,
-                            tmux_session,
-                        } => {
-                            worker.set_paused(true);
-                            disable_raw_mode()?;
-                            execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-                            terminal.show_cursor()?;
-
-                            let exec_res =
-                                attach_container_tmux(&container_id, tmux_session.as_deref())
-                                    .map(|_| ());
-
-                            enable_raw_mode()?;
-                            execute!(terminal.backend_mut(), EnterAlternateScreen)?;
-                            terminal.clear()?;
-
-                            if let Err(e) = exec_res {
-                                app.status_message = Some(format!("Docker command failed: {e}"));
-                            } else {
-                                app.status_message =
-                                    Some("Detached from container session.".into());
-                            }
-                            app.refresh_local_config();
-                            worker.set_paused(false);
-                            worker.trigger_refresh(false);
                         }
                     }
+                    Event::Resize(w, h) => {
+                        app.resize_active_terminal(w, h);
+                    }
+                    _ => {}
+                }
+                if !event::poll(Duration::ZERO)? {
+                    break;
                 }
             }
         }
@@ -2821,5 +3102,89 @@ mod tests {
         assert!(!app.active_build.as_ref().unwrap().is_running());
         app.handle_key(enter);
         assert!(app.active_build.is_none());
+    }
+
+    #[test]
+    fn embedded_terminal_tab_toggles_switches_forwards_keys_and_cleans_up_on_exit() {
+        let tmp = TempDir::new().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let ws = home.join("demo");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let store = ProfileStore::with_home(home);
+        let mut app = App::new(store, ws, Tab::Sessions);
+
+        // Spawn two lightweight interactive PTYs
+        let mut cmd1 = portable_pty::CommandBuilder::new("sh");
+        cmd1.args(["-c", "head -n 1 >/dev/null"]);
+        let term1 = EmbeddedTerminal::spawn_command(
+            1,
+            "ctr-1".into(),
+            "claude:demo".into(),
+            "~/demo".into(),
+            "default".into(),
+            None,
+            cmd1,
+            24,
+            80,
+        )
+        .unwrap();
+
+        let mut cmd2 = portable_pty::CommandBuilder::new("cat");
+        cmd2.arg("-");
+        let term2 = EmbeddedTerminal::spawn_command(
+            2,
+            "ctr-2".into(),
+            "codex:demo".into(),
+            "~/demo".into(),
+            "default".into(),
+            None,
+            cmd2,
+            24,
+            80,
+        )
+        .unwrap();
+
+        app.terminals.push(term1);
+        app.terminals.push(term2);
+        app.active_terminal_idx = 0;
+        app.switch_tab(Tab::Terminal);
+
+        // Pressing Esc or '1' inside active Terminal tab must NOT leave Tab::Terminal (forwarded to PTY)
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        assert_eq!(app.tab, Tab::Terminal);
+
+        // F11 / Ctrl+PgDn switches between open terminal tabs; Ctrl+PgUp switches back
+        app.handle_key(KeyEvent::new(KeyCode::F(11), KeyModifiers::NONE));
+        assert_eq!(app.active_terminal_idx, 1);
+        app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::CONTROL));
+        assert_eq!(app.active_terminal_idx, 0);
+
+        // Ctrl+\ returns to prev_manager_tab (Tab::Sessions) leaving terminals alive; F12 returns to Terminal
+        app.handle_key(KeyEvent::new(KeyCode::Char('\\'), KeyModifiers::CONTROL));
+        assert_eq!(app.tab, Tab::Sessions);
+        assert_eq!(app.terminals.len(), 2);
+        app.handle_key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE));
+        assert_eq!(app.tab, Tab::Terminal);
+
+        // Send Enter to `head -n 1` in term1 -> exits cleanly (exit code 0) -> poll_terminals removes tab 0
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        for _ in 0..80 {
+            if app.poll_terminals() && app.terminals.len() == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(app.terminals.len(), 1);
+        assert_eq!(app.terminals[0].container_id, "ctr-2");
+
+        // Ctrl+Alt+W closes remaining terminal tab & returns to prev_manager_tab (Sessions)
+        app.handle_key(KeyEvent::new(
+            KeyCode::Char('w'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        assert!(app.terminals.is_empty());
+        assert_eq!(app.tab, Tab::Sessions);
     }
 }

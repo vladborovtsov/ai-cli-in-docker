@@ -4,6 +4,7 @@ use crate::tui::dir_picker::{DirPicker, DirPickerEntry};
 use crate::tui::grouping::{
     format_tokens_compact, RecentGroupBy, RecentRow, SessionGroupBy, SessionRow,
 };
+use crate::tui::terminal::EmbeddedTerminal;
 use crate::tui::{
     ActiveBuild, App, BuildModal, DirPromptModal, DirPromptPurpose, LaunchAction,
     ProfilePickerModal, SessionFilter, Tab, WorkspacePane,
@@ -17,24 +18,35 @@ use ratatui::widgets::{
 use ratatui::Frame;
 
 pub fn render(frame: &mut Frame, app: &App) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3), // Top header + tabs
-            Constraint::Min(10),   // Main content
-            Constraint::Length(2), // Status + keybindings footer
-        ])
-        .split(frame.area());
+    let modal_open = app.active_build.as_ref().is_some_and(|b| b.visible)
+        || app.build_modal.is_some()
+        || app.creating_profile_input.is_some()
+        || app.profile_picker_modal.is_some()
+        || app.dir_prompt_modal.is_some();
 
-    render_header(frame, app, chunks[0]);
+    if app.tab == Tab::Terminal && !app.terminals.is_empty() {
+        render_embedded_terminal_workspace(frame, app, modal_open);
+    } else {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3), // Top header + tabs
+                Constraint::Min(10),   // Main content
+                Constraint::Length(2), // Status + keybindings footer
+            ])
+            .split(frame.area());
 
-    match app.tab {
-        Tab::Launch => render_launch_tab(frame, app, chunks[1]),
-        Tab::Sessions => render_sessions_tab(frame, app, chunks[1]),
-        Tab::Workspaces => render_workspaces_tab(frame, app, chunks[1]),
+        render_header(frame, app, chunks[0]);
+
+        match app.tab {
+            Tab::Launch => render_launch_tab(frame, app, chunks[1]),
+            Tab::Sessions => render_sessions_tab(frame, app, chunks[1]),
+            Tab::Workspaces => render_workspaces_tab(frame, app, chunks[1]),
+            Tab::Terminal => render_empty_terminal_tab(frame, chunks[1]),
+        }
+
+        render_footer(frame, app, chunks[2]);
     }
-
-    render_footer(frame, app, chunks[2]);
 
     if let Some(build) = app.active_build.as_ref().filter(|b| b.visible) {
         render_build_log_modal(frame, app, build);
@@ -67,10 +79,17 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
         format!(" 2: AI Sessions ({}) ", app.all_sessions.len())
     };
 
+    let terminal_title = if app.terminals.is_empty() {
+        " 4: Terminal ".to_string()
+    } else {
+        format!(" 4: Terminal ({}) ", app.terminals.len())
+    };
+
     let titles = vec![
         Line::from(" 1: Launch "),
         Line::from(sessions_title),
         Line::from(" 3: Workspaces & Profiles "),
+        Line::from(terminal_title),
     ];
 
     let tabs = Tabs::new(titles)
@@ -985,9 +1004,9 @@ fn render_workspaces_tab(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
-    let help = match app.tab {
+    let base_help = match app.tab {
         Tab::Launch => {
-            "↑/↓: Move | Enter: Run | w: Folder | p: Profile | b: Build | s: SSH | h: Hooks | Tab/1-3: Tabs | r: Refresh | q: Quit"
+            "↑/↓: Move | Enter: Run | w: Folder | p: Profile | b: Build | s: SSH | h: Hooks | Tab/1-4: Tabs | r: Refresh | q: Quit"
         }
         Tab::Sessions => {
             "↑/↓: Select | Enter: Resume/Fold | w: Resume in Dir | g: Group | z: Fold All | f: Filter | t: Tool | b: Build | a: Attach | x: Stop | q: Quit"
@@ -995,6 +1014,14 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         Tab::Workspaces => {
             "←/→/Space: Pane/Fold | ↑/↓: Move | Enter: Activate/Fold | g: Group | z: Fold All | n: New Profile | H: Hooks | b: Build | q: Quit"
         }
+        Tab::Terminal => {
+            "Tab/1-3: Manager Tabs | b: Build | q: Quit"
+        }
+    };
+    let help = if !app.terminals.is_empty() && app.tab != Tab::Terminal {
+        format!("{base_help} | F12/Ctrl+\\: Terminal ({})", app.terminals.len())
+    } else {
+        base_help.to_string()
     };
 
     let bg_build_span: Option<Span<'static>> = app
@@ -1070,6 +1097,234 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         Line::from(Span::styled(help, Style::default().fg(Color::Cyan))),
     ]);
     frame.render_widget(footer, area);
+}
+
+fn render_empty_terminal_tab(frame: &mut Frame, area: Rect) {
+    let text = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            "No embedded terminal tabs are open.",
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from("• Launch any AI tool from Tab 1 (`1: Launch`) to open it directly here."),
+        Line::from("• Or press `a` on any live container in Tab 2 (`2: AI Sessions`) to attach."),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Tip: Inside the terminal tab, press F12 or Ctrl+\\ anytime to jump back to the Manager tabs without stopping your container.",
+            Style::default().fg(Color::DarkGray),
+        )),
+    ];
+    let panel = Paragraph::new(text)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" 4: Embedded AI Terminal "),
+        )
+        .wrap(Wrap { trim: true });
+    frame.render_widget(panel, area);
+}
+
+fn render_embedded_terminal_workspace(frame: &mut Frame, app: &App, modal_open: bool) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // Slim top terminal tab bar
+            Constraint::Min(4),    // Full-width PTY viewport
+            Constraint::Length(1), // Slim bottom hint / exit bar
+        ])
+        .split(frame.area());
+
+    let active_idx = app
+        .active_terminal_idx
+        .min(app.terminals.len().saturating_sub(1));
+
+    // Top 1-line bar: open terminal tabs + global PERM alert + return shortcut
+    let mut top_spans: Vec<Span> = vec![Span::styled(
+        " AI Terminal ",
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )];
+
+    for (i, term) in app.terminals.iter().enumerate() {
+        let is_active = i == active_idx;
+        let dot = if term.is_exited() { "×" } else { "●" };
+        let chip = format!(" {dot} {}:{} ", i + 1, term.label);
+        let style = if is_active {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else if term.is_exited() {
+            Style::default().fg(Color::DarkGray).bg(Color::Black)
+        } else {
+            Style::default().fg(Color::White).bg(Color::DarkGray)
+        };
+        top_spans.push(Span::raw(" "));
+        top_spans.push(Span::styled(chip, style));
+    }
+
+    let perm_count = app
+        .all_sessions
+        .iter()
+        .filter(|s| s.is_live() && matches!(s.state, SessionState::WaitingPermission { .. }))
+        .count();
+    if perm_count > 0 {
+        top_spans.push(Span::raw(" "));
+        top_spans.push(Span::styled(
+            format!(" [{perm_count} PERM!] "),
+            Style::default()
+                .fg(Color::White)
+                .bg(Color::Red)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    if app.active_build.as_ref().is_some_and(ActiveBuild::is_running) {
+        top_spans.push(Span::raw(" "));
+        top_spans.push(Span::styled(
+            format!(" [{} BUILD] ", app.spinner_char()),
+            Style::default().fg(Color::Black).bg(Color::Yellow),
+        ));
+    }
+
+    if let Some(term) = app.terminals.get(active_idx) {
+        top_spans.push(Span::styled(
+            format!("   {} ({})", term.workspace_display, term.profile),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+
+    frame.render_widget(
+        Paragraph::new(Line::from(top_spans)).style(Style::default().bg(Color::Black)),
+        chunks[0],
+    );
+
+    // Middle PTY viewport
+    if let Some(term) = app.terminals.get(active_idx) {
+        render_vt100_terminal(frame, term, chunks[1], !modal_open);
+    }
+
+    // Bottom 1-line bar
+    let bottom_line = if app
+        .terminals
+        .get(active_idx)
+        .is_some_and(EmbeddedTerminal::is_exited)
+    {
+        let code_str = app
+            .terminals
+            .get(active_idx)
+            .and_then(|t| t.exit_code)
+            .map(|c| format!(" (exit {c})"))
+            .unwrap_or_default();
+        Line::from(vec![
+            Span::styled(
+                format!(" Session disconnected{code_str} "),
+                Style::default()
+                    .fg(Color::White)
+                    .bg(Color::Red)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "  Enter/Esc: Close tab  |  r: Re-attach  |  F12 or Ctrl+\\: Manager Tabs",
+                Style::default().fg(Color::Yellow),
+            ),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(
+                " F12 / Ctrl+\\: Manager Tabs ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                " | F11 / Ctrl+PgDn: Switch Terminal | Ctrl+Alt+W: Close Tab | Ctrl+B d: Detach tmux",
+                Style::default().fg(Color::DarkGray),
+            ),
+        ])
+    };
+    frame.render_widget(
+        Paragraph::new(bottom_line).style(Style::default().bg(Color::Black)),
+        chunks[2],
+    );
+}
+
+fn render_vt100_terminal(
+    frame: &mut Frame,
+    term: &EmbeddedTerminal,
+    area: Rect,
+    show_cursor: bool,
+) {
+    let Ok(parser) = term.parser.lock() else {
+        return;
+    };
+    let screen = parser.screen();
+    let (screen_rows, screen_cols) = screen.size();
+    let rows = area.height.min(screen_rows);
+    let cols = area.width.min(screen_cols);
+    let buf = frame.buffer_mut();
+
+    for r in 0..area.height {
+        for c in 0..area.width {
+            let x = area.x + c;
+            let y = area.y + r;
+            if r >= rows || c >= cols {
+                buf[(x, y)].set_symbol(" ").set_style(Style::default());
+                continue;
+            }
+            if let Some(cell) = screen.cell(r, c) {
+                if cell.is_wide_continuation() {
+                    buf[(x, y)].set_skip(true);
+                    continue;
+                }
+                let mut fg = map_vt_color(cell.fgcolor());
+                let mut bg = map_vt_color(cell.bgcolor());
+                if cell.inverse() {
+                    std::mem::swap(&mut fg, &mut bg);
+                    if fg == Color::Reset {
+                        fg = Color::Black;
+                    }
+                    if bg == Color::Reset {
+                        bg = Color::White;
+                    }
+                }
+                let mut style = Style::default().fg(fg).bg(bg);
+                if cell.bold() {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
+                if cell.italic() {
+                    style = style.add_modifier(Modifier::ITALIC);
+                }
+                if cell.underline() {
+                    style = style.add_modifier(Modifier::UNDERLINED);
+                }
+                let text = cell.contents();
+                let sym = if text.is_empty() { " " } else { text.as_str() };
+                buf[(x, y)].set_symbol(sym).set_style(style);
+            }
+        }
+    }
+
+    if show_cursor && !screen.hide_cursor() && !term.is_exited() {
+        let (cr, cc) = screen.cursor_position();
+        if cr < area.height && cc < area.width {
+            frame.set_cursor_position((area.x + cc, area.y + cr));
+        }
+    }
+}
+
+fn map_vt_color(c: vt100::Color) -> Color {
+    match c {
+        vt100::Color::Default => Color::Reset,
+        vt100::Color::Idx(i) => Color::Indexed(i),
+        vt100::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
+    }
 }
 
 fn render_create_profile_modal(frame: &mut Frame, input: &str) {

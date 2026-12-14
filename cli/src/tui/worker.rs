@@ -3,9 +3,7 @@ use crate::docker::{
     check_image_statuses, list_running_containers, stop_container, ImageStatuses, RunningContainer,
 };
 use crate::sessions::{scan_all_sessions_cached, AiSession, SessionCache};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -35,7 +33,6 @@ pub enum WorkerEvent {
 pub struct RefreshWorker {
     cmd_tx: Sender<WorkerCmd>,
     event_rx: Receiver<WorkerEvent>,
-    paused: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -43,13 +40,11 @@ impl RefreshWorker {
     pub fn spawn(store: ProfileStore) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
         let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
-        let paused = Arc::new(AtomicBool::new(false));
-        let paused_worker = Arc::clone(&paused);
 
         let handle = thread::Builder::new()
             .name("ai-docker-refresh".to_string())
             .spawn(move || {
-                worker_loop(store, cmd_rx, event_tx, paused_worker);
+                worker_loop(store, cmd_rx, event_tx);
             })
             .expect("failed to spawn background refresh thread");
 
@@ -61,7 +56,6 @@ impl RefreshWorker {
         Self {
             cmd_tx,
             event_rx,
-            paused,
             handle: Some(handle),
         }
     }
@@ -72,10 +66,6 @@ impl RefreshWorker {
 
     pub fn stop_container(&self, container_id: String) {
         let _ = self.cmd_tx.send(WorkerCmd::StopContainer { container_id });
-    }
-
-    pub fn set_paused(&self, paused: bool) {
-        self.paused.store(paused, Ordering::SeqCst);
     }
 
     pub fn try_recv(&self) -> Option<WorkerEvent> {
@@ -100,7 +90,6 @@ fn worker_loop(
     store: ProfileStore,
     cmd_rx: Receiver<WorkerCmd>,
     event_tx: Sender<WorkerEvent>,
-    paused: Arc<AtomicBool>,
 ) {
     let mut cache = SessionCache::new();
     let mut tick_count: u64 = 0;
@@ -108,14 +97,9 @@ fn worker_loop(
     loop {
         let next_cmd = match cmd_rx.recv_timeout(REFRESH_INTERVAL) {
             Ok(cmd) => cmd,
-            Err(RecvTimeoutError::Timeout) => {
-                if paused.load(Ordering::SeqCst) {
-                    continue;
-                }
-                WorkerCmd::Refresh {
-                    include_images: false,
-                }
-            }
+            Err(RecvTimeoutError::Timeout) => WorkerCmd::Refresh {
+                include_images: false,
+            },
             Err(RecvTimeoutError::Disconnected) => break,
         };
 
@@ -129,9 +113,7 @@ fn worker_loop(
                 };
                 let _ = event_tx.send(WorkerEvent::ActionResult { message });
                 // Immediately refresh after stop so UI updates right away
-                if !paused.load(Ordering::SeqCst) {
-                    run_refresh(&store, &mut cache, false, &event_tx);
-                }
+                run_refresh(&store, &mut cache, false, &event_tx);
                 let _ = event_tx.send(WorkerEvent::Busy(false));
             }
             WorkerCmd::Refresh { mut include_images } => {
@@ -165,11 +147,6 @@ fn worker_loop(
                         Err(e) => format!("Failed to stop {cid}: {e}"),
                     };
                     let _ = event_tx.send(WorkerEvent::ActionResult { message });
-                }
-
-                if paused.load(Ordering::SeqCst) {
-                    let _ = event_tx.send(WorkerEvent::Busy(false));
-                    continue;
                 }
 
                 let _ = event_tx.send(WorkerEvent::Busy(true));

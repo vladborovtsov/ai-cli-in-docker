@@ -496,7 +496,11 @@ pub fn build_docker_run_args(
     args
 }
 
-pub fn launch_tool(store: &ProfileStore, opts: &LaunchOptions, dry_run: bool) -> Result<ExitStatus> {
+fn prepare_launch_args(
+    store: &ProfileStore,
+    opts: &LaunchOptions,
+    detached_size: Option<(u16, u16)>,
+) -> Result<(PathBuf, Vec<String>)> {
     let resolved_ws = resolve_path(&opts.workspace);
     if !resolved_ws.is_dir() {
         bail!("Workspace directory does not exist: {}", resolved_ws.display());
@@ -534,7 +538,7 @@ pub fn launch_tool(store: &ProfileStore, opts: &LaunchOptions, dry_run: bool) ->
         ..opts.clone()
     };
 
-    let args = build_docker_run_args(
+    let mut args = build_docker_run_args(
         &resolved_opts,
         &paths,
         &workspace_name,
@@ -542,6 +546,27 @@ pub fn launch_tool(store: &ProfileStore, opts: &LaunchOptions, dry_run: bool) ->
         ssh_sock.as_deref(),
         mount_localtime,
     );
+    if let Some((rows, cols)) = detached_size {
+        // Insert "-d" right after "run" so the container stays alive in the background
+        // and we can attach via an embedded PTY without stopping PID 1 on detach.
+        args.insert(1, "-d".into());
+        // Prepend `stty rows R cols C` to PID 1's `-lc` command so `start-tmux-layout`
+        // boots Claude/Codex at the real PTY viewport dimensions instead of Docker's 80x24 default.
+        if let Some(script) = args.last_mut() {
+            *script = format!(
+                "stty rows {} cols {} 2>/dev/null || true; {}",
+                rows.max(4),
+                cols.max(20),
+                script
+            );
+        }
+    }
+
+    Ok((resolved_ws, args))
+}
+
+pub fn launch_tool(store: &ProfileStore, opts: &LaunchOptions, dry_run: bool) -> Result<ExitStatus> {
+    let (resolved_ws, args) = prepare_launch_args(store, opts, None)?;
 
     if dry_run {
         println!("docker {}", args.join(" "));
@@ -557,6 +582,72 @@ pub fn launch_tool(store: &ProfileStore, opts: &LaunchOptions, dry_run: bool) ->
         .status()
         .context("Failed to execute `docker run`")?;
     Ok(status)
+}
+
+/// Launches the AI container detached (`docker run -d --rm -it ...`) with PID 1 initialized
+/// to `(rows, cols)`, and returns its container ID.
+pub fn launch_tool_detached(
+    store: &ProfileStore,
+    opts: &LaunchOptions,
+    rows: u16,
+    cols: u16,
+) -> Result<String> {
+    let (_resolved_ws, args) = prepare_launch_args(store, opts, Some((rows, cols)))?;
+    let output = Command::new("docker")
+        .args(&args)
+        .output()
+        .context("Failed to execute detached `docker run`")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let msg = if !stderr.is_empty() { stderr } else { stdout };
+        bail!("docker run -d failed: {msg}");
+    }
+    let cid = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if cid.is_empty() {
+        bail!("docker run -d succeeded but returned no container ID");
+    }
+    Ok(cid.chars().take(12).collect())
+}
+
+/// Builds `docker exec -it ...` args suitable for spawning inside a PTY.
+/// Applies `stty rows R cols C` synchronously before `exec tmux -u attach` so `tmux` reads
+/// the exact viewport size on frame 0 without racing Docker's async `/exec/<id>/resize` call,
+/// and passes UTF-8 locale + `tmux -u` so tmux emits UTF-8 box-drawing instead of VT100 ACS.
+pub fn build_attach_pty_args(
+    container_id: &str,
+    tmux_session: Option<&str>,
+    rows: u16,
+    cols: u16,
+) -> Vec<String> {
+    let rows = rows.max(4);
+    let cols = cols.max(20);
+    let attach_cmd = match tmux_session.filter(|s| !s.trim().is_empty()) {
+        Some(sess) => format!("exec tmux -u attach -t {}", shell_quote_single(sess.trim())),
+        None => "exec tmux -u attach".to_string(),
+    };
+    let script = format!(
+        "for i in $(seq 1 50); do tmux ls >/dev/null 2>&1 && break; sleep 0.1; done; \
+         stty rows {rows} cols {cols} 2>/dev/null || true; \
+         tmux set-option -g window-size latest >/dev/null 2>&1 || true; \
+         if tmux ls >/dev/null 2>&1; then {attach_cmd}; else exec /bin/bash -l; fi"
+    );
+    vec![
+        "exec".into(),
+        "-it".into(),
+        "-e".into(),
+        "TERM=xterm-256color".into(),
+        "-e".into(),
+        "COLORTERM=truecolor".into(),
+        "-e".into(),
+        "LANG=C.UTF-8".into(),
+        "-e".into(),
+        "LC_ALL=C.UTF-8".into(),
+        container_id.into(),
+        "/bin/bash".into(),
+        "-lc".into(),
+        script,
+    ]
 }
 
 pub fn attach_container_tmux(
@@ -883,5 +974,46 @@ mod tests {
             store.get_saved_repo_dir().as_deref(),
             Some(fake_repo.as_path())
         );
+    }
+
+    #[test]
+    fn detached_launch_and_pty_attach_args_are_well_formed() {
+        let tmp = TempDir::new().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let store = ProfileStore::with_home(home.clone());
+        let ws = home.join("demo");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let opts = LaunchOptions {
+            tool: Tool::Claude,
+            workspace: ws,
+            profile: "default".to_string(),
+            resume_session_id: None,
+            ssh_agent_enabled: false,
+            container_workspace_name: None,
+        };
+
+        let (_, detached_args) = prepare_launch_args(&store, &opts, Some((42, 132))).unwrap();
+        assert_eq!(detached_args[0], "run");
+        assert_eq!(detached_args[1], "-d");
+        assert!(detached_args.contains(&"--rm".to_string()));
+        assert!(detached_args.contains(&"-it".to_string()));
+        assert!(detached_args
+            .last()
+            .unwrap()
+            .starts_with("stty rows 42 cols 132"));
+
+        let attach = build_attach_pty_args("abc123def456", Some("demo"), 42, 132);
+        assert_eq!(attach[0], "exec");
+        assert_eq!(attach[1], "-it");
+        assert!(attach.contains(&"LANG=C.UTF-8".to_string()));
+        assert!(attach.contains(&"LC_ALL=C.UTF-8".to_string()));
+        assert!(attach.contains(&"abc123def456".to_string()));
+        assert!(attach.last().unwrap().contains("stty rows 42 cols 132"));
+        assert!(attach.last().unwrap().contains("window-size latest"));
+        assert!(attach
+            .last()
+            .unwrap()
+            .contains("exec tmux -u attach -t 'demo'"));
     }
 }
