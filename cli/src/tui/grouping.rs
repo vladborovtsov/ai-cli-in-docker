@@ -228,7 +228,7 @@ struct RecentGroupBucket<'a> {
 
 /// Projects `recents` into a flat list of collapsible group headers + recent projects.
 pub fn build_recent_rows<'a>(
-    recents: &'a [RecentProject],
+    recents: &[&'a RecentProject],
     store: &ProfileStore,
     active_profile: &str,
     profile_hooks_status: &HashMap<String, bool>,
@@ -236,13 +236,13 @@ pub fn build_recent_rows<'a>(
     collapsed_keys: &HashSet<String>,
 ) -> Vec<RecentRow<'a>> {
     if group_by == RecentGroupBy::Flat {
-        return recents.iter().map(RecentRow::Project).collect();
+        return recents.iter().copied().map(RecentRow::Project).collect();
     }
 
     let mut buckets: Vec<RecentGroupBucket<'a>> = Vec::new();
     let mut index_by_key: HashMap<String, usize> = HashMap::new();
 
-    for proj in recents {
+    for &proj in recents {
         let (key, title) = recent_group_key_and_title(proj, store, group_by);
         if let Some(&idx) = index_by_key.get(&key) {
             let b = &mut buckets[idx];
@@ -311,7 +311,7 @@ pub fn build_recent_rows<'a>(
 }
 
 pub fn all_recent_group_keys(
-    recents: &[RecentProject],
+    recents: &[&RecentProject],
     store: &ProfileStore,
     group_by: RecentGroupBy,
 ) -> Vec<String> {
@@ -320,7 +320,7 @@ pub fn all_recent_group_keys(
     }
     let mut keys = Vec::new();
     let mut seen = HashSet::new();
-    for proj in recents {
+    for &proj in recents {
         let (key, _) = recent_group_key_and_title(proj, store, group_by);
         if seen.insert(key.clone()) {
             keys.push(key);
@@ -570,8 +570,9 @@ mod tests {
         hooks.insert("work".to_string(), false);
 
         // Profile mode with active_profile = "default": default group pinned first despite lower last_used
+        let rec_refs: Vec<&RecentProject> = recents.iter().collect();
         let rows_prof = build_recent_rows(
-            &recents,
+            &rec_refs,
             &store,
             "default",
             &hooks,
@@ -597,7 +598,7 @@ mod tests {
 
         // ParentDir mode: ~/IdeaProjects (max_last_used=300, 2 items) before ~/Lab (200, 1 item)
         let rows_parent = build_recent_rows(
-            &recents,
+            &rec_refs,
             &store,
             "default",
             &hooks,

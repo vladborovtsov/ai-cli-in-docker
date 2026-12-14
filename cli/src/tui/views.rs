@@ -395,6 +395,29 @@ fn render_sessions_tab(frame: &mut Frame, app: &App, area: Rect) {
     let is_grouped = app.session_group_by != SessionGroupBy::Flat;
     let grouped_by_ws = app.session_group_by == SessionGroupBy::Workspace;
 
+    let (search_area, list_area) =
+        if app.session_search_active || !app.session_search_query.is_empty() {
+            let split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(3), Constraint::Min(4)])
+                .split(rows[0]);
+            (Some(split[0]), split[1])
+        } else {
+            (None, rows[0])
+        };
+
+    if let Some(s_area) = search_area {
+        render_search_bar(
+            frame,
+            s_area,
+            "Search Sessions (title, id, prompt, branch, workspace, profile, tool)",
+            &app.session_search_query,
+            app.session_search_active,
+            sessions.len(),
+            app.all_sessions.len(),
+        );
+    }
+
     let list_items: Vec<ListItem> = session_rows
         .iter()
         .map(|row| match row {
@@ -578,8 +601,21 @@ fn render_sessions_tab(frame: &mut Frame, app: &App, area: Rect) {
         other => other.label().to_string(),
     };
 
+    let scope_part = match &app.session_project_scope {
+        Some(sc) => {
+            let short = sc
+                .path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or(&sc.display_name);
+            format!("Project: {short} | ")
+        }
+        None => String::new(),
+    };
+
     let title = format!(
-        " Tracked AI Sessions [Group: {} | Filter: {} | Tool: {}] ({} shown / {} total) ",
+        " Tracked AI Sessions [{scope_part}Group: {} | Filter: {} | Tool: {}] ({} shown / {} total) ",
         app.session_group_by.label(),
         filter_label,
         SessionTool::filter_label(app.tool_filter),
@@ -588,11 +624,20 @@ fn render_sessions_tab(frame: &mut Frame, app: &App, area: Rect) {
     );
 
     let list = List::new(list_items)
-        .block(Block::default().borders(Borders::ALL).title(title))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(if app.session_project_scope.is_some() {
+                    Style::default().fg(Color::Yellow)
+                } else {
+                    Style::default()
+                })
+                .title(title),
+        )
         .highlight_style(Style::default().bg(Color::DarkGray))
         .highlight_symbol("▸ ");
 
-    frame.render_stateful_widget(list, rows[0], &mut list_state);
+    frame.render_stateful_widget(list, list_area, &mut list_state);
 
     // Bottom: Selected Session Inspector or Group Summary
     match session_rows.get(app.sessions_selected) {
@@ -843,10 +888,15 @@ fn render_sessions_tab(frame: &mut Frame, app: &App, area: Rect) {
         }
         None => {
             let empty_text = if !app.initial_load_done {
-                "Loading AI sessions and running Docker containers..."
+                "Loading AI sessions and running Docker containers...".to_string()
+            } else if !app.session_search_query.is_empty() || app.session_project_scope.is_some() {
+                "No AI sessions match the active project scope / search / filters.\n\
+                 Press Esc or 'p' to clear project scope, '/' to edit search, or 'f'/'t' to change filters."
+                    .to_string()
             } else {
                 "No AI sessions found matching these filters.\n\
                  Launch a tool from Tab 1, or press 'f' / 't' to cycle filters."
+                    .to_string()
             };
             let empty = Paragraph::new(empty_text)
                 .style(Style::default().fg(Color::DarkGray))
@@ -860,22 +910,93 @@ fn render_sessions_tab(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
+fn render_search_bar(
+    frame: &mut Frame,
+    area: Rect,
+    label: &str,
+    query: &str,
+    active: bool,
+    match_count: usize,
+    total_count: usize,
+) {
+    let cursor = if active { "_" } else { "" };
+    let mode_tag = if active {
+        "TYPING · ↑/↓: Select · Enter: Lock · Esc: Clear"
+    } else {
+        "LOCKED · /: Edit · Esc: Clear"
+    };
+    let line = Line::from(vec![
+        Span::styled(
+            "/ ",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{query}{cursor}"),
+            Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+        ),
+    ]);
+    let widget = Paragraph::new(line).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(if active {
+                Style::default().fg(Color::Yellow)
+            } else {
+                Style::default().fg(Color::Cyan)
+            })
+            .title(format!(
+                " {label} ({match_count}/{total_count}) [{mode_tag}] "
+            )),
+    );
+    frame.render_widget(widget, area);
+}
+
 fn render_workspaces_tab(frame: &mut Frame, app: &App, area: Rect) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
+        .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
         .split(area);
 
     let recents_focused = app.workspace_pane == WorkspacePane::Recents;
 
+    let filtered_recents = app.filtered_recents();
     let recent_rows = app.recent_rows();
     let recent_is_grouped = app.recent_group_by != RecentGroupBy::Flat;
     let recent_by_profile = app.recent_group_by == RecentGroupBy::Profile;
     let recent_by_parent = app.recent_group_by == RecentGroupBy::ParentDir;
 
+    let (search_area, recents_area) =
+        if app.recent_search_active || !app.recent_search_query.is_empty() {
+            let split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(3), Constraint::Min(4)])
+                .split(cols[0]);
+            (Some(split[0]), split[1])
+        } else {
+            (None, cols[0])
+        };
+
+    if let Some(s_area) = search_area {
+        render_search_bar(
+            frame,
+            s_area,
+            "Search Projects (path, profile, tool)",
+            &app.recent_search_query,
+            app.recent_search_active,
+            filtered_recents.len(),
+            app.recents.len(),
+        );
+    }
+
     let recent_items: Vec<ListItem> = if recent_rows.is_empty() {
+        let msg = if app.recents.is_empty() {
+            "  No recent projects recorded yet."
+        } else {
+            "  No recent projects match your search (press Esc to clear)."
+        };
         vec![ListItem::new(Span::styled(
-            "  No recent projects recorded yet.",
+            msg,
             Style::default().fg(Color::DarkGray),
         ))]
     } else {
@@ -952,9 +1073,26 @@ fn render_workspaces_tab(frame: &mut Frame, app: &App, area: Rect) {
                     } else {
                         format!(" [{}]", p.profile)
                     };
-                    ListItem::new(Line::from(format!(
+                    let (sess_total, sess_live) = app.project_session_counts(&p.path);
+                    let mut spans = vec![Span::raw(format!(
                         "{indent}{display}{profile_part}{tool}{ssh}{active}"
-                    )))
+                    ))];
+                    if sess_total > 0 {
+                        let sess_text = if sess_live > 0 {
+                            format!(" · {sess_total} sess · {sess_live} live")
+                        } else {
+                            format!(" · {sess_total} sess")
+                        };
+                        let sess_style = if sess_live > 0 {
+                            Style::default()
+                                .fg(Color::Green)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(Color::DarkGray)
+                        };
+                        spans.push(Span::styled(sess_text, sess_style));
+                    }
+                    ListItem::new(Line::from(spans))
                 }
             })
             .collect()
@@ -965,6 +1103,21 @@ fn render_workspaces_tab(frame: &mut Frame, app: &App, area: Rect) {
         recents_state.select(Some(app.recents_selected.min(recent_rows.len() - 1)));
     }
 
+    let recents_title = if filtered_recents.len() == app.recents.len() {
+        format!(
+            " Recent Projects ({}) [Group: {}] ",
+            app.recents.len(),
+            app.recent_group_by.label()
+        )
+    } else {
+        format!(
+            " Recent Projects ({} / {}) [Group: {}] ",
+            filtered_recents.len(),
+            app.recents.len(),
+            app.recent_group_by.label()
+        )
+    };
+
     let recents_list = List::new(recent_items)
         .block(
             Block::default()
@@ -974,11 +1127,7 @@ fn render_workspaces_tab(frame: &mut Frame, app: &App, area: Rect) {
                 } else {
                     Style::default().fg(Color::DarkGray)
                 })
-                .title(format!(
-                    " Recent Projects ({}) [Group: {}] ",
-                    app.recents.len(),
-                    app.recent_group_by.label()
-                )),
+                .title(recents_title),
         )
         .highlight_style(
             Style::default()
@@ -987,7 +1136,12 @@ fn render_workspaces_tab(frame: &mut Frame, app: &App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         )
         .highlight_symbol("> ");
-    frame.render_stateful_widget(recents_list, cols[0], &mut recents_state);
+    frame.render_stateful_widget(recents_list, recents_area, &mut recents_state);
+
+    let right_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
+        .split(cols[1]);
 
     let profile_items: Vec<ListItem> = app
         .profiles
@@ -1040,7 +1194,108 @@ fn render_workspaces_tab(frame: &mut Frame, app: &App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         )
         .highlight_symbol("> ");
-    frame.render_stateful_widget(profiles_list, cols[1], &mut profiles_state);
+    frame.render_stateful_widget(profiles_list, right_rows[0], &mut profiles_state);
+
+    render_project_sessions_preview(frame, app, right_rows[1], &recent_rows);
+}
+
+fn render_project_sessions_preview(
+    frame: &mut Frame,
+    app: &App,
+    area: Rect,
+    recent_rows: &[RecentRow<'_>],
+) {
+    match recent_rows.get(app.recents_selected) {
+        Some(RecentRow::Project(proj)) => {
+            let folder = proj
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("project");
+            let sessions = app.sessions_for_project(&proj.path);
+            let live_count = sessions.iter().filter(|s| s.is_live()).count();
+            let title = format!(
+                " Sessions: {folder} ({} total, {live_count} live) ",
+                sessions.len()
+            );
+
+            let max_preview = area.height.saturating_sub(4) as usize;
+            let mut lines: Vec<Line> = if sessions.is_empty() {
+                vec![Line::from(Span::styled(
+                    "No AI sessions recorded for this project yet.",
+                    Style::default().fg(Color::DarkGray),
+                ))]
+            } else {
+                sessions
+                    .iter()
+                    .take(max_preview.max(1))
+                    .map(|s| {
+                        let dot = if s.is_live() { "● " } else { "○ " };
+                        let dot_color = if s.is_live() {
+                            Color::Green
+                        } else {
+                            Color::DarkGray
+                        };
+                        let name = s.display_session_name();
+                        let age = format_relative_time(s.updated_at);
+                        let state = s.state.short_label();
+                        Line::from(vec![
+                            Span::styled(dot, Style::default().fg(dot_color)),
+                            Span::styled(
+                                format!("[{}] ", s.tool.badge()),
+                                Style::default()
+                                    .fg(Color::Cyan)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                format!("[{state}] "),
+                                Style::default().fg(if s.is_live() {
+                                    Color::Yellow
+                                } else {
+                                    Color::DarkGray
+                                }),
+                            ),
+                            Span::styled(name, Style::default().fg(Color::White)),
+                            Span::styled(format!(" · {age}"), Style::default().fg(Color::DarkGray)),
+                        ])
+                    })
+                    .collect()
+            };
+
+            if sessions.len() > max_preview.max(1) {
+                lines.push(Line::from(Span::styled(
+                    format!("... and {} more", sessions.len() - max_preview.max(1)),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "Press 's' to open & inspect in Tab 2",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )));
+
+            let panel = Paragraph::new(lines)
+                .block(Block::default().borders(Borders::ALL).title(title))
+                .wrap(Wrap { trim: true });
+            frame.render_widget(panel, area);
+        }
+        _ => {
+            let empty = Paragraph::new(
+                "Highlight a project on the left to preview its AI sessions.\n\
+                 Press 's' to open all sessions for that project in Tab 2, or '/' to search projects.",
+            )
+            .style(Style::default().fg(Color::DarkGray))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Project Sessions "),
+            )
+            .wrap(Wrap { trim: true });
+            frame.render_widget(empty, area);
+        }
+    }
 }
 
 fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
@@ -1049,10 +1304,22 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             "↑/↓: Move | Enter: Run | c: New/Recent | w: Folder | p: Profile | b: Build | o: Options | s: SSH | h: Hooks | Tab/1-4: Tabs | r: Refresh | q: Quit"
         }
         Tab::Sessions => {
-            "↑/↓: Select | Enter: Attach/Resume/Fold | w: Resume in Dir | g: Group | f: Filter | t: Tool | b: Build | o: Options | a: Attach | x: Stop | q: Quit"
+            if app.session_search_active {
+                "Type to filter | ↑/↓: Select | Backspace/Ctrl+U: Edit | Enter: Lock filter | Esc: Clear search"
+            } else if app.session_project_scope.is_some() || !app.session_search_query.is_empty() {
+                "↑/↓: Select | Enter: Attach/Resume | /: Search | p: Clear Project | g: Group | f: Filter | t: Tool | Esc: Clear | q: Quit"
+            } else {
+                "↑/↓: Select | Enter: Attach/Resume | /: Search | p: Project Scope | g: Group | f: Filter | t: Tool | w: Dir | a/x: Live | q: Quit"
+            }
         }
         Tab::Workspaces => {
-            "←/→/Space: Pane/Fold | ↑/↓: Move | Enter: Activate/Fold | g: Group | n: New Profile | H: Hooks | b: Build | o: Options | q: Quit"
+            if app.recent_search_active {
+                "Type to filter projects | ↑/↓: Select | Backspace/Ctrl+U: Edit | Enter: Lock filter | Esc: Clear search"
+            } else if !app.recent_search_query.is_empty() {
+                "←/→/Space: Pane/Fold | ↑/↓: Move | s: Sessions | /: Search | Enter: Activate | Esc: Clear | q: Quit"
+            } else {
+                "←/→/Space: Pane/Fold | ↑/↓: Move | Enter: Activate | s: Sessions | /: Search | g: Group | n: New Profile | H: Hooks | q: Quit"
+            }
         }
         Tab::Terminal => {
             "Tab/1-3: Manager Tabs | b: Build | o: Options | q: Quit"

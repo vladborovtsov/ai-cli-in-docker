@@ -118,6 +118,13 @@ pub enum WorkspacePane {
     Profiles,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectScope {
+    pub path: Option<PathBuf>,
+    pub workspace_name: String,
+    pub display_name: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum LaunchAction {
     Launch(Tool),
@@ -350,6 +357,11 @@ pub struct App {
     pub workspace_pane: WorkspacePane,
     pub session_filter: SessionFilter,
     pub tool_filter: Option<SessionTool>,
+    pub session_project_scope: Option<ProjectScope>,
+    pub session_search_query: String,
+    pub session_search_active: bool,
+    pub recent_search_query: String,
+    pub recent_search_active: bool,
     pub session_group_by: SessionGroupBy,
     pub recent_group_by: RecentGroupBy,
     pub collapsed_session_groups: HashMap<SessionGroupBy, HashSet<String>>,
@@ -410,6 +422,11 @@ impl App {
             workspace_pane: WorkspacePane::Recents,
             session_filter: SessionFilter::All,
             tool_filter: None,
+            session_project_scope: None,
+            session_search_query: String::new(),
+            session_search_active: false,
+            recent_search_query: String::new(),
+            recent_search_active: false,
             session_group_by: SessionGroupBy::Workspace,
             recent_group_by: RecentGroupBy::Profile,
             collapsed_session_groups: HashMap::new(),
@@ -514,11 +531,111 @@ impl App {
         self.clamp_selections();
     }
 
+    pub fn session_matches_project_path(&self, sess: &AiSession, target_path: &std::path::Path) -> bool {
+        let resolved_target = resolve_path(target_path);
+        if let Some(ws) = &sess.host_workspace {
+            return resolve_path(ws) == resolved_target;
+        }
+        let target_ws_name = self.store.unique_workspace_name(&resolved_target);
+        !sess.workspace_name.is_empty() && sess.workspace_name == target_ws_name
+    }
+
+    pub fn session_matches_scope(&self, sess: &AiSession, scope: &ProjectScope) -> bool {
+        if let Some(target_path) = &scope.path {
+            return self.session_matches_project_path(sess, target_path);
+        }
+        (!scope.workspace_name.is_empty() && sess.workspace_name == scope.workspace_name)
+            || sess.display_workspace_full(&self.store) == scope.display_name
+    }
+
+    pub fn sessions_for_project(&self, project_path: &std::path::Path) -> Vec<&AiSession> {
+        self.all_sessions
+            .iter()
+            .filter(|s| self.session_matches_project_path(s, project_path))
+            .collect()
+    }
+
+    pub fn project_session_counts(&self, project_path: &std::path::Path) -> (usize, usize) {
+        let mut total = 0usize;
+        let mut live = 0usize;
+        for s in &self.all_sessions {
+            if self.session_matches_project_path(s, project_path) {
+                total += 1;
+                if s.is_live() {
+                    live += 1;
+                }
+            }
+        }
+        (total, live)
+    }
+
+    fn session_matches_search(&self, s: &AiSession, query: &str) -> bool {
+        let terms: Vec<String> = query
+            .split_whitespace()
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+        if terms.is_empty() {
+            return true;
+        }
+        let haystack = [
+            s.session_id.as_str(),
+            s.custom_title.as_deref().unwrap_or(""),
+            s.slug.as_deref().unwrap_or(""),
+            s.summary.as_deref().unwrap_or(""),
+            s.first_prompt.as_deref().unwrap_or(""),
+            s.last_prompt.as_deref().unwrap_or(""),
+            s.profile.as_str(),
+            s.git_branch.as_deref().unwrap_or(""),
+            s.workspace_name.as_str(),
+            &s.display_workspace_full(&self.store),
+            s.tool.badge(),
+            s.tool.display_name(),
+            s.live_container
+                .as_ref()
+                .map(|c| c.name.as_str())
+                .unwrap_or(""),
+        ]
+        .join("\n")
+        .to_ascii_lowercase();
+        terms.iter().all(|term| haystack.contains(term))
+    }
+
+    fn recent_matches_search(&self, p: &RecentProject, query: &str) -> bool {
+        let terms: Vec<String> = query
+            .split_whitespace()
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+        if terms.is_empty() {
+            return true;
+        }
+        let display = self.store.format_display_path(&p.path);
+        let raw_path = p.path.to_string_lossy();
+        let haystack = format!(
+            "{display}\n{raw_path}\n{}\n{}",
+            p.profile,
+            p.last_tool.as_deref().unwrap_or("")
+        )
+        .to_ascii_lowercase();
+        terms.iter().all(|term| haystack.contains(term))
+    }
+
+    pub fn filtered_recents(&self) -> Vec<&RecentProject> {
+        self.recents
+            .iter()
+            .filter(|p| self.recent_matches_search(p, &self.recent_search_query))
+            .collect()
+    }
+
     pub fn filtered_sessions(&self) -> Vec<&AiSession> {
         let active_ws_name = self.store.unique_workspace_name(&self.active_workspace);
         self.all_sessions
             .iter()
             .filter(|s| {
+                if let Some(scope) = &self.session_project_scope {
+                    if !self.session_matches_scope(s, scope) {
+                        return false;
+                    }
+                }
                 if let Some(tf) = self.tool_filter {
                     if s.tool != tf {
                         return false;
@@ -533,6 +650,7 @@ impl App {
                     }
                 }
             })
+            .filter(|s| self.session_matches_search(s, &self.session_search_query))
             .collect()
     }
 
@@ -547,13 +665,14 @@ impl App {
     }
 
     pub fn recent_rows(&self) -> Vec<RecentRow<'_>> {
+        let filtered = self.filtered_recents();
         let empty = HashSet::new();
         let collapsed = self
             .collapsed_recent_groups
             .get(&self.recent_group_by)
             .unwrap_or(&empty);
         build_recent_rows(
-            &self.recents,
+            &filtered,
             &self.store,
             &self.active_profile,
             &self.profile_hooks_status,
@@ -967,9 +1086,39 @@ impl App {
             return None;
         }
 
+        // Handle inline '/' search typing on Tab 2 / Tab 3 before global navigation shortcuts
+        if self.is_search_input_active() {
+            return self.handle_active_search_key(key);
+        }
+
         // Global navigation keys
         match key.code {
-            KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => {
+            KeyCode::Esc => {
+                if self.tab == Tab::Sessions {
+                    if !self.session_search_query.is_empty() {
+                        self.session_search_query.clear();
+                        self.sessions_selected = 0;
+                        self.clamp_selections();
+                        self.status_message = Some("Cleared session search.".into());
+                        return None;
+                    }
+                    if self.session_project_scope.take().is_some() {
+                        self.sessions_selected = 0;
+                        self.clamp_selections();
+                        self.status_message = Some("Cleared project scope filter.".into());
+                        return None;
+                    }
+                } else if self.tab == Tab::Workspaces && !self.recent_search_query.is_empty() {
+                    self.recent_search_query.clear();
+                    self.recents_selected = 0;
+                    self.clamp_selections();
+                    self.status_message = Some("Cleared project search.".into());
+                    return None;
+                }
+                self.request_quit();
+                return None;
+            }
+            KeyCode::Char('q') | KeyCode::Char('Q') => {
                 self.request_quit();
                 return None;
             }
@@ -1027,7 +1176,147 @@ impl App {
         if self.tab != Tab::Terminal {
             self.prev_manager_tab = self.tab;
         }
+        self.session_search_active = false;
+        self.recent_search_active = false;
         self.tab = next;
+    }
+
+    pub fn is_search_input_active(&self) -> bool {
+        (self.tab == Tab::Sessions && self.session_search_active)
+            || (self.tab == Tab::Workspaces && self.recent_search_active)
+    }
+
+    fn handle_active_search_key(&mut self, key: KeyEvent) -> Option<UiEffect> {
+        let is_sessions = self.tab == Tab::Sessions;
+        match key.code {
+            KeyCode::Esc => {
+                if is_sessions {
+                    self.session_search_active = false;
+                    self.session_search_query.clear();
+                    self.sessions_selected = 0;
+                    self.status_message = Some("Cleared session search.".into());
+                } else {
+                    self.recent_search_active = false;
+                    self.recent_search_query.clear();
+                    self.recents_selected = 0;
+                    self.status_message = Some("Cleared project search.".into());
+                }
+                self.clamp_selections();
+            }
+            KeyCode::Enter => {
+                if is_sessions {
+                    self.session_search_active = false;
+                    self.status_message = if self.session_search_query.is_empty() {
+                        None
+                    } else {
+                        Some(format!(
+                            "Locked session filter '{}' (Esc to clear).",
+                            self.session_search_query
+                        ))
+                    };
+                } else {
+                    self.recent_search_active = false;
+                    self.status_message = if self.recent_search_query.is_empty() {
+                        None
+                    } else {
+                        Some(format!(
+                            "Locked project filter '{}' (Esc to clear).",
+                            self.recent_search_query
+                        ))
+                    };
+                }
+            }
+            KeyCode::Up => {
+                if is_sessions {
+                    let len = self.session_rows().len();
+                    if len > 0 {
+                        self.sessions_selected = if self.sessions_selected == 0 {
+                            len - 1
+                        } else {
+                            self.sessions_selected - 1
+                        };
+                    }
+                } else {
+                    let len = self.recent_rows().len();
+                    if len > 0 {
+                        self.recents_selected = if self.recents_selected == 0 {
+                            len - 1
+                        } else {
+                            self.recents_selected - 1
+                        };
+                    }
+                }
+            }
+            KeyCode::Down => {
+                if is_sessions {
+                    let len = self.session_rows().len();
+                    if len > 0 {
+                        self.sessions_selected = (self.sessions_selected + 1) % len;
+                    }
+                } else {
+                    let len = self.recent_rows().len();
+                    if len > 0 {
+                        self.recents_selected = (self.recents_selected + 1) % len;
+                    }
+                }
+            }
+            KeyCode::Backspace => {
+                if is_sessions {
+                    self.session_search_query.pop();
+                    self.sessions_selected = 0;
+                } else {
+                    self.recent_search_query.pop();
+                    self.recents_selected = 0;
+                }
+                self.clamp_selections();
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if is_sessions {
+                    self.session_search_query.clear();
+                    self.sessions_selected = 0;
+                } else {
+                    self.recent_search_query.clear();
+                    self.recents_selected = 0;
+                }
+                self.clamp_selections();
+            }
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                if is_sessions {
+                    self.session_search_query.push(c);
+                    self.sessions_selected = 0;
+                } else {
+                    self.recent_search_query.push(c);
+                    self.recents_selected = 0;
+                }
+                self.clamp_selections();
+            }
+            _ => {}
+        }
+        None
+    }
+
+    pub fn scope_sessions_to_project(&mut self, scope: ProjectScope, clear_search: bool) {
+        if clear_search {
+            self.session_search_query.clear();
+            self.session_search_active = false;
+        }
+        if self.session_filter == SessionFilter::ActiveWorkspace {
+            self.session_filter = SessionFilter::All;
+        }
+        if let Some(set) = self.collapsed_session_groups.get_mut(&self.session_group_by) {
+            set.remove(&scope.display_name);
+        }
+        let msg = format!(
+            "Scoped sessions to project '{}' ('p' or Esc to clear).",
+            scope.display_name
+        );
+        self.session_project_scope = Some(scope);
+        self.sessions_selected = 0;
+        self.clamp_selections();
+        self.status_message = Some(msg);
     }
 
     fn clamp_terminal_indices(&mut self) {
@@ -1648,6 +1937,58 @@ impl App {
                 if let Some(key) = header_key {
                     self.toggle_session_group_collapse(&key, Some(false));
                     self.clamp_selections();
+                }
+            }
+            KeyCode::Char('/') => {
+                self.session_search_active = true;
+                self.status_message = Some(
+                    "Search sessions: type to filter, ↑/↓ navigate, Enter lock, Esc clear.".into(),
+                );
+            }
+            KeyCode::Char('p') => {
+                if self.session_project_scope.take().is_some() {
+                    self.sessions_selected = 0;
+                    self.clamp_selections();
+                    self.status_message = Some("Cleared project scope filter.".into());
+                } else {
+                    let scope = {
+                        let rows = self.session_rows();
+                        match rows.get(self.sessions_selected) {
+                            Some(SessionRow::Session(s)) => Some(ProjectScope {
+                                path: s.host_workspace.as_deref().map(resolve_path),
+                                workspace_name: s.workspace_name.clone(),
+                                display_name: s.display_workspace_full(&self.store),
+                            }),
+                            Some(SessionRow::GroupHeader { key, title, .. })
+                                if self.session_group_by == SessionGroupBy::Workspace =>
+                            {
+                                let filtered = self.filtered_sessions();
+                                filtered
+                                    .into_iter()
+                                    .find(|s| s.display_workspace_full(&self.store) == *key)
+                                    .map(|s| ProjectScope {
+                                        path: s.host_workspace.as_deref().map(resolve_path),
+                                        workspace_name: s.workspace_name.clone(),
+                                        display_name: s.display_workspace_full(&self.store),
+                                    })
+                                    .or_else(|| {
+                                        Some(ProjectScope {
+                                            path: None,
+                                            workspace_name: String::new(),
+                                            display_name: title.clone(),
+                                        })
+                                    })
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let Some(sc) = scope {
+                        self.scope_sessions_to_project(sc, false);
+                    } else {
+                        self.status_message = Some(
+                            "Select a session or workspace group to scope by project.".into(),
+                        );
+                    }
                 }
             }
             KeyCode::Char('f') => {
@@ -3272,14 +3613,46 @@ impl App {
                     self.recent_group_by.label()
                 ));
             }
+            KeyCode::Char('/') => {
+                self.workspace_pane = WorkspacePane::Recents;
+                self.recent_search_active = true;
+                self.status_message = Some(
+                    "Search projects: type to filter, ↑/↓ navigate, Enter lock, Esc clear.".into(),
+                );
+            }
+            KeyCode::Char('s') => {
+                let selected_proj = {
+                    let rows = self.recent_rows();
+                    match rows.get(self.recents_selected) {
+                        Some(RecentRow::Project(p)) => Some((*p).clone()),
+                        _ => None,
+                    }
+                };
+                if let Some(proj) = selected_proj {
+                    let resolved = resolve_path(&proj.path);
+                    let scope = ProjectScope {
+                        workspace_name: self.store.unique_workspace_name(&resolved),
+                        display_name: self.store.format_display_path(&resolved),
+                        path: Some(resolved),
+                    };
+                    self.scope_sessions_to_project(scope, true);
+                    self.switch_tab(Tab::Sessions);
+                } else {
+                    self.status_message = Some(
+                        "Highlight a recent project on the left, then press 's' to view its sessions."
+                            .into(),
+                    );
+                }
+            }
             KeyCode::Char('z') if self.workspace_pane == WorkspacePane::Recents => {
                 if self.recent_group_by == RecentGroupBy::Flat {
                     self.status_message =
                         Some("Currently in Flat view — press 'g' to group recent projects.".into());
                     return None;
                 }
+                let filtered = self.filtered_recents();
                 let all_keys =
-                    all_recent_group_keys(&self.recents, &self.store, self.recent_group_by);
+                    all_recent_group_keys(&filtered, &self.store, self.recent_group_by);
                 if all_keys.is_empty() {
                     return None;
                 }
@@ -4922,5 +5295,150 @@ mod tests {
         assert!(app.lifecycle_modal.is_none());
         assert_eq!(app.terminals.len(), 1);
         assert!(!store.should_mount_ssh_agent(&ws));
+    }
+
+    #[test]
+    fn tab3_s_opens_project_scoped_sessions_and_p_or_esc_clears_scope() {
+        let tmp = TempDir::new().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let proj_a = home.join("alpha-api");
+        let proj_b = home.join("beta-web");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+
+        let store = ProfileStore::with_home(home);
+        store.update_recents("default", &proj_a).unwrap();
+        store.update_recents("default", &proj_b).unwrap();
+
+        let mut app = App::new(store.clone(), proj_b.clone(), Tab::Workspaces);
+        app.recent_group_by = RecentGroupBy::Flat;
+
+        let mut s_a1 = dummy_session(SessionTool::Claude, "sess-a1");
+        s_a1.host_workspace = Some(proj_a.clone());
+        s_a1.workspace_name = store.unique_workspace_name(&proj_a);
+        s_a1.host_workspace_exists = true;
+
+        let mut s_b1 = dummy_session(SessionTool::Codex, "sess-b1");
+        s_b1.host_workspace = Some(proj_b.clone());
+        s_b1.workspace_name = store.unique_workspace_name(&proj_b);
+        s_b1.host_workspace_exists = true;
+
+        app.apply_snapshot(Vec::new(), vec![s_a1, s_b1], None);
+        assert_eq!(app.project_session_counts(&proj_a), (1, 0));
+        assert_eq!(app.project_session_counts(&proj_b), (1, 0));
+
+        // Select proj_a in Tab 3 recent projects list and press 's'
+        let a_idx = app
+            .recent_rows()
+            .iter()
+            .position(|r| matches!(r, RecentRow::Project(p) if p.path == proj_a))
+            .unwrap();
+        app.recents_selected = a_idx;
+        app.session_filter = SessionFilter::ActiveWorkspace;
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+
+        assert_eq!(app.tab, Tab::Sessions);
+        assert_eq!(app.session_filter, SessionFilter::All);
+        assert_eq!(
+            app.session_project_scope
+                .as_ref()
+                .and_then(|s| s.path.as_ref()),
+            Some(&proj_a)
+        );
+        let filtered = app.filtered_sessions();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].session_id, "sess-a1");
+
+        // Pressing 'p' clears the project scope
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        assert!(app.session_project_scope.is_none());
+        assert_eq!(app.filtered_sessions().len(), 2);
+
+        // Selecting a session row and pressing 'p' scopes to that session's project; Esc clears without quitting
+        let b_row = app
+            .session_rows()
+            .iter()
+            .position(|r| matches!(r, SessionRow::Session(s) if s.session_id == "sess-b1"))
+            .unwrap();
+        app.sessions_selected = b_row;
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        assert_eq!(
+            app.session_project_scope
+                .as_ref()
+                .and_then(|s| s.path.as_ref()),
+            Some(&proj_b)
+        );
+        assert_eq!(app.filtered_sessions().len(), 1);
+
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.session_project_scope.is_none());
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn inline_search_filters_sessions_and_recents_cleanly_without_quitting() {
+        let tmp = TempDir::new().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let proj_a = home.join("quantum-core");
+        let proj_b = home.join("billing-svc");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+
+        let store = ProfileStore::with_home(home);
+        store.set_active_profile("default", Some(&proj_a)).unwrap();
+        store.set_active_profile("work", Some(&proj_b)).unwrap();
+
+        let mut app = App::new(store.clone(), proj_a.clone(), Tab::Workspaces);
+        app.recent_group_by = RecentGroupBy::Flat;
+
+        let mut s1 = dummy_session(SessionTool::Claude, "sess-q1");
+        s1.custom_title = Some("Fix Auth Timeout".into());
+        s1.host_workspace = Some(proj_a.clone());
+        s1.workspace_name = store.unique_workspace_name(&proj_a);
+
+        let mut s2 = dummy_session(SessionTool::Codex, "sess-b2");
+        s2.first_prompt = Some("Upgrade Stripe SDK".into());
+        s2.host_workspace = Some(proj_b.clone());
+        s2.workspace_name = store.unique_workspace_name(&proj_b);
+
+        app.apply_snapshot(Vec::new(), vec![s1, s2], None);
+
+        // Search in Tab 3 including 'q' (must type, NOT quit!)
+        app.workspace_pane = WorkspacePane::Profiles;
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        assert_eq!(app.workspace_pane, WorkspacePane::Recents);
+        assert!(app.recent_search_active);
+        for c in ['q', 'u', 'a', 'n', 't'] {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert!(!app.should_quit);
+        assert_eq!(app.filtered_recents().len(), 1);
+        assert_eq!(app.filtered_recents()[0].path, proj_a);
+
+        // Enter locks filter, Esc clears without quitting
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.recent_search_active);
+        assert_eq!(app.recent_search_query, "quant");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.recent_search_query.is_empty());
+        assert!(!app.should_quit);
+        assert_eq!(app.filtered_recents().len(), 2);
+
+        // Search in Tab 2 across multi-word tokens ('stripe' + 'codex')
+        app.switch_tab(Tab::Sessions);
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        assert!(app.session_search_active);
+        for c in "stripe codex".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert_eq!(app.filtered_sessions().len(), 1);
+        assert_eq!(app.filtered_sessions()[0].session_id, "sess-b2");
+
+        // Esc while typing clears query & exits search mode without quitting
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.session_search_active);
+        assert!(app.session_search_query.is_empty());
+        assert!(!app.should_quit);
+        assert_eq!(app.filtered_sessions().len(), 2);
     }
 }
