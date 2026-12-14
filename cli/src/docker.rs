@@ -630,6 +630,8 @@ pub fn build_attach_pty_args(
         "for i in $(seq 1 50); do tmux ls >/dev/null 2>&1 && break; sleep 0.1; done; \
          stty rows {rows} cols {cols} 2>/dev/null || true; \
          tmux set-option -g window-size latest >/dev/null 2>&1 || true; \
+         tmux set-option -g mouse on >/dev/null 2>&1 || true; \
+         tmux set-option -g history-limit 50000 >/dev/null 2>&1 || true; \
          if tmux ls >/dev/null 2>&1; then {attach_cmd}; else exec /bin/bash -l; fi"
     );
     vec![
@@ -1011,6 +1013,8 @@ mod tests {
         assert!(attach.contains(&"abc123def456".to_string()));
         assert!(attach.last().unwrap().contains("stty rows 42 cols 132"));
         assert!(attach.last().unwrap().contains("window-size latest"));
+        assert!(attach.last().unwrap().contains("mouse on"));
+        assert!(attach.last().unwrap().contains("history-limit 50000"));
         assert!(attach
             .last()
             .unwrap()

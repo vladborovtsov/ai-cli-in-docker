@@ -1021,14 +1021,18 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             "Tab/1-3: Manager Tabs | b: Build | q: Quit"
         }
     };
-    let help = if !app.terminals.is_empty() && app.tab != Tab::Terminal {
-        format!(
-            "{base_help} | Ctrl+\\/F12: Terminal ({}) | Ctrl+]: Tabs",
-            app.terminals.len()
-        )
+    let mouse_hint = if app.mouse_capture_enabled {
+        "F9/Ctrl+_: Select"
     } else {
-        base_help.to_string()
+        "[SEL MODE] F9/Ctrl+_: Mouse"
     };
+    let mut help = format!("{base_help} | {mouse_hint}");
+    if !app.terminals.is_empty() && app.tab != Tab::Terminal {
+        help.push_str(&format!(
+            " | Ctrl+\\/F12: Terminal ({}) | Ctrl+]: Tabs",
+            app.terminals.len()
+        ));
+    }
 
     let bg_build_span: Option<Span<'static>> = app
         .active_build
@@ -1277,6 +1281,27 @@ fn render_embedded_terminal_workspace(frame: &mut Frame, app: &App, modal_open: 
     }
 
     if let Some(term) = app.terminals.get(active_idx) {
+        let sb = term.scrollback_offset();
+        if sb > 0 {
+            top_spans.push(Span::raw(" "));
+            top_spans.push(Span::styled(
+                format!(" [SCROLL +{sb}] "),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        if !app.mouse_capture_enabled {
+            top_spans.push(Span::raw(" "));
+            top_spans.push(Span::styled(
+                " [SEL MODE] ",
+                Style::default()
+                    .fg(Color::White)
+                    .bg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
         top_spans.push(Span::styled(
             format!("   {} ({})", term.workspace_display, term.profile),
             Style::default().fg(Color::DarkGray),
@@ -1319,7 +1344,7 @@ fn render_embedded_terminal_workspace(frame: &mut Frame, app: &App, modal_open: 
             ),
         ])
     } else {
-        Line::from(vec![
+        let mut spans = vec![
             Span::styled(
                 " F12 / Ctrl+\\: Manager Tabs ",
                 Style::default()
@@ -1328,10 +1353,29 @@ fn render_embedded_terminal_workspace(frame: &mut Frame, app: &App, modal_open: 
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                " | Ctrl+]: Switcher | Ctrl+6/F11: Next Tab | Ctrl+Alt+W: Close | Ctrl+B d: Detach",
+                " | Ctrl+]: Switcher | Ctrl+6/F11: Next | Ctrl+Alt+W: Close | ",
                 Style::default().fg(Color::DarkGray),
             ),
-        ])
+        ];
+        if app.mouse_capture_enabled {
+            spans.push(Span::styled(
+                "F9/Ctrl+_: Select",
+                Style::default().fg(Color::DarkGray),
+            ));
+        } else {
+            spans.push(Span::styled(
+                " [SEL MODE] F9/Ctrl+_: Mouse ",
+                Style::default()
+                    .fg(Color::White)
+                    .bg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        spans.push(Span::styled(
+            " | Ctrl+B d: Detach",
+            Style::default().fg(Color::DarkGray),
+        ));
+        Line::from(spans)
     };
     frame.render_widget(
         Paragraph::new(bottom_line).style(Style::default().bg(Color::Black)),
@@ -1395,7 +1439,7 @@ fn render_vt100_terminal(
         }
     }
 
-    if show_cursor && !screen.hide_cursor() && !term.is_exited() {
+    if show_cursor && screen.scrollback() == 0 && !screen.hide_cursor() && !term.is_exited() {
         let (cr, cc) = screen.cursor_position();
         if cr < area.height && cc < area.width {
             frame.set_cursor_position((area.x + cc, area.y + cr));

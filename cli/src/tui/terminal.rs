@@ -1,6 +1,8 @@
 use crate::docker::build_attach_pty_args;
 use anyhow::{Context, Result};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,6 +11,8 @@ use std::thread::{self, JoinHandle};
 
 pub const DEFAULT_PTY_ROWS: u16 = 30;
 pub const DEFAULT_PTY_COLS: u16 = 100;
+pub const DEFAULT_PTY_SCROLLBACK_LEN: usize = 10_000;
+const LOCAL_WHEEL_SCROLL_LINES: isize = 3;
 
 /// An interactive embedded PTY session attached to a running Docker container (`docker exec -it ... tmux attach`).
 /// Dropping `EmbeddedTerminal` closes only the host-side `docker exec` client, leaving the detached
@@ -100,7 +104,11 @@ impl EmbeddedTerminal {
             .take_writer()
             .context("Failed to open PTY writer")?;
 
-        let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 1000)));
+        let parser = Arc::new(Mutex::new(vt100::Parser::new(
+            rows,
+            cols,
+            DEFAULT_PTY_SCROLLBACK_LEN,
+        )));
         let parser_bg = Arc::clone(&parser);
         let exited = Arc::new(AtomicBool::new(false));
         let exited_bg = Arc::clone(&exited);
@@ -169,14 +177,96 @@ impl EmbeddedTerminal {
             .unwrap_or(false)
     }
 
+    pub fn mouse_protocol(&self) -> (vt100::MouseProtocolMode, vt100::MouseProtocolEncoding) {
+        self.parser
+            .lock()
+            .map(|p| {
+                let screen = p.screen();
+                (screen.mouse_protocol_mode(), screen.mouse_protocol_encoding())
+            })
+            .unwrap_or((
+                vt100::MouseProtocolMode::None,
+                vt100::MouseProtocolEncoding::Default,
+            ))
+    }
+
+    pub fn scrollback_offset(&self) -> usize {
+        self.parser
+            .lock()
+            .map(|p| p.screen().scrollback())
+            .unwrap_or(0)
+    }
+
+    pub fn scroll_scrollback(&mut self, delta_lines: isize) {
+        if let Ok(mut p) = self.parser.lock() {
+            let current = p.screen().scrollback();
+            let next = if delta_lines >= 0 {
+                current.saturating_add(delta_lines as usize)
+            } else {
+                current.saturating_sub(delta_lines.unsigned_abs())
+            };
+            p.set_scrollback(next);
+        }
+    }
+
+    pub fn reset_scrollback(&mut self) {
+        if let Ok(mut p) = self.parser.lock() {
+            if p.screen().scrollback() != 0 {
+                p.set_scrollback(0);
+            }
+        }
+    }
+
     pub fn send_key(&mut self, key: KeyEvent) {
         if self.is_exited() {
             return;
         }
+        self.reset_scrollback();
         let app_cursor = self.application_cursor();
         if let Some(bytes) = key_event_to_bytes(key, app_cursor) {
             let _ = self.writer.write_all(&bytes);
             let _ = self.writer.flush();
+        }
+    }
+
+    /// Routes a host mouse event into the embedded PTY viewport.
+    /// When the child (`tmux` / Claude / `htop`) has mouse tracking active, encodes and forwards
+    /// the event with viewport-relative coordinates; otherwise scrolls the local `vt100` buffer.
+    pub fn handle_mouse(
+        &mut self,
+        mouse: MouseEvent,
+        viewport_x: u16,
+        viewport_y: u16,
+        viewport_w: u16,
+        viewport_h: u16,
+    ) {
+        if mouse.column < viewport_x
+            || mouse.row < viewport_y
+            || mouse.column >= viewport_x.saturating_add(viewport_w)
+            || mouse.row >= viewport_y.saturating_add(viewport_h)
+        {
+            return;
+        }
+
+        let col = mouse.column - viewport_x;
+        let row = mouse.row - viewport_y;
+        let (mode, encoding) = self.mouse_protocol();
+
+        if mode != vt100::MouseProtocolMode::None {
+            if self.is_exited() {
+                return;
+            }
+            if let Some(bytes) = mouse_event_to_bytes(mouse, col, row, mode, encoding) {
+                let _ = self.writer.write_all(&bytes);
+                let _ = self.writer.flush();
+            }
+            return;
+        }
+
+        match mouse.kind {
+            MouseEventKind::ScrollUp => self.scroll_scrollback(LOCAL_WHEEL_SCROLL_LINES),
+            MouseEventKind::ScrollDown => self.scroll_scrollback(-LOCAL_WHEEL_SCROLL_LINES),
+            _ => {}
         }
     }
 
@@ -205,6 +295,100 @@ impl Drop for EmbeddedTerminal {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+    }
+}
+
+fn mouse_button_code(button: MouseButton) -> u8 {
+    match button {
+        MouseButton::Left => 0,
+        MouseButton::Middle => 1,
+        MouseButton::Right => 2,
+    }
+}
+
+/// Encodes a viewport-relative `MouseEvent` (`0`-based `col`, `row`) into XTerm/SGR mouse bytes
+/// matching the active `vt100::MouseProtocolMode` and `MouseProtocolEncoding`.
+pub fn mouse_event_to_bytes(
+    mouse: MouseEvent,
+    col: u16,
+    row: u16,
+    mode: vt100::MouseProtocolMode,
+    encoding: vt100::MouseProtocolEncoding,
+) -> Option<Vec<u8>> {
+    use vt100::{MouseProtocolEncoding, MouseProtocolMode};
+
+    if mode == MouseProtocolMode::None {
+        return None;
+    }
+
+    let mut mod_bits: u8 = 0;
+    if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+        mod_bits |= 4;
+    }
+    if mouse.modifiers.contains(KeyModifiers::ALT) {
+        mod_bits |= 8;
+    }
+    if mouse.modifiers.contains(KeyModifiers::CONTROL) {
+        mod_bits |= 16;
+    }
+
+    let (cb, is_release): (u8, bool) = match mouse.kind {
+        MouseEventKind::Down(b) => (mouse_button_code(b) | mod_bits, false),
+        MouseEventKind::Up(b) => {
+            if mode == MouseProtocolMode::Press {
+                return None;
+            }
+            let code = if encoding == MouseProtocolEncoding::Sgr {
+                mouse_button_code(b)
+            } else {
+                3
+            };
+            (code | mod_bits, true)
+        }
+        MouseEventKind::Drag(b) => {
+            if !matches!(
+                mode,
+                MouseProtocolMode::ButtonMotion | MouseProtocolMode::AnyMotion
+            ) {
+                return None;
+            }
+            (mouse_button_code(b) | 32 | mod_bits, false)
+        }
+        MouseEventKind::Moved => {
+            if mode != MouseProtocolMode::AnyMotion {
+                return None;
+            }
+            (35 | mod_bits, false)
+        }
+        MouseEventKind::ScrollUp => (64 | mod_bits, false),
+        MouseEventKind::ScrollDown => (65 | mod_bits, false),
+        MouseEventKind::ScrollLeft => (66 | mod_bits, false),
+        MouseEventKind::ScrollRight => (67 | mod_bits, false),
+    };
+
+    let x = col.saturating_add(1);
+    let y = row.saturating_add(1);
+
+    match encoding {
+        MouseProtocolEncoding::Sgr => {
+            let suffix = if is_release { 'm' } else { 'M' };
+            Some(format!("\x1b[<{cb};{x};{y}{suffix}").into_bytes())
+        }
+        MouseProtocolEncoding::Default => {
+            if x > 223 || y > 223 {
+                return None;
+            }
+            Some(vec![0x1b, b'[', b'M', cb + 32, x as u8 + 32, y as u8 + 32])
+        }
+        MouseProtocolEncoding::Utf8 => {
+            let mut out = vec![0x1b, b'[', b'M'];
+            let mut buf = [0u8; 4];
+            for val in [cb as u32 + 32, x as u32 + 32, y as u32 + 32] {
+                let ch = char::from_u32(val)?;
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+            Some(out)
         }
     }
 }
@@ -600,5 +784,155 @@ mod tests {
             key_event_to_bytes(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE), false),
             Some(b"\x1b[15~".to_vec())
         );
+    }
+
+    #[test]
+    fn mouse_event_to_bytes_encodes_sgr_utf8_default_and_respects_mode() {
+        use vt100::{MouseProtocolEncoding, MouseProtocolMode};
+
+        let wheel_up = MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 9,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(
+            mouse_event_to_bytes(wheel_up, 9, 4, MouseProtocolMode::None, MouseProtocolEncoding::Sgr),
+            None
+        );
+        assert_eq!(
+            mouse_event_to_bytes(
+                wheel_up,
+                9,
+                4,
+                MouseProtocolMode::ButtonMotion,
+                MouseProtocolEncoding::Sgr
+            ),
+            Some(b"\x1b[<64;10;5M".to_vec())
+        );
+
+        let release = MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(
+            mouse_event_to_bytes(release, 0, 0, MouseProtocolMode::Press, MouseProtocolEncoding::Sgr),
+            None
+        );
+        assert_eq!(
+            mouse_event_to_bytes(
+                release,
+                0,
+                0,
+                MouseProtocolMode::PressRelease,
+                MouseProtocolEncoding::Sgr
+            ),
+            Some(b"\x1b[<0;1;1m".to_vec())
+        );
+        assert_eq!(
+            mouse_event_to_bytes(
+                release,
+                0,
+                0,
+                MouseProtocolMode::PressRelease,
+                MouseProtocolEncoding::Default
+            ),
+            Some(vec![0x1b, b'[', b'M', 35, 33, 33])
+        );
+        assert_eq!(
+            mouse_event_to_bytes(
+                wheel_up,
+                100,
+                50,
+                MouseProtocolMode::PressRelease,
+                MouseProtocolEncoding::Utf8
+            )
+            .is_some(),
+            true
+        );
+    }
+
+    #[test]
+    fn vt100_scrollback_scrolls_clamps_and_resets_on_input() {
+        let mut cmd = portable_pty::CommandBuilder::new("cat");
+        cmd.arg("-");
+        let mut term = EmbeddedTerminal::spawn_command(
+            1,
+            "ctr-sb".into(),
+            "claude:demo".into(),
+            "~/demo".into(),
+            "default".into(),
+            None,
+            cmd,
+            10,
+            40,
+        )
+        .unwrap();
+
+        {
+            let mut p = term.parser.lock().unwrap();
+            let mut payload = String::new();
+            for i in 1..=120 {
+                payload.push_str(&format!("line {i}\r\n"));
+            }
+            p.process(payload.as_bytes());
+        }
+
+        assert_eq!(term.scrollback_offset(), 0);
+        term.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 5,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            0,
+            1,
+            40,
+            10,
+        );
+        assert_eq!(term.scrollback_offset(), LOCAL_WHEEL_SCROLL_LINES as usize);
+
+        // Scroll past available history -> clamps cleanly without panicking
+        term.scroll_scrollback(10_000);
+        assert!(term.scrollback_offset() > 50);
+        assert!(term.scrollback_offset() <= 120);
+
+        // Scroll back down toward bottom
+        term.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 5,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            0,
+            1,
+            40,
+            10,
+        );
+        let after_down = term.scrollback_offset();
+        assert!(after_down < 120);
+
+        // Events outside viewport (row 0 = top bar) are ignored
+        term.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 5,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            },
+            0,
+            1,
+            40,
+            10,
+        );
+        assert_eq!(term.scrollback_offset(), after_down);
+
+        // Sending key input automatically resets scrollback to live bottom
+        term.send_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(term.scrollback_offset(), 0);
     }
 }

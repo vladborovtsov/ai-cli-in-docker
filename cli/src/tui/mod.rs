@@ -20,7 +20,10 @@ use grouping::{
     SessionGroupBy, SessionRow,
 };
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseEvent, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -307,6 +310,7 @@ pub struct App {
     pub build_modal: Option<BuildModal>,
     pub active_build: Option<ActiveBuild>,
     pub terminal_switcher_modal: Option<TerminalSwitcherModal>,
+    pub mouse_capture_enabled: bool,
     pub should_quit: bool,
 }
 
@@ -359,6 +363,7 @@ impl App {
             build_modal: None,
             active_build: None,
             terminal_switcher_modal: None,
+            mouse_capture_enabled: true,
             should_quit: false,
         };
         app.refresh_local_config();
@@ -678,6 +683,11 @@ impl App {
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Option<UiEffect> {
+        if is_mouse_toggle_key(key) {
+            self.toggle_mouse_capture();
+            return None;
+        }
+
         let is_toggle_terminal = is_terminal_toggle_key(key);
         let is_switcher_key = is_terminal_switcher_key(key);
 
@@ -706,6 +716,22 @@ impl App {
             if is_terminal_prev_key(key) {
                 self.cycle_terminal(false);
                 return None;
+            }
+            if key.modifiers.contains(KeyModifiers::SHIFT)
+                && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+            {
+                if let Some(term) = self.terminals.get_mut(self.active_terminal_idx) {
+                    if term.mouse_protocol().0 == vt100::MouseProtocolMode::None {
+                        let half_page = (self.terminal_viewport.0 / 2).max(1) as isize;
+                        let delta = if key.code == KeyCode::PageUp {
+                            half_page
+                        } else {
+                            -half_page
+                        };
+                        term.scroll_scrollback(delta);
+                        return None;
+                    }
+                }
             }
             if key.modifiers.contains(KeyModifiers::CONTROL)
                 && key.modifiers.contains(KeyModifiers::ALT)
@@ -946,6 +972,77 @@ impl App {
                     || term.container_id.starts_with(&c.id)
             })
         })
+    }
+
+    pub fn toggle_mouse_capture(&mut self) {
+        self.mouse_capture_enabled = !self.mouse_capture_enabled;
+        self.status_message = Some(if self.mouse_capture_enabled {
+            "Mouse capture ON (wheel scroll active; F9/Ctrl+_ for plain selection).".into()
+        } else {
+            "Mouse capture OFF ([SEL MODE] plain drag-to-copy active; F9/Ctrl+_ to restore wheel)."
+                .into()
+        });
+    }
+
+    pub fn handle_mouse(&mut self, mouse: MouseEvent, frame_width: u16, frame_height: u16) {
+        if !self.mouse_capture_enabled {
+            return;
+        }
+
+        let modal_open = self.active_build.as_ref().is_some_and(|b| b.visible)
+            || self.build_modal.is_some()
+            || self.dir_prompt_modal.is_some()
+            || self.profile_picker_modal.is_some()
+            || self.creating_profile_input.is_some()
+            || self.terminal_switcher_modal.is_some();
+
+        if self.tab == Tab::Terminal && !modal_open {
+            if let Some(term) = self.terminals.get_mut(self.active_terminal_idx) {
+                let viewport_h = frame_height.saturating_sub(2);
+                term.handle_mouse(mouse, 0, 1, frame_width, viewport_h);
+            }
+            return;
+        }
+
+        let up = match mouse.kind {
+            MouseEventKind::ScrollUp => true,
+            MouseEventKind::ScrollDown => false,
+            _ => return,
+        };
+
+        if let Some(build) = self.active_build.as_mut().filter(|b| b.visible) {
+            if up {
+                build.scroll_from_bottom = build
+                    .scroll_from_bottom
+                    .saturating_add(3)
+                    .min(build.lines.len());
+            } else {
+                build.scroll_from_bottom = build.scroll_from_bottom.saturating_sub(3);
+            }
+            return;
+        }
+
+        let nav_key = KeyEvent::new(
+            if up { KeyCode::Up } else { KeyCode::Down },
+            KeyModifiers::NONE,
+        );
+        if modal_open {
+            let _ = self.handle_key(nav_key);
+            return;
+        }
+
+        match self.tab {
+            Tab::Launch => {
+                let _ = self.handle_launch_key(nav_key);
+            }
+            Tab::Sessions => {
+                let _ = self.handle_sessions_key(nav_key);
+            }
+            Tab::Workspaces => {
+                let _ = self.handle_workspaces_key(nav_key);
+            }
+            Tab::Terminal => {}
+        }
     }
 
     pub fn cycle_terminal(&mut self, forward: bool) {
@@ -2513,7 +2610,7 @@ impl App {
 pub fn run_tui(store: ProfileStore, workspace: PathBuf, initial_tab: Tab) -> Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -2523,10 +2620,21 @@ pub fn run_tui(store: ProfileStore, workspace: PathBuf, initial_tab: Tab) -> Res
     worker.shutdown();
 
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture
+    )?;
     terminal.show_cursor()?;
 
     result
+}
+
+fn is_mouse_toggle_key(key: KeyEvent) -> bool {
+    // Note: on Unix terminals without Kitty/CSI-u, crossterm decodes raw 0x1f (Ctrl+_ / Ctrl+-) as Ctrl+'7'.
+    key.code == KeyCode::F(9)
+        || (key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('_') | KeyCode::Char('-') | KeyCode::Char('7')))
 }
 
 fn is_terminal_toggle_key(key: KeyEvent) -> bool {
@@ -2561,7 +2669,16 @@ fn run_loop(
     app: &mut App,
     worker: &RefreshWorker,
 ) -> Result<()> {
+    let mut last_mouse_capture = app.mouse_capture_enabled;
     while !app.should_quit {
+        if app.mouse_capture_enabled != last_mouse_capture {
+            if app.mouse_capture_enabled {
+                execute!(terminal.backend_mut(), EnableMouseCapture)?;
+            } else {
+                execute!(terminal.backend_mut(), DisableMouseCapture)?;
+            }
+            last_mouse_capture = app.mouse_capture_enabled;
+        }
         // Drain any completed background worker events without blocking
         while let Some(ev) = worker.try_recv() {
             match ev {
@@ -2676,6 +2793,11 @@ fn run_loop(
                     }
                     Event::Resize(w, h) => {
                         app.resize_active_terminal(w, h);
+                    }
+                    Event::Mouse(mouse) => {
+                        if let Ok(size) = terminal.size() {
+                            app.handle_mouse(mouse, size.width, size.height);
+                        }
                     }
                     _ => {}
                 }
@@ -3495,5 +3617,108 @@ mod tests {
                 ..
             } if tool == "Bash"
         ));
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_lists_modals_tab4_and_f9_toggles_capture() {
+        let tmp = TempDir::new().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let ws = home.join("demo");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let store = ProfileStore::with_home(home);
+        let mut app = App::new(store, ws.clone(), Tab::Sessions);
+        assert!(app.mouse_capture_enabled);
+
+        let s1 = dummy_session(SessionTool::Claude, "s1");
+        let s2 = dummy_session(SessionTool::Codex, "s2");
+        app.apply_snapshot(Vec::new(), vec![s1, s2], None);
+        // Row 0 is GroupHeader, row 1 is s1, row 2 is s2
+        app.sessions_selected = 1;
+
+        let wheel_down = MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        };
+        let wheel_up = MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        // Wheel on Tab::Sessions moves list selection
+        app.handle_mouse(wheel_down, 100, 30);
+        assert_eq!(app.sessions_selected, 2);
+        app.handle_mouse(wheel_up, 100, 30);
+        assert_eq!(app.sessions_selected, 1);
+
+        // Wheel inside ActiveBuild log modal scrolls log lines
+        let mut build = ActiveBuild {
+            targets: vec![Tool::Claude],
+            current_index: 0,
+            current_tool: Tool::Claude,
+            no_cache: true,
+            repo_dir: ws.clone(),
+            lines: Vec::new(),
+            scroll_from_bottom: 0,
+            visible: true,
+            finished: None,
+            runner: None,
+        };
+        for i in 0..20 {
+            build.push_line(format!("step {i}"));
+        }
+        app.active_build = Some(build);
+        app.handle_mouse(wheel_up, 100, 30);
+        assert_eq!(app.active_build.as_ref().unwrap().scroll_from_bottom, 3);
+        app.handle_mouse(wheel_down, 100, 30);
+        assert_eq!(app.active_build.as_ref().unwrap().scroll_from_bottom, 0);
+        app.active_build = None;
+
+        // Open terminal in Tab 4 with >30 lines of output, then scroll vt100 buffer via wheel & Shift+PgUp
+        let mut cmd = portable_pty::CommandBuilder::new("cat");
+        cmd.arg("-");
+        let term = EmbeddedTerminal::spawn_command(
+            1,
+            "ctr-m1".into(),
+            "claude:demo".into(),
+            "~/demo".into(),
+            "default".into(),
+            None,
+            cmd,
+            28,
+            100,
+        )
+        .unwrap();
+        {
+            let mut p = term.parser.lock().unwrap();
+            let mut lines = String::new();
+            for i in 1..=100 {
+                lines.push_str(&format!("msg {i}\r\n"));
+            }
+            p.process(lines.as_bytes());
+        }
+        app.terminals.push(term);
+        app.switch_tab(Tab::Terminal);
+
+        app.handle_mouse(wheel_up, 100, 30);
+        assert_eq!(app.terminals[0].scrollback_offset(), 3);
+        app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::SHIFT));
+        assert!(app.terminals[0].scrollback_offset() > 3);
+
+        // F9 toggles mouse_capture_enabled off (preserving host selection); Ctrl+_ (Ctrl+'7') toggles back on
+        app.handle_key(KeyEvent::new(KeyCode::F(9), KeyModifiers::NONE));
+        assert!(!app.mouse_capture_enabled);
+        let before = app.terminals[0].scrollback_offset();
+        app.handle_mouse(wheel_down, 100, 30);
+        assert_eq!(app.terminals[0].scrollback_offset(), before);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('7'), KeyModifiers::CONTROL));
+        assert!(app.mouse_capture_enabled);
+        app.handle_mouse(wheel_down, 100, 30);
+        assert_eq!(app.terminals[0].scrollback_offset(), before - 3);
     }
 }

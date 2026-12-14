@@ -39,6 +39,8 @@ export TMUX_TMPDIR="${TMUX_TMPDIR:-/tmp}"
 
 # Allow configuring number of status lines (default: 2)
 TMUX_STATUS_LINES="${TMUX_STATUS_LINES:-2}"
+TMUX_MOUSE="${TMUX_MOUSE:-on}"
+TMUX_HISTORY_LIMIT="${TMUX_HISTORY_LIMIT:-50000}"
 
 # Allow longer session name in tmux status bar (status-left)
 STATUS_LEFT_LENGTH="${TMUX_STATUS_LEFT_LENGTH:-$( [ "${TMUX_STATUS_LINES}" -eq 2 ] && echo 999 || echo 60 )}"
@@ -63,6 +65,9 @@ TMUX_WINDOW_STATUS_CURRENT_FORMAT="${TMUX_WINDOW_STATUS_CURRENT_FORMAT:-#I: #W#{
 
 # Create the session if it does not exist
 if ! tmux has-session -t "${TMUX_SESSION}" 2>/dev/null; then
+  # Set history-limit before creating panes so the initial AI CLI pane gets the full scrollback buffer
+  tmux start-server >/dev/null 2>&1 || true
+  (tmux set-option -g -q history-limit "${TMUX_HISTORY_LIMIT}" >/dev/null 2>&1 || true)
   # First tab: main AI CLI (kept alive with exec bash -l)
   AI_NAME="${AI_NAME:-codex}"
   AI_COMMAND="${AI_COMMAND:-codex resume --last}"
@@ -86,7 +91,11 @@ if ! tmux has-session -t "${TMUX_SESSION}" 2>/dev/null; then
   # (Selection will be done below after configuration.)
 fi
 
-# After ensuring a session exists, set up a single kill-all binding
+# After ensuring a session exists, set up mouse scrolling + history-limit + kill-all binding
+(tmux set-option -t "${TMUX_SESSION}" -q mouse "${TMUX_MOUSE}" >/dev/null 2>&1 || true)
+(tmux set-option -g -q mouse "${TMUX_MOUSE}" >/dev/null 2>&1 || true)
+(tmux set-option -t "${TMUX_SESSION}" -q history-limit "${TMUX_HISTORY_LIMIT}" >/dev/null 2>&1 || true)
+(tmux set-option -g -q history-limit "${TMUX_HISTORY_LIMIT}" >/dev/null 2>&1 || true)
 (tmux unbind-key Q >/dev/null 2>&1 || true)
 (tmux bind-key Q confirm-before -p "Kill ALL tmux sessions and exit container? (y/n)" kill-server >/dev/null 2>&1 || true)
 
