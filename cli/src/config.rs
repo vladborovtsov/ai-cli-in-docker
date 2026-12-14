@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
@@ -7,6 +8,107 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_PROFILE: &str = "default";
 pub const DEFAULT_MAX_RECENTS: usize = 30;
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuitBehavior {
+    #[default]
+    StopAndSave,
+    KeepRunning,
+    StopNoSave,
+}
+
+impl QuitBehavior {
+    pub const ALL: [Self; 3] = [Self::StopAndSave, Self::KeepRunning, Self::StopNoSave];
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::StopAndSave => Self::KeepRunning,
+            Self::KeepRunning => Self::StopNoSave,
+            Self::StopNoSave => Self::StopAndSave,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::StopAndSave => Self::StopNoSave,
+            Self::KeepRunning => Self::StopAndSave,
+            Self::StopNoSave => Self::KeepRunning,
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::StopAndSave => "Stop & Save",
+            Self::KeepRunning => "Keep Running",
+            Self::StopNoSave => "Stop (No Restore)",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::StopAndSave => {
+                "Save live sessions to disk, stop containers, and restore on next launch"
+            }
+            Self::KeepRunning => {
+                "Exit immediately leaving all AI containers running in the background"
+            }
+            Self::StopNoSave => {
+                "Stop all running AI containers on exit without saving a restore snapshot"
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AppOptions {
+    /// Action taken immediately when quitting ai-docker from Manager tabs.
+    #[serde(default)]
+    pub quit_behavior: QuitBehavior,
+    /// Automatically relaunch saved suspended sessions on startup.
+    #[serde(default = "default_true")]
+    pub auto_restore_on_launch: bool,
+    /// Re-open restored containers inside Tab 4 embedded terminals.
+    #[serde(default = "default_true")]
+    pub reopen_terminals_on_restore: bool,
+}
+
+impl Default for AppOptions {
+    fn default() -> Self {
+        Self {
+            quit_behavior: QuitBehavior::StopAndSave,
+            auto_restore_on_launch: true,
+            reopen_terminals_on_restore: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SuspendedSession {
+    pub container_id: String,
+    pub container_name: String,
+    pub tool_id: String,
+    pub profile: String,
+    pub workspace: PathBuf,
+    pub workspace_name: String,
+    pub container_workspace_name: Option<String>,
+    pub session_id: Option<String>,
+    pub session_name: Option<String>,
+    pub ssh_agent_enabled: bool,
+    pub was_attached_in_terminal: bool,
+    pub was_active_terminal: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SuspendedSnapshot {
+    pub saved_at_epoch: u64,
+    pub sessions: Vec<SuspendedSession>,
+}
 
 #[derive(Debug, Clone)]
 pub struct ProfilePaths {
@@ -107,6 +209,60 @@ impl ProfileStore {
 
     pub fn repo_dir_file(&self) -> PathBuf {
         self.profiles_root().join("repo-dir")
+    }
+
+    pub fn options_file(&self) -> PathBuf {
+        self.profiles_root().join("options.json")
+    }
+
+    pub fn suspended_sessions_file(&self) -> PathBuf {
+        self.profiles_root().join("suspended-sessions.json")
+    }
+
+    pub fn load_options(&self) -> AppOptions {
+        let Ok(content) = fs::read_to_string(self.options_file()) else {
+            return AppOptions::default();
+        };
+        let mut opts: AppOptions = serde_json::from_str(&content).unwrap_or_default();
+        if let Ok(raw) = serde_json::from_str::<serde_json::Value>(&content) {
+            if raw.get("quit_behavior").is_none()
+                && raw.get("suspend_on_quit").and_then(|v| v.as_bool()) == Some(false)
+            {
+                opts.quit_behavior = QuitBehavior::KeepRunning;
+            }
+        }
+        opts
+    }
+
+    pub fn save_options(&self, opts: &AppOptions) -> Result<()> {
+        let json = serde_json::to_string_pretty(opts)?;
+        write_str_atomic(&self.options_file(), &format!("{json}\n"))
+    }
+
+    pub fn load_suspended_snapshot(&self) -> Option<SuspendedSnapshot> {
+        let content = fs::read_to_string(self.suspended_sessions_file()).ok()?;
+        let snap: SuspendedSnapshot = serde_json::from_str(&content).ok()?;
+        if snap.sessions.is_empty() {
+            return None;
+        }
+        Some(snap)
+    }
+
+    pub fn save_suspended_snapshot(&self, snap: &SuspendedSnapshot) -> Result<()> {
+        if snap.sessions.is_empty() {
+            return self.clear_suspended_snapshot();
+        }
+        let json = serde_json::to_string_pretty(snap)?;
+        write_str_atomic(&self.suspended_sessions_file(), &format!("{json}\n"))
+    }
+
+    pub fn clear_suspended_snapshot(&self) -> Result<()> {
+        let path = self.suspended_sessions_file();
+        if path.exists() {
+            fs::remove_file(&path)
+                .with_context(|| format!("Failed to remove {}", path.display()))?;
+        }
+        Ok(())
     }
 
     pub fn get_saved_repo_dir(&self) -> Option<PathBuf> {
@@ -651,18 +807,22 @@ fn upsert_kv_map(path: &Path, key: &str, value: &str) -> Result<()> {
     write_lines_atomic(path, &lines)
 }
 
-fn write_lines_atomic(path: &Path, lines: &[String]) -> Result<()> {
+fn write_str_atomic(path: &Path, body: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension("tmp");
+    fs::write(&tmp, body)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn write_lines_atomic(path: &Path, lines: &[String]) -> Result<()> {
     let mut body = lines.join("\n");
     if !body.is_empty() {
         body.push('\n');
     }
-    fs::write(&tmp, body)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    write_str_atomic(path, &body)
 }
 
 #[cfg(test)]
@@ -783,5 +943,62 @@ mod tests {
         let map = store.known_workspace_map();
         assert!(!map.contains_key("service"));
         assert_eq!(map.get("aide").map(PathBuf::as_path), Some(alive.as_path()));
+    }
+
+    #[test]
+    fn options_and_suspended_snapshot_roundtrip_and_clear() {
+        let tmp = TempDir::new().unwrap();
+        let home = fs::canonicalize(tmp.path()).unwrap();
+        let store = ProfileStore::with_home(home.clone());
+
+        // Defaults are StopAndSave + auto_restore + reopen_terminals
+        let def = store.load_options();
+        assert_eq!(def, AppOptions::default());
+        assert_eq!(def.quit_behavior, QuitBehavior::StopAndSave);
+        assert!(def.auto_restore_on_launch);
+        assert!(def.reopen_terminals_on_restore);
+
+        // Cycle through all 3 QuitBehavior variants and persist
+        let custom = AppOptions {
+            quit_behavior: QuitBehavior::StopNoSave,
+            auto_restore_on_launch: false,
+            reopen_terminals_on_restore: true,
+        };
+        store.save_options(&custom).unwrap();
+        assert_eq!(store.load_options(), custom);
+
+        // Legacy suspend_on_quit=false migrates cleanly to KeepRunning
+        fs::write(
+            store.options_file(),
+            r#"{"suspend_on_quit": false, "auto_restore_on_launch": true, "reopen_terminals_on_restore": true}"#,
+        )
+        .unwrap();
+        assert_eq!(store.load_options().quit_behavior, QuitBehavior::KeepRunning);
+
+        // Snapshot round-trip and clear
+        assert!(store.load_suspended_snapshot().is_none());
+        let ws = home.join("proj");
+        let snap = SuspendedSnapshot {
+            saved_at_epoch: 1_760_000_000,
+            sessions: vec![SuspendedSession {
+                container_id: "abc123def456".into(),
+                container_name: "ai-claude-proj".into(),
+                tool_id: "claude-auto".into(),
+                profile: "work".into(),
+                workspace: ws,
+                workspace_name: "proj".into(),
+                container_workspace_name: Some("proj".into()),
+                session_id: Some("sess-123".into()),
+                session_name: Some("fix-bug".into()),
+                ssh_agent_enabled: true,
+                was_attached_in_terminal: true,
+                was_active_terminal: true,
+            }],
+        };
+        store.save_suspended_snapshot(&snap).unwrap();
+        assert_eq!(store.load_suspended_snapshot(), Some(snap));
+
+        store.clear_suspended_snapshot().unwrap();
+        assert!(store.load_suspended_snapshot().is_none());
     }
 }

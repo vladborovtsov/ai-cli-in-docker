@@ -1,14 +1,18 @@
 pub mod build_runner;
 pub mod dir_picker;
 pub mod grouping;
+pub mod lifecycle;
 pub mod terminal;
 pub mod views;
 pub mod worker;
 
-use crate::config::{resolve_path, ProfileStore, RecentProject};
+use crate::config::{
+    resolve_path, AppOptions, ProfileStore, QuitBehavior, RecentProject, SuspendedSession,
+    SuspendedSnapshot,
+};
 use crate::docker::{
-    is_valid_repo_dir, launch_tool_detached, resolve_repo_dir, ImageStatus, ImageStatuses,
-    LaunchOptions, RunningContainer, Tool, BUILDABLE_TOOLS,
+    is_valid_repo_dir, launch_tool_detached, list_running_containers, resolve_repo_dir,
+    ImageStatus, ImageStatuses, LaunchOptions, RunningContainer, Tool, BUILDABLE_TOOLS,
 };
 use crate::hooks::{hooks_installed, install_hooks, uninstall_hooks};
 use crate::sessions::{AiSession, SessionTool, StateSource};
@@ -19,6 +23,12 @@ use grouping::{
     parent_recent_header_index, parent_session_header_index, RecentGroupBy, RecentRow,
     SessionGroupBy, SessionRow,
 };
+use lifecycle::{
+    collect_suspended_sessions, container_id_matches, start_restore_job, start_suspend_job,
+    suspend_targets_from_containers, RestoreEvent, SuspendEvent, SuspendTarget,
+};
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
@@ -33,7 +43,6 @@ use ratatui::Terminal;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
-use std::time::Duration;
 use terminal::{EmbeddedTerminal, DEFAULT_PTY_COLS, DEFAULT_PTY_ROWS};
 use worker::{RefreshWorker, WorkerEvent};
 
@@ -246,6 +255,50 @@ pub struct TerminalSwitcherModal {
     pub selected: usize,
 }
 
+pub struct OptionsModal {
+    pub selected: usize,
+}
+
+pub enum LifecycleModal {
+    RestorePrompt {
+        snapshot: SuspendedSnapshot,
+        selected: usize,
+    },
+    Suspending {
+        total: usize,
+        completed: usize,
+        current_label: String,
+        saving: bool,
+        errors: Vec<String>,
+        finished: bool,
+        receiver: Option<Receiver<SuspendEvent>>,
+    },
+    Restoring {
+        total: usize,
+        completed: usize,
+        current_label: String,
+        remaining: Vec<SuspendedSession>,
+        failed_entries: Vec<SuspendedSession>,
+        saved_at_epoch: u64,
+        opened_terminals: usize,
+        active_terminal_target: Option<String>,
+        errors: Vec<String>,
+        docker_unavailable: bool,
+        finished: bool,
+        receiver: Option<Receiver<RestoreEvent>>,
+    },
+}
+
+impl LifecycleModal {
+    pub fn is_running(&self) -> bool {
+        match self {
+            Self::RestorePrompt { .. } => false,
+            Self::Suspending { finished, .. } => !finished,
+            Self::Restoring { finished, .. } => !finished,
+        }
+    }
+}
+
 enum SessionSelectionKey {
     Group(String),
     Session(SessionTool, String),
@@ -310,6 +363,10 @@ pub struct App {
     pub build_modal: Option<BuildModal>,
     pub active_build: Option<ActiveBuild>,
     pub terminal_switcher_modal: Option<TerminalSwitcherModal>,
+    pub options: AppOptions,
+    pub saved_snapshot: Option<SuspendedSnapshot>,
+    pub options_modal: Option<OptionsModal>,
+    pub lifecycle_modal: Option<LifecycleModal>,
     pub mouse_capture_enabled: bool,
     pub should_quit: bool,
 }
@@ -363,6 +420,10 @@ impl App {
             build_modal: None,
             active_build: None,
             terminal_switcher_modal: None,
+            options: AppOptions::default(),
+            saved_snapshot: None,
+            options_modal: None,
+            lifecycle_modal: None,
             mouse_capture_enabled: true,
             should_quit: false,
         };
@@ -386,7 +447,20 @@ impl App {
                 .insert(p.clone(), hooks_installed(&dir));
         }
         self.active_profile_hooks_installed = self.profile_has_hooks(&self.active_profile);
+        self.options = self.store.load_options();
+        self.saved_snapshot = self.store.load_suspended_snapshot();
         self.clamp_selections();
+    }
+
+    pub fn has_modal_open(&self) -> bool {
+        self.active_build.as_ref().is_some_and(|b| b.visible)
+            || self.build_modal.is_some()
+            || self.dir_prompt_modal.is_some()
+            || self.profile_picker_modal.is_some()
+            || self.creating_profile_input.is_some()
+            || self.terminal_switcher_modal.is_some()
+            || self.options_modal.is_some()
+            || self.lifecycle_modal.is_some()
     }
 
     pub fn profile_has_hooks(&self, profile: &str) -> bool {
@@ -691,12 +765,7 @@ impl App {
 
         // Embedded Terminal tab captures nearly all keys directly — EXCEPT when a modal overlay is open,
         // or when switching back to the Manager with F12 / Ctrl+\, cycling terminals, or closing an ended tab.
-        let modal_open = self.active_build.as_ref().is_some_and(|b| b.visible)
-            || self.build_modal.is_some()
-            || self.dir_prompt_modal.is_some()
-            || self.profile_picker_modal.is_some()
-            || self.creating_profile_input.is_some()
-            || self.terminal_switcher_modal.is_some();
+        let modal_open = self.has_modal_open();
 
         if self.tab == Tab::Terminal && !modal_open && !self.terminals.is_empty() {
             if is_toggle_terminal {
@@ -770,8 +839,22 @@ impl App {
         }
 
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            self.should_quit = true;
+            if matches!(self.lifecycle_modal, Some(LifecycleModal::Suspending { .. })) {
+                self.should_quit = true;
+            } else {
+                self.request_quit();
+            }
             return None;
+        }
+
+        // Handle lifecycle modals (Restore prompt / Stop / Restore progress) first
+        if self.lifecycle_modal.is_some() {
+            return self.handle_lifecycle_modal_key(key);
+        }
+
+        // Handle Options modal ('o') if active
+        if self.options_modal.is_some() {
+            return self.handle_options_modal_key(key);
         }
 
         // Handle embedded live Build Log modal if visible
@@ -869,7 +952,11 @@ impl App {
         // Global navigation keys
         match key.code {
             KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => {
-                self.should_quit = true;
+                self.request_quit();
+                return None;
+            }
+            KeyCode::Char('o') | KeyCode::Char('O') => {
+                self.open_options_modal();
                 return None;
             }
             KeyCode::Char('1') => {
@@ -987,12 +1074,7 @@ impl App {
             return;
         }
 
-        let modal_open = self.active_build.as_ref().is_some_and(|b| b.visible)
-            || self.build_modal.is_some()
-            || self.dir_prompt_modal.is_some()
-            || self.profile_picker_modal.is_some()
-            || self.creating_profile_input.is_some()
-            || self.terminal_switcher_modal.is_some();
+        let modal_open = self.has_modal_open();
 
         if self.tab == Tab::Terminal && !modal_open {
             if let Some(term) = self.terminals.get_mut(self.active_terminal_idx) {
@@ -1835,6 +1917,556 @@ impl App {
         None
     }
 
+    pub fn open_options_modal(&mut self) {
+        self.saved_snapshot = self.store.load_suspended_snapshot();
+        self.options_modal = Some(OptionsModal { selected: 0 });
+    }
+
+    pub fn request_quit(&mut self) {
+        if self.options.quit_behavior == QuitBehavior::KeepRunning {
+            self.should_quit = true;
+            return;
+        }
+        let containers = if !self.running_containers.is_empty() || self.initial_load_done {
+            self.running_containers.clone()
+        } else {
+            list_running_containers()
+        };
+        if containers.is_empty() {
+            self.should_quit = true;
+            return;
+        }
+        match self.options.quit_behavior {
+            QuitBehavior::KeepRunning => {
+                self.should_quit = true;
+            }
+            QuitBehavior::StopAndSave => {
+                let entries = collect_suspended_sessions(
+                    &self.store,
+                    &containers,
+                    &self.all_sessions,
+                    &self.terminals,
+                    self.active_terminal_idx,
+                );
+                if entries.is_empty() {
+                    self.begin_stop_without_save(&containers);
+                } else {
+                    self.begin_suspend_and_quit(entries);
+                }
+            }
+            QuitBehavior::StopNoSave => {
+                self.begin_stop_without_save(&containers);
+            }
+        }
+    }
+
+    pub fn begin_stop_without_save(&mut self, containers: &[RunningContainer]) {
+        let targets = suspend_targets_from_containers(containers);
+        self.start_stopping_targets(targets, false);
+    }
+
+    pub fn begin_suspend_and_quit(&mut self, entries: Vec<SuspendedSession>) {
+        if entries.is_empty() {
+            self.should_quit = true;
+            return;
+        }
+        let now_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let snap = SuspendedSnapshot {
+            saved_at_epoch: now_epoch,
+            sessions: entries.clone(),
+        };
+        if let Err(e) = self.store.save_suspended_snapshot(&snap) {
+            self.status_message = Some(format!("Failed to save suspended snapshot: {e}"));
+            return;
+        }
+        self.saved_snapshot = Some(snap);
+        let targets: Vec<SuspendTarget> = entries
+            .into_iter()
+            .map(|e| SuspendTarget {
+                container_id: e.container_id,
+                label: format!("{}:{}", e.tool_id, e.workspace_name),
+            })
+            .collect();
+        self.start_stopping_targets(targets, true);
+    }
+
+    fn start_stopping_targets(&mut self, targets: Vec<SuspendTarget>, saving: bool) {
+        if targets.is_empty() {
+            self.should_quit = true;
+            return;
+        }
+        let total = targets.len();
+        let current_label = targets
+            .first()
+            .map(|t| t.label.clone())
+            .unwrap_or_default();
+        let rx = start_suspend_job(targets);
+        self.options_modal = None;
+        self.lifecycle_modal = Some(LifecycleModal::Suspending {
+            total,
+            completed: 0,
+            current_label,
+            saving,
+            errors: Vec::new(),
+            finished: false,
+            receiver: Some(rx),
+        });
+    }
+
+    pub fn check_startup_restore(&mut self) {
+        let Some(snap) = self.store.load_suspended_snapshot() else {
+            return;
+        };
+        self.saved_snapshot = Some(snap.clone());
+        if self.options.auto_restore_on_launch {
+            self.begin_restore_snapshot(snap);
+        } else {
+            self.lifecycle_modal = Some(LifecycleModal::RestorePrompt {
+                snapshot: snap,
+                selected: 0,
+            });
+        }
+    }
+
+    pub fn begin_restore_snapshot(&mut self, snap: SuspendedSnapshot) {
+        if snap.sessions.is_empty() {
+            let _ = self.store.clear_suspended_snapshot();
+            self.saved_snapshot = None;
+            return;
+        }
+        let total = snap.sessions.len();
+        let current_label = snap
+            .sessions
+            .first()
+            .map(|e| format!("{}:{}", e.tool_id, e.workspace_name))
+            .unwrap_or_default();
+        let (rows, cols) = self.terminal_viewport;
+        let rx = start_restore_job(self.store.clone(), snap.sessions.clone(), rows, cols);
+        self.options_modal = None;
+        self.lifecycle_modal = Some(LifecycleModal::Restoring {
+            total,
+            completed: 0,
+            current_label,
+            remaining: snap.sessions,
+            failed_entries: Vec::new(),
+            saved_at_epoch: snap.saved_at_epoch,
+            opened_terminals: 0,
+            active_terminal_target: None,
+            errors: Vec::new(),
+            docker_unavailable: false,
+            finished: false,
+            receiver: Some(rx),
+        });
+    }
+
+    pub fn drain_lifecycle_events(&mut self) -> bool {
+        let mut refresh_needed = false;
+        let Some(mut modal) = self.lifecycle_modal.take() else {
+            return false;
+        };
+
+        match &mut modal {
+            LifecycleModal::Suspending {
+                completed,
+                current_label,
+                errors,
+                finished,
+                receiver,
+                ..
+            } => {
+                let mut quit_after = false;
+                if let Some(rx) = receiver.as_ref() {
+                    while let Ok(ev) = rx.try_recv() {
+                        match ev {
+                            SuspendEvent::Progress {
+                                completed: done,
+                                current_label: lbl,
+                                ..
+                            } => {
+                                *completed = done;
+                                *current_label = lbl;
+                            }
+                            SuspendEvent::Done { errors: errs } => {
+                                *errors = errs;
+                                *finished = true;
+                                refresh_needed = true;
+                                if errors.is_empty() {
+                                    quit_after = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if *finished {
+                    *receiver = None;
+                }
+                if quit_after {
+                    self.terminals.clear();
+                    self.should_quit = true;
+                    return false;
+                }
+                self.lifecycle_modal = Some(modal);
+            }
+            LifecycleModal::Restoring {
+                completed,
+                current_label,
+                remaining,
+                failed_entries,
+                saved_at_epoch,
+                opened_terminals,
+                active_terminal_target,
+                errors,
+                docker_unavailable,
+                finished,
+                receiver,
+                total,
+            } => {
+                let mut auto_close = false;
+                let mut to_attach: Vec<(SuspendedSession, String)> = Vec::new();
+                let mut focus_cid: Option<String> = None;
+
+                if let Some(rx) = receiver.as_ref() {
+                    while let Ok(ev) = rx.try_recv() {
+                        match ev {
+                            RestoreEvent::DockerUnavailable => {
+                                *docker_unavailable = true;
+                                *finished = true;
+                                errors.push(
+                                    "Docker daemon is not available yet — suspended sessions kept on disk."
+                                        .into(),
+                                );
+                            }
+                            RestoreEvent::EntryDone {
+                                completed: done,
+                                session,
+                                container_id,
+                                ..
+                            } => {
+                                *completed = done;
+                                *current_label =
+                                    format!("{}:{}", session.tool_id, session.workspace_name);
+                                remaining.retain(|s| s.container_id != session.container_id);
+                                match container_id {
+                                    Ok(cid) => {
+                                        refresh_needed = true;
+                                        if session.was_active_terminal {
+                                            *active_terminal_target = Some(cid.clone());
+                                        }
+                                        if self.options.reopen_terminals_on_restore
+                                            && session.was_attached_in_terminal
+                                        {
+                                            to_attach.push((session, cid));
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let label = format!(
+                                            "{}:{}: {err}",
+                                            session.tool_id, session.workspace_name
+                                        );
+                                        errors.push(label);
+                                        failed_entries.push(session);
+                                    }
+                                }
+                                let mut still_saved = failed_entries.clone();
+                                still_saved.extend(remaining.iter().cloned());
+                                if still_saved.is_empty() {
+                                    let _ = self.store.clear_suspended_snapshot();
+                                    self.saved_snapshot = None;
+                                } else {
+                                    let updated = SuspendedSnapshot {
+                                        saved_at_epoch: *saved_at_epoch,
+                                        sessions: still_saved,
+                                    };
+                                    let _ = self.store.save_suspended_snapshot(&updated);
+                                    self.saved_snapshot = Some(updated);
+                                }
+                            }
+                            RestoreEvent::Finished => {
+                                *finished = true;
+                                refresh_needed = true;
+                                if errors.is_empty() && !*docker_unavailable {
+                                    auto_close = true;
+                                    focus_cid = active_terminal_target.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for (sess, cid) in to_attach {
+                    let ws_disp = self.store.format_display_path(&sess.workspace);
+                    let label = format!("{}:{}", sess.tool_id, sess.workspace_name);
+                    self.open_terminal_for_container(
+                        cid,
+                        None,
+                        label,
+                        ws_disp,
+                        sess.profile,
+                    );
+                    *opened_terminals += 1;
+                }
+
+                if let Some(target_cid) = focus_cid {
+                    if let Some(idx) = self
+                        .terminals
+                        .iter()
+                        .position(|t| container_id_matches(&t.container_id, &target_cid))
+                    {
+                        self.active_terminal_idx = idx;
+                    }
+                }
+
+                if *finished {
+                    *receiver = None;
+                }
+                if auto_close {
+                    self.status_message = Some(format!(
+                        "Restored {total} suspended session(s){}.",
+                        if *opened_terminals > 0 {
+                            format!(" ({} attached in Tab 4)", *opened_terminals)
+                        } else {
+                            String::new()
+                        }
+                    ));
+                } else {
+                    self.lifecycle_modal = Some(modal);
+                }
+            }
+            LifecycleModal::RestorePrompt { .. } => {
+                self.lifecycle_modal = Some(modal);
+            }
+        }
+
+        refresh_needed
+    }
+
+    fn handle_options_modal_key(&mut self, key: KeyEvent) -> Option<UiEffect> {
+        let Some(mut modal) = self.options_modal.take() else {
+            return None;
+        };
+        let has_saved = self.saved_snapshot.is_some();
+        let row_count = if has_saved { 6 } else { 4 };
+        if modal.selected >= row_count {
+            modal.selected = row_count - 1;
+        }
+
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('o') | KeyCode::Char('O') => {
+                return None;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                modal.selected = if modal.selected == 0 {
+                    row_count - 1
+                } else {
+                    modal.selected - 1
+                };
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                modal.selected = (modal.selected + 1) % row_count;
+            }
+            KeyCode::Char('s') | KeyCode::Char('S') => {
+                let entries = collect_suspended_sessions(
+                    &self.store,
+                    &self.running_containers,
+                    &self.all_sessions,
+                    &self.terminals,
+                    self.active_terminal_idx,
+                );
+                if entries.is_empty() {
+                    self.status_message = Some("No running AI containers to suspend.".into());
+                } else {
+                    self.begin_suspend_and_quit(entries);
+                    return None;
+                }
+            }
+            KeyCode::Char('r') | KeyCode::Char('R') if has_saved => {
+                if let Some(snap) = self.saved_snapshot.clone() {
+                    self.begin_restore_snapshot(snap);
+                    return None;
+                }
+            }
+            KeyCode::Char('x') | KeyCode::Char('X') if has_saved => {
+                let _ = self.store.clear_suspended_snapshot();
+                self.saved_snapshot = None;
+                self.status_message = Some("Discarded saved suspended snapshot.".into());
+                modal.selected = modal.selected.min(3);
+            }
+            KeyCode::Left if modal.selected == 0 => {
+                self.options.quit_behavior = self.options.quit_behavior.prev();
+                let _ = self.store.save_options(&self.options);
+            }
+            KeyCode::Right if modal.selected == 0 => {
+                self.options.quit_behavior = self.options.quit_behavior.next();
+                let _ = self.store.save_options(&self.options);
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => match modal.selected {
+                0 => {
+                    self.options.quit_behavior = self.options.quit_behavior.next();
+                    let _ = self.store.save_options(&self.options);
+                }
+                1 => {
+                    self.options.auto_restore_on_launch = !self.options.auto_restore_on_launch;
+                    let _ = self.store.save_options(&self.options);
+                }
+                2 => {
+                    self.options.reopen_terminals_on_restore =
+                        !self.options.reopen_terminals_on_restore;
+                    let _ = self.store.save_options(&self.options);
+                }
+                3 => {
+                    let entries = collect_suspended_sessions(
+                        &self.store,
+                        &self.running_containers,
+                        &self.all_sessions,
+                        &self.terminals,
+                        self.active_terminal_idx,
+                    );
+                    if entries.is_empty() {
+                        self.status_message = Some("No running AI containers to suspend.".into());
+                    } else {
+                        self.begin_suspend_and_quit(entries);
+                        return None;
+                    }
+                }
+                4 if has_saved => {
+                    if let Some(snap) = self.saved_snapshot.clone() {
+                        self.begin_restore_snapshot(snap);
+                        return None;
+                    }
+                }
+                5 if has_saved => {
+                    let _ = self.store.clear_suspended_snapshot();
+                    self.saved_snapshot = None;
+                    self.status_message = Some("Discarded saved suspended snapshot.".into());
+                    modal.selected = 3;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+
+        self.options_modal = Some(modal);
+        None
+    }
+
+    fn handle_lifecycle_modal_key(&mut self, key: KeyEvent) -> Option<UiEffect> {
+        let Some(mut modal) = self.lifecycle_modal.take() else {
+            return None;
+        };
+        match &mut modal {
+            LifecycleModal::RestorePrompt { snapshot, selected } => {
+                let total_choices = 3usize;
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        *selected = if *selected == 0 {
+                            total_choices - 1
+                        } else {
+                            *selected - 1
+                        };
+                        self.lifecycle_modal = Some(modal);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        *selected = (*selected + 1) % total_choices;
+                        self.lifecycle_modal = Some(modal);
+                    }
+                    KeyCode::Char('r') | KeyCode::Char('R') | KeyCode::Char('y') => {
+                        let snap = snapshot.clone();
+                        self.begin_restore_snapshot(snap);
+                    }
+                    KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') => {
+                        self.status_message = Some(format!(
+                            "Skipped auto-restore — {} saved session(s) kept (press 'o' -> Restore anytime).",
+                            snapshot.sessions.len()
+                        ));
+                    }
+                    KeyCode::Char('x') | KeyCode::Char('X') => {
+                        let _ = self.store.clear_suspended_snapshot();
+                        self.saved_snapshot = None;
+                        self.status_message = Some("Discarded saved suspended snapshot.".into());
+                    }
+                    KeyCode::Enter => match *selected {
+                        0 => {
+                            let snap = snapshot.clone();
+                            self.begin_restore_snapshot(snap);
+                        }
+                        1 => {
+                            self.status_message = Some(format!(
+                                "Kept {} suspended session(s) on disk (press 'o' -> Restore).",
+                                snapshot.sessions.len()
+                            ));
+                        }
+                        _ => {
+                            let _ = self.store.clear_suspended_snapshot();
+                            self.saved_snapshot = None;
+                            self.status_message =
+                                Some("Discarded saved suspended snapshot.".into());
+                        }
+                    },
+                    _ => {
+                        self.lifecycle_modal = Some(modal);
+                    }
+                }
+            }
+            LifecycleModal::Suspending { finished, .. } => {
+                if *finished {
+                    match key.code {
+                        KeyCode::Enter | KeyCode::Char('q') => {
+                            self.terminals.clear();
+                            self.should_quit = true;
+                        }
+                        KeyCode::Esc => {
+                            self.status_message =
+                                Some("Some containers failed to stop cleanly.".into());
+                        }
+                        _ => {
+                            self.lifecycle_modal = Some(modal);
+                        }
+                    }
+                } else {
+                    self.lifecycle_modal = Some(modal);
+                }
+            }
+            LifecycleModal::Restoring {
+                finished,
+                remaining,
+                failed_entries,
+                saved_at_epoch,
+                ..
+            } => {
+                if *finished {
+                    match key.code {
+                        KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q') => {}
+                        KeyCode::Char('r') | KeyCode::Char('R') => {
+                            let mut retry_list = failed_entries.clone();
+                            retry_list.extend(remaining.iter().cloned());
+                            if !retry_list.is_empty() {
+                                self.begin_restore_snapshot(SuspendedSnapshot {
+                                    saved_at_epoch: *saved_at_epoch,
+                                    sessions: retry_list,
+                                });
+                            }
+                        }
+                        KeyCode::Char('x') | KeyCode::Char('X') => {
+                            let _ = self.store.clear_suspended_snapshot();
+                            self.saved_snapshot = None;
+                            self.status_message =
+                                Some("Discarded remaining saved sessions.".into());
+                        }
+                        _ => {
+                            self.lifecycle_modal = Some(modal);
+                        }
+                    }
+                } else {
+                    self.lifecycle_modal = Some(modal);
+                }
+            }
+        }
+        None
+    }
+
     fn handle_build_log_key(&mut self, key: KeyEvent) -> Option<UiEffect> {
         let mut close_finished = false;
         let mut reopen_picker: Option<bool> = None;
@@ -2613,6 +3245,7 @@ pub fn run_tui(store: ProfileStore, workspace: PathBuf, initial_tab: Tab) -> Res
     let mut terminal = Terminal::new(backend)?;
 
     let mut app = App::new(store.clone(), workspace, initial_tab);
+    app.check_startup_restore();
     let worker = RefreshWorker::spawn(store);
     let result = run_loop(&mut terminal, &mut app, &worker);
     worker.shutdown();
@@ -2701,6 +3334,10 @@ fn run_loop(
             worker.trigger_refresh(true);
         }
 
+        if app.drain_lifecycle_events() {
+            worker.trigger_refresh(false);
+        }
+
         if app.poll_terminals() {
             worker.trigger_refresh(false);
         }
@@ -2712,6 +3349,7 @@ fn run_loop(
         if !app.initial_load_done
             || app.image_statuses.is_none()
             || app.active_build.as_ref().is_some_and(ActiveBuild::is_running)
+            || app.lifecycle_modal.as_ref().is_some_and(LifecycleModal::is_running)
         {
             app.spinner_tick = app.spinner_tick.wrapping_add(1);
         }
@@ -3718,5 +4356,135 @@ mod tests {
         assert!(app.mouse_capture_enabled);
         app.handle_mouse(wheel_down, 100, 30);
         assert_eq!(app.terminals[0].scrollback_offset(), before - 3);
+    }
+
+    #[test]
+    fn options_modal_cycles_quit_behavior_and_quit_executes_immediately() {
+        let tmp = TempDir::new().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let ws = home.join("demo");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let store = ProfileStore::with_home(home);
+        let mut app = App::new(store.clone(), ws.clone(), Tab::Launch);
+        assert_eq!(app.options.quit_behavior, QuitBehavior::StopAndSave);
+        assert!(app.options.auto_restore_on_launch);
+        assert!(app.options.reopen_terminals_on_restore);
+
+        // Provide one live running container + matched session
+        let container = RunningContainer {
+            id: "ctr-live-q".into(),
+            name: "ai-claude-demo".into(),
+            image: "my-claude-image:latest".into(),
+            status: "Up 3m".into(),
+            tool: Some("claude-auto".into()),
+            profile: Some("default".into()),
+            workspace: Some(ws.display().to_string()),
+            workspace_name: Some("demo".into()),
+            session_id: Some("sess-q1".into()),
+        };
+        let mut sess = dummy_session(SessionTool::Claude, "sess-q1");
+        sess.host_workspace = Some(ws);
+        sess.host_workspace_exists = true;
+        sess.live_container = Some(container.clone());
+        app.apply_snapshot(vec![container], vec![sess], None);
+
+        // Open Options modal ('o'), cycle row 0 forward/backward and toggle row 1
+        app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
+        assert!(app.options_modal.is_some());
+
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(app.options.quit_behavior, QuitBehavior::KeepRunning);
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert_eq!(app.options.quit_behavior, QuitBehavior::StopNoSave);
+        assert_eq!(store.load_options().quit_behavior, QuitBehavior::StopNoSave);
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(app.options.quit_behavior, QuitBehavior::KeepRunning);
+
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert!(!app.options.auto_restore_on_launch);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.options_modal.is_none());
+
+        // Mode b) KeepRunning -> 'q' quits immediately with no modal and no snapshot saved
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert!(app.should_quit);
+        assert!(app.lifecycle_modal.is_none());
+        assert!(store.load_suspended_snapshot().is_none());
+
+        // Mode c) StopNoSave -> 'q' immediately starts Suspending with saving=false and no snapshot
+        app.should_quit = false;
+        app.options.quit_behavior = QuitBehavior::StopNoSave;
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert!(matches!(
+            app.lifecycle_modal,
+            Some(LifecycleModal::Suspending { saving: false, .. })
+        ));
+        assert!(store.load_suspended_snapshot().is_none());
+
+        // Wait briefly for docker stop worker in test env and verify mode a) StopAndSave writes snapshot
+        app.lifecycle_modal = None;
+        app.should_quit = false;
+        app.options.quit_behavior = QuitBehavior::StopAndSave;
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert!(matches!(
+            app.lifecycle_modal,
+            Some(LifecycleModal::Suspending { saving: true, .. })
+        ));
+        let snap = store
+            .load_suspended_snapshot()
+            .expect("StopAndSave must persist suspended snapshot immediately");
+        assert_eq!(snap.sessions.len(), 1);
+        assert_eq!(snap.sessions[0].tool_id, "claude-auto");
+    }
+
+    #[test]
+    fn startup_restore_prompt_triggers_when_auto_restore_disabled_and_clears_on_discard() {
+        let tmp = TempDir::new().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let ws = home.join("demo");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let store = ProfileStore::with_home(home);
+        store
+            .save_options(&AppOptions {
+                quit_behavior: QuitBehavior::StopAndSave,
+                auto_restore_on_launch: false,
+                reopen_terminals_on_restore: true,
+            })
+            .unwrap();
+        store
+            .save_suspended_snapshot(&SuspendedSnapshot {
+                saved_at_epoch: 1_760_000_000,
+                sessions: vec![SuspendedSession {
+                    container_id: "ctr-saved".into(),
+                    container_name: "ai-claude-demo".into(),
+                    tool_id: "claude".into(),
+                    profile: "default".into(),
+                    workspace: ws.clone(),
+                    workspace_name: "demo".into(),
+                    container_workspace_name: None,
+                    session_id: Some("sess-saved".into()),
+                    session_name: Some("work-task".into()),
+                    ssh_agent_enabled: false,
+                    was_attached_in_terminal: true,
+                    was_active_terminal: true,
+                }],
+            })
+            .unwrap();
+
+        let mut app = App::new(store.clone(), ws, Tab::Launch);
+        app.check_startup_restore();
+        assert!(matches!(
+            app.lifecycle_modal,
+            Some(LifecycleModal::RestorePrompt { .. })
+        ));
+
+        // Pressing 'x' discards snapshot cleanly
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(app.lifecycle_modal.is_none());
+        assert!(app.saved_snapshot.is_none());
+        assert!(store.load_suspended_snapshot().is_none());
     }
 }

@@ -1,3 +1,4 @@
+use crate::config::QuitBehavior;
 use crate::docker::{is_valid_repo_dir, ImageStatus, Tool, BUILDABLE_TOOLS};
 use crate::sessions::{format_relative_time, SessionState, SessionTool};
 use crate::tui::dir_picker::{DirPicker, DirPickerEntry};
@@ -7,9 +8,10 @@ use crate::tui::grouping::{
 use crate::tui::terminal::EmbeddedTerminal;
 use crate::tui::{
     ActiveBuild, App, BuildModal, DirPromptModal, DirPromptPurpose, LaunchAction,
-    ProfilePickerModal, SessionFilter, Tab, TerminalSwitcherModal, WorkspacePane,
+    LifecycleModal, OptionsModal, ProfilePickerModal, SessionFilter, Tab,
+    TerminalSwitcherModal, WorkspacePane,
 };
-use chrono::Local;
+use chrono::{DateTime, Local, Utc};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -19,12 +21,7 @@ use ratatui::widgets::{
 use ratatui::Frame;
 
 pub fn render(frame: &mut Frame, app: &App) {
-    let modal_open = app.active_build.as_ref().is_some_and(|b| b.visible)
-        || app.build_modal.is_some()
-        || app.creating_profile_input.is_some()
-        || app.profile_picker_modal.is_some()
-        || app.dir_prompt_modal.is_some()
-        || app.terminal_switcher_modal.is_some();
+    let modal_open = app.has_modal_open();
 
     if app.tab == Tab::Terminal && !app.terminals.is_empty() {
         render_embedded_terminal_workspace(frame, app, modal_open);
@@ -50,7 +47,11 @@ pub fn render(frame: &mut Frame, app: &App) {
         render_footer(frame, app, chunks[2]);
     }
 
-    if let Some(build) = app.active_build.as_ref().filter(|b| b.visible) {
+    if let Some(modal) = &app.lifecycle_modal {
+        render_lifecycle_modal(frame, app, modal);
+    } else if let Some(modal) = &app.options_modal {
+        render_options_modal(frame, app, modal);
+    } else if let Some(build) = app.active_build.as_ref().filter(|b| b.visible) {
         render_build_log_modal(frame, app, build);
     } else if let Some(modal) = &app.build_modal {
         render_build_picker_modal(frame, app, modal);
@@ -1012,16 +1013,16 @@ fn render_workspaces_tab(frame: &mut Frame, app: &App, area: Rect) {
 fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     let base_help = match app.tab {
         Tab::Launch => {
-            "↑/↓: Move | Enter: Run | w: Folder | p: Profile | b: Build | s: SSH | h: Hooks | Tab/1-4: Tabs | r: Refresh | q: Quit"
+            "↑/↓: Move | Enter: Run | w: Folder | p: Profile | b: Build | o: Options | s: SSH | h: Hooks | Tab/1-4: Tabs | r: Refresh | q: Quit"
         }
         Tab::Sessions => {
-            "↑/↓: Select | Enter: Attach/Resume/Fold | w: Resume in Dir | g: Group | z: Fold All | f: Filter | t: Tool | b: Build | a: Attach | x: Stop | q: Quit"
+            "↑/↓: Select | Enter: Attach/Resume/Fold | w: Resume in Dir | g: Group | f: Filter | t: Tool | b: Build | o: Options | a: Attach | x: Stop | q: Quit"
         }
         Tab::Workspaces => {
-            "←/→/Space: Pane/Fold | ↑/↓: Move | Enter: Activate/Fold | g: Group | z: Fold All | n: New Profile | H: Hooks | b: Build | q: Quit"
+            "←/→/Space: Pane/Fold | ↑/↓: Move | Enter: Activate/Fold | g: Group | n: New Profile | H: Hooks | b: Build | o: Options | q: Quit"
         }
         Tab::Terminal => {
-            "Tab/1-3: Manager Tabs | b: Build | q: Quit"
+            "Tab/1-3: Manager Tabs | b: Build | o: Options | q: Quit"
         }
     };
     let mouse_hint = if app.mouse_capture_enabled {
@@ -2438,6 +2439,423 @@ fn centered_rect(percent_x: u16, height: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(vert[1])[1]
+}
+
+fn format_epoch_date_age(epoch_secs: u64) -> String {
+    let Some(ts) = DateTime::<Utc>::from_timestamp(epoch_secs as i64, 0) else {
+        return "-".to_string();
+    };
+    let date = ts.with_timezone(&Local).format("%Y-%m-%d %H:%M");
+    let age = format_relative_time(Some(ts));
+    format!("{date} · {age}")
+}
+
+fn render_options_modal(frame: &mut Frame, app: &App, modal: &OptionsModal) {
+    let has_saved = app.saved_snapshot.is_some();
+    let total_rows = if has_saved { 6usize } else { 4usize };
+    // 3 header lines + (label + hint + blank spacer) per option + 1 footer line + 2 borders
+    let desired_height = (3 + total_rows * 3 + 1 + 2) as u16;
+    let height = desired_height
+        .min(frame.area().height.saturating_sub(2))
+        .max(12);
+    let width_pct = if frame.area().width < 95 { 94 } else { 78 };
+    let area = centered_rect(width_pct, height, frame.area());
+    frame.render_widget(Clear, area);
+
+    let live_count = app.running_containers.len();
+    let check = |on: bool| if on { "[x]" } else { "[ ]" };
+    let selected = modal.selected.min(total_rows.saturating_sub(1));
+
+    let mut lines: Vec<Line> = vec![
+        Line::from(Span::styled(
+            format!(
+                "Config file: {}",
+                app.store.format_display_path(&app.store.options_file())
+            ),
+            Style::default().fg(Color::DarkGray),
+        )),
+        Line::from(match &app.saved_snapshot {
+            Some(snap) => Span::styled(
+                format!(
+                    "Saved snapshot: {} session(s) ({})",
+                    snap.sessions.len(),
+                    format_epoch_date_age(snap.saved_at_epoch)
+                ),
+                Style::default().fg(Color::Cyan),
+            ),
+            None => Span::styled(
+                "Saved snapshot: none",
+                Style::default().fg(Color::DarkGray),
+            ),
+        }),
+        Line::from(""),
+    ];
+
+    // Row 0: 3-way segmented QuitBehavior switch
+    {
+        let is_sel = selected == 0;
+        let marker = if is_sel { "▸ " } else { "  " };
+        let mut spans = vec![Span::styled(
+            format!("{marker}On quit: "),
+            if is_sel {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::White)
+            },
+        )];
+        for mode in QuitBehavior::ALL {
+            let active = app.options.quit_behavior == mode;
+            let pill = if active {
+                format!(" [{}] ", mode.short_label())
+            } else {
+                format!("  {}  ", mode.short_label())
+            };
+            let style = if active {
+                let bg = match mode {
+                    QuitBehavior::StopAndSave => Color::Green,
+                    QuitBehavior::KeepRunning => Color::Cyan,
+                    QuitBehavior::StopNoSave => Color::Yellow,
+                };
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
+            spans.push(Span::styled(pill, style));
+            spans.push(Span::raw(" "));
+        }
+        lines.push(Line::from(spans));
+        lines.push(Line::from(Span::styled(
+            format!("     {}", app.options.quit_behavior.description()),
+            Style::default().fg(if is_sel { Color::Gray } else { Color::DarkGray }),
+        )));
+        lines.push(Line::from(""));
+    }
+
+    let mut row_defs: Vec<(usize, String, &'static str, Color)> = vec![
+        (
+            1,
+            format!(
+                "{} Auto-restore saved sessions on startup",
+                check(app.options.auto_restore_on_launch)
+            ),
+            "Otherwise show a startup restore prompt when snapshot exists",
+            Color::White,
+        ),
+        (
+            2,
+            format!(
+                "{} Re-open Tab 4 terminals on restore",
+                check(app.options.reopen_terminals_on_restore)
+            ),
+            "Reattach previously opened Tab 4 terminal tabs automatically",
+            Color::White,
+        ),
+        (
+            3,
+            format!(
+                "Stop, Save & Quit Now [S]  ({live_count} live container{})",
+                if live_count == 1 { "" } else { "s" }
+            ),
+            "Immediately save live sessions to disk, stop containers, and quit",
+            if live_count > 0 {
+                Color::Yellow
+            } else {
+                Color::DarkGray
+            },
+        ),
+    ];
+
+    if let Some(snap) = &app.saved_snapshot {
+        let count = snap.sessions.len();
+        row_defs.push((
+            4,
+            format!("Restore Saved Snapshot Now [R]  ({count} saved)"),
+            "Relaunch saved suspended containers right now",
+            Color::Green,
+        ));
+        row_defs.push((
+            5,
+            "Discard Saved Snapshot [X]".to_string(),
+            "Clear suspended-sessions.json without launching",
+            Color::Red,
+        ));
+    }
+
+    for (idx, label, desc, color) in row_defs {
+        let is_sel = idx == selected;
+        let marker = if is_sel { "▸ " } else { "  " };
+        if is_sel {
+            lines.push(Line::from(Span::styled(
+                format!("{marker}{label}"),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                format!("{marker}{label}"),
+                Style::default().fg(color),
+            )));
+        }
+        lines.push(Line::from(Span::styled(
+            format!("     {desc}"),
+            Style::default().fg(if is_sel { Color::Gray } else { Color::DarkGray }),
+        )));
+        lines.push(Line::from(""));
+    }
+
+    lines.push(Line::from(Span::styled(
+        "Enter/Space/←/→: Change/Run | S: Suspend & Quit | R: Restore | X: Discard | Esc: Close",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    let inner_height = area.height.saturating_sub(2) as usize;
+    let selected_bottom_line = 3 + selected * 3 + 2;
+    let scroll_y = selected_bottom_line.saturating_sub(inner_height.saturating_sub(1)) as u16;
+
+    let widget = Paragraph::new(lines)
+        .scroll((scroll_y, 0))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan))
+                .title(" Options (o) "),
+        )
+        .wrap(Wrap { trim: false });
+    frame.render_widget(widget, area);
+}
+
+fn render_lifecycle_modal(frame: &mut Frame, app: &App, modal: &LifecycleModal) {
+    let spinner = app.spinner_char();
+    match modal {
+        LifecycleModal::RestorePrompt { snapshot, selected } => {
+            let preview_count = snapshot.sessions.len().min(6);
+            let height = (preview_count as u16 + 11)
+                .min(frame.area().height.saturating_sub(2))
+                .max(12);
+            let width_pct = if frame.area().width < 95 { 92 } else { 74 };
+            let area = centered_rect(width_pct, height, frame.area());
+            frame.render_widget(Clear, area);
+
+            let mut lines = vec![
+                Line::from(Span::styled(
+                    format!(
+                        "Found {} suspended session(s) from {}:",
+                        snapshot.sessions.len(),
+                        format_epoch_date_age(snapshot.saved_at_epoch)
+                    ),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+            ];
+
+            for entry in snapshot.sessions.iter().take(6) {
+                let ws = app.store.format_display_path(&entry.workspace);
+                let sess = entry
+                    .session_name
+                    .as_deref()
+                    .or(entry.session_id.as_deref())
+                    .unwrap_or("(new)");
+                lines.push(Line::from(format!(
+                    "  • {}  {} ({}) — {sess}",
+                    entry.tool_id, ws, entry.profile
+                )));
+            }
+            if snapshot.sessions.len() > 6 {
+                lines.push(Line::from(Span::styled(
+                    format!("  ... and {} more", snapshot.sessions.len() - 6),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+            lines.push(Line::from(""));
+
+            let choices = [
+                ("Restore All Suspended Sessions [r/Enter]", Color::Green),
+                ("Skip for Now (keep saved on disk) [n/Esc]", Color::Yellow),
+                ("Discard Saved Snapshot [x]", Color::Red),
+            ];
+            for (idx, (label, color)) in choices.iter().enumerate() {
+                let is_sel = idx == *selected;
+                let marker = if is_sel { "▸ " } else { "  " };
+                lines.push(Line::from(Span::styled(
+                    format!("{marker}{label}"),
+                    if is_sel {
+                        Style::default()
+                            .fg(Color::Black)
+                            .bg(*color)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(*color)
+                    },
+                )));
+            }
+
+            let widget = Paragraph::new(lines)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(Color::Cyan))
+                        .title(" Restore Suspended Sessions "),
+                )
+                .wrap(Wrap { trim: false });
+            frame.render_widget(widget, area);
+        }
+        LifecycleModal::Suspending {
+            total,
+            completed,
+            current_label,
+            saving,
+            errors,
+            finished,
+            ..
+        } => {
+            let height = (errors.len().min(6) as u16 + 8)
+                .min(frame.area().height.saturating_sub(2))
+                .max(8);
+            let width_pct = if frame.area().width < 95 { 90 } else { 68 };
+            let area = centered_rect(width_pct, height, frame.area());
+            frame.render_widget(Clear, area);
+
+            let title = if *saving {
+                " Suspending Live Sessions "
+            } else {
+                " Stopping Live Containers "
+            };
+            let progress_text = if *finished {
+                format!(
+                    "Stopped {completed}/{total} container(s) with {} error(s).",
+                    errors.len()
+                )
+            } else if *saving {
+                format!("{spinner} Saving snapshot & stopping containers ({completed}/{total})...")
+            } else {
+                format!("{spinner} Stopping containers without saving ({completed}/{total})...")
+            };
+
+            let mut lines = vec![
+                Line::from(Span::styled(
+                    progress_text,
+                    Style::default()
+                        .fg(if errors.is_empty() {
+                            Color::Yellow
+                        } else {
+                            Color::Red
+                        })
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    format!("  Current: {current_label}"),
+                    Style::default().fg(Color::DarkGray),
+                )),
+            ];
+            for err in errors.iter().take(5) {
+                lines.push(Line::from(Span::styled(
+                    format!("  ! {err}"),
+                    Style::default().fg(Color::Red),
+                )));
+            }
+            if *finished {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    "Enter/q: Quit anyway | Esc: Return to Manager",
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+
+            let widget = Paragraph::new(lines)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(Color::Yellow))
+                        .title(title),
+                )
+                .wrap(Wrap { trim: false });
+            frame.render_widget(widget, area);
+        }
+        LifecycleModal::Restoring {
+            total,
+            completed,
+            current_label,
+            errors,
+            docker_unavailable,
+            finished,
+            ..
+        } => {
+            let height = (errors.len().min(6) as u16 + 9)
+                .min(frame.area().height.saturating_sub(2))
+                .max(9);
+            let width_pct = if frame.area().width < 95 { 92 } else { 72 };
+            let area = centered_rect(width_pct, height, frame.area());
+            frame.render_widget(Clear, area);
+
+            let header = if *docker_unavailable {
+                Span::styled(
+                    "Docker daemon not ready — saved sessions kept on disk.",
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )
+            } else if *finished {
+                Span::styled(
+                    format!(
+                        "Restore finished ({completed}/{total}, {} error(s)).",
+                        errors.len()
+                    ),
+                    Style::default()
+                        .fg(if errors.is_empty() {
+                            Color::Green
+                        } else {
+                            Color::Yellow
+                        })
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::styled(
+                    format!("{spinner} Restoring suspended sessions ({completed}/{total})..."),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                )
+            };
+
+            let mut lines = vec![
+                Line::from(header),
+                Line::from(Span::styled(
+                    format!("  Last: {current_label}"),
+                    Style::default().fg(Color::DarkGray),
+                )),
+            ];
+            for err in errors.iter().take(5) {
+                lines.push(Line::from(Span::styled(
+                    format!("  ! {err}"),
+                    Style::default().fg(Color::Red),
+                )));
+            }
+            if *finished {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    "r: Retry Remaining | x: Discard Remaining | Enter/Esc: Close",
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+
+            let widget = Paragraph::new(lines)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(Color::Cyan))
+                        .title(" Restoring Suspended Sessions "),
+                )
+                .wrap(Wrap { trim: false });
+            frame.render_widget(widget, area);
+        }
+    }
 }
 
 fn format_image_built_date_age(status: &ImageStatus) -> Option<String> {
