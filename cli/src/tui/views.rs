@@ -565,7 +565,7 @@ fn render_sessions_tab(frame: &mut Frame, app: &App, area: Rect) {
         let ws_host = sess.display_workspace_full(&app.store);
 
         let container_line = match &sess.live_container {
-            Some(c) => format!("{} ({}, {})", c.id, c.name, c.status),
+            Some(c) => format!("{} ({}, {} — Enter to attach)", c.id, c.name, c.status),
             None if sess.has_missing_host_dir() => {
                 "None (historical — missing host dir; Enter to resume in another dir)".to_string()
             }
@@ -1009,7 +1009,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             "↑/↓: Move | Enter: Run | w: Folder | p: Profile | b: Build | s: SSH | h: Hooks | Tab/1-4: Tabs | r: Refresh | q: Quit"
         }
         Tab::Sessions => {
-            "↑/↓: Select | Enter: Resume/Fold | w: Resume in Dir | g: Group | z: Fold All | f: Filter | t: Tool | b: Build | a: Attach | x: Stop | q: Quit"
+            "↑/↓: Select | Enter: Attach/Resume/Fold | w: Resume in Dir | g: Group | z: Fold All | f: Filter | t: Tool | b: Build | a: Attach | x: Stop | q: Quit"
         }
         Tab::Workspaces => {
             "←/→/Space: Pane/Fold | ↑/↓: Move | Enter: Activate/Fold | g: Group | z: Fold All | n: New Profile | H: Hooks | b: Build | q: Quit"

@@ -910,6 +910,22 @@ impl App {
         }
     }
 
+    fn attach_effect_for_session(&self, sess: &AiSession) -> Option<UiEffect> {
+        let container = sess.live_container.as_ref()?;
+        let ws_disp = sess.display_workspace_full(&self.store);
+        let ws_short = ws_disp
+            .rsplit(['/', '\\'])
+            .find(|p| !p.is_empty())
+            .unwrap_or("ws");
+        Some(UiEffect::Attach {
+            container_id: container.id.clone(),
+            tmux_session: None,
+            label: format!("{}:{ws_short}", sess.tool.badge().to_ascii_lowercase()),
+            workspace_display: ws_disp,
+            profile: sess.profile.clone(),
+        })
+    }
+
     pub fn open_terminal_for_container(
         &mut self,
         container_id: String,
@@ -1253,25 +1269,13 @@ impl App {
             KeyCode::Char('a') => {
                 let selected = self.selected_session().cloned();
                 if let Some(sess) = selected {
-                    if let Some(container) = sess.live_container.clone() {
-                        let ws_disp = sess.display_workspace_full(&self.store);
-                        let ws_short = ws_disp
-                            .rsplit(['/', '\\'])
-                            .find(|p| !p.is_empty())
-                            .unwrap_or("ws");
-                        return Some(UiEffect::Attach {
-                            container_id: container.id,
-                            tmux_session: None,
-                            label: format!("{}:{ws_short}", sess.tool.badge().to_ascii_lowercase()),
-                            workspace_display: ws_disp,
-                            profile: sess.profile,
-                        });
-                    } else {
-                        self.status_message = Some(
-                            "Session has no running container. Press Enter to resume it in Docker."
-                                .into(),
-                        );
+                    if let Some(effect) = self.attach_effect_for_session(&sess) {
+                        return Some(effect);
                     }
+                    self.status_message = Some(
+                        "Session has no running container. Press Enter to resume it in Docker."
+                            .into(),
+                    );
                 }
             }
             KeyCode::Char('x') => {
@@ -1323,23 +1327,9 @@ impl App {
 
                 let selected = self.selected_session().cloned();
                 if let Some(sess) = selected {
-                    if sess.state_source == StateSource::Container && key.code == KeyCode::Enter {
-                        if let Some(container) = sess.live_container.clone() {
-                            let ws_disp = sess.display_workspace_full(&self.store);
-                            let ws_short = ws_disp
-                                .rsplit(['/', '\\'])
-                                .find(|p| !p.is_empty())
-                                .unwrap_or("ws");
-                            return Some(UiEffect::Attach {
-                                container_id: container.id,
-                                tmux_session: None,
-                                label: format!(
-                                    "{}:{ws_short}",
-                                    sess.tool.badge().to_ascii_lowercase()
-                                ),
-                                workspace_display: ws_disp,
-                                profile: sess.profile,
-                            });
+                    if key.code == KeyCode::Enter {
+                        if let Some(effect) = self.attach_effect_for_session(&sess) {
+                            return Some(effect);
                         }
                     }
 
@@ -3186,5 +3176,62 @@ mod tests {
         ));
         assert!(app.terminals.is_empty());
         assert_eq!(app.tab, Tab::Sessions);
+    }
+
+    #[test]
+    fn enter_on_live_session_attaches_while_offline_resumes_in_new_container() {
+        let tmp = TempDir::new().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let ws = home.join("app");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let store = ProfileStore::with_home(home);
+        let mut app = App::new(store, ws.clone(), Tab::Sessions);
+
+        let mut live = dummy_session(SessionTool::Claude, "sess-live");
+        live.host_workspace = Some(ws.clone());
+        live.host_workspace_exists = true;
+        live.state_source = StateSource::Transcript;
+        live.live_container = Some(RunningContainer {
+            id: "ctr-live-1".into(),
+            name: "ai-claude-app".into(),
+            image: "ai-claude:latest".into(),
+            status: "Up 2 minutes".into(),
+            tool: Some("claude".into()),
+            profile: Some("default".into()),
+            workspace: Some(ws.display().to_string()),
+            workspace_name: Some("app".into()),
+            session_id: Some("sess-live".into()),
+        });
+
+        let mut offline = dummy_session(SessionTool::Claude, "sess-offline");
+        offline.host_workspace = Some(ws.clone());
+        offline.host_workspace_exists = true;
+        offline.state_source = StateSource::Transcript;
+
+        app.apply_snapshot(Vec::new(), vec![live, offline], None);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+
+        // Select live session (row 1 after workspace group header)
+        app.sessions_selected = 1;
+        assert_eq!(app.selected_session().unwrap().session_id, "sess-live");
+        assert!(matches!(
+            app.handle_key(enter),
+            Some(UiEffect::Attach { container_id, .. }) if container_id == "ctr-live-1"
+        ));
+
+        // Pressing 'A' on live session still launches a new container explicitly in Auto mode
+        assert!(matches!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT)),
+            Some(UiEffect::Launch(opts)) if opts.tool == Tool::ClaudeAuto && opts.resume_session_id.as_deref() == Some("sess-live")
+        ));
+
+        // Select offline session (row 2) -> Enter spawns & resumes container
+        app.sessions_selected = 2;
+        assert_eq!(app.selected_session().unwrap().session_id, "sess-offline");
+        assert!(matches!(
+            app.handle_key(enter),
+            Some(UiEffect::Launch(opts)) if opts.resume_session_id.as_deref() == Some("sess-offline")
+        ));
     }
 }
