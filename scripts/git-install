@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export DEBIAN_FRONTEND=noninteractive
+
+echo "Installing latest Git via ppa:git-core/ppa..."
+
+_apt_update_ubuntu() {
+  if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+    apt-get update \
+      -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" \
+      -o Dir::Etc::sourceparts="-"
+  else
+    apt-get update
+  fi
+}
+
+_apt_update_ubuntu
+
+if ! command -v add-apt-repository >/dev/null 2>&1; then
+  apt-get install -y --no-install-recommends software-properties-common ca-certificates
+fi
+
+add-apt-repository -y -n ppa:git-core/ppa
+
+ppa_source=$(find /etc/apt/sources.list.d -maxdepth 1 -name 'git-core*ppa*' -printf '%f\n' | head -n 1 || true)
+if [ -n "$ppa_source" ] && [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+  apt-get update \
+    -o Dir::Etc::sourcelist="sources.list.d/${ppa_source}" \
+    -o Dir::Etc::sourceparts="-" \
+    -o APT::Get::List-Cleanup="0"
+else
+  apt-get update
+fi
+
+apt-get install -y git
+rm -rf /var/lib/apt/lists/*
+
+echo "Git installation complete: $(git --version)"
