@@ -12,7 +12,7 @@ fi
 echo "=== Verifying Container Setup for: $TOOL_NAME ==="
 
 # Check common terminal utilities
-for cmd in tmux htop lazygit gh start-tmux-layout; do
+for cmd in git tmux htop lazygit gh start-tmux-layout; do
   if command -v "$cmd" >/dev/null 2>&1; then
     echo "✔ Utility '$cmd' is installed and accessible."
   else
@@ -20,6 +20,36 @@ for cmd in tmux htop lazygit gh start-tmux-layout; do
     exit 1
   fi
 done
+
+# Verify git version >= 2.45 and reftable ref backend support
+git_version=$(git --version | awk '{print $3}')
+git_major=$(echo "$git_version" | cut -d. -f1)
+git_minor=$(echo "$git_version" | cut -d. -f2)
+if [ "$git_major" -gt 2 ] || { [ "$git_major" -eq 2 ] && [ "$git_minor" -ge 45 ]; }; then
+  echo "✔ git version $git_version meets minimum requirement (>= 2.45)."
+else
+  echo "✘ ERROR: git version $git_version is too old (< 2.45; reftable unsupported)!" >&2
+  exit 1
+fi
+
+tmp_reftable_repo=$(mktemp -d)
+trap 'rm -rf "$tmp_reftable_repo"' EXIT
+git init --ref-format=reftable "$tmp_reftable_repo" >/dev/null 2>&1
+if [ ! -d "$tmp_reftable_repo/.git/reftable" ]; then
+  echo "✘ ERROR: git init --ref-format=reftable did not create .git/reftable!" >&2
+  exit 1
+fi
+git -C "$tmp_reftable_repo" config user.name "Verify Bot"
+git -C "$tmp_reftable_repo" config user.email "verify@example.com"
+git -C "$tmp_reftable_repo" commit --allow-empty -m "reftable test" >/dev/null
+git -C "$tmp_reftable_repo" status --short >/dev/null
+git -C "$tmp_reftable_repo" branch --show-current >/dev/null
+git -C "$tmp_reftable_repo" diff --stat >/dev/null
+git -C "$tmp_reftable_repo" stash list >/dev/null
+git -C "$tmp_reftable_repo" log -n 1 --oneline >/dev/null
+rm -rf "$tmp_reftable_repo"
+trap - EXIT
+echo "✔ git reftable ref backend verified."
 
 # Validate start-tmux-layout syntax
 if bash -n /usr/local/bin/start-tmux-layout; then

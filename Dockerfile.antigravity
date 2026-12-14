@@ -10,6 +10,10 @@ RUN chmod +x /usr/local/bin/apt-install
 RUN apt-install $(cat /usr/local/share/apt-packages-common) \
     ca-certificates
 
+# Install latest Git (>= 2.45 for reftable support) via git-core PPA
+COPY scripts/git-install /usr/local/bin/git-install
+RUN chmod +x /usr/local/bin/git-install && git-install
+
 # Install lazygit
 COPY scripts/lazygit-install /usr/local/bin/lazygit-install
 RUN chmod +x /usr/local/bin/lazygit-install && lazygit-install

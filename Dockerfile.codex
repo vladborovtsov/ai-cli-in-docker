@@ -15,6 +15,10 @@ RUN . /root/.nvm/nvm.sh && npm install -g @openai/codex
 # Install supplementary tools
 RUN apt-install $(cat /usr/local/share/apt-packages-common)
 
+# Install latest Git (>= 2.45 for reftable support) via git-core PPA
+COPY scripts/git-install /usr/local/bin/git-install
+RUN chmod +x /usr/local/bin/git-install && git-install
+
 # Install lazygit
 COPY scripts/lazygit-install /usr/local/bin/lazygit-install
 RUN chmod +x /usr/local/bin/lazygit-install && lazygit-install
