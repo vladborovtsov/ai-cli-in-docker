@@ -7,7 +7,7 @@ use crate::tui::grouping::{
 use crate::tui::terminal::EmbeddedTerminal;
 use crate::tui::{
     ActiveBuild, App, BuildModal, DirPromptModal, DirPromptPurpose, LaunchAction,
-    ProfilePickerModal, SessionFilter, Tab, WorkspacePane,
+    ProfilePickerModal, SessionFilter, Tab, TerminalSwitcherModal, WorkspacePane,
 };
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -22,7 +22,8 @@ pub fn render(frame: &mut Frame, app: &App) {
         || app.build_modal.is_some()
         || app.creating_profile_input.is_some()
         || app.profile_picker_modal.is_some()
-        || app.dir_prompt_modal.is_some();
+        || app.dir_prompt_modal.is_some()
+        || app.terminal_switcher_modal.is_some();
 
     if app.tab == Tab::Terminal && !app.terminals.is_empty() {
         render_embedded_terminal_workspace(frame, app, modal_open);
@@ -58,6 +59,8 @@ pub fn render(frame: &mut Frame, app: &App) {
         render_profile_picker_modal(frame, app, modal);
     } else if let Some(modal) = &app.dir_prompt_modal {
         render_dir_prompt_modal(frame, app, modal);
+    } else if let Some(modal) = &app.terminal_switcher_modal {
+        render_terminal_switcher_modal(frame, app, modal);
     }
 }
 
@@ -1019,7 +1022,10 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         }
     };
     let help = if !app.terminals.is_empty() && app.tab != Tab::Terminal {
-        format!("{base_help} | F12/Ctrl+\\: Terminal ({})", app.terminals.len())
+        format!(
+            "{base_help} | Ctrl+\\/F12: Terminal ({}) | Ctrl+]: Tabs",
+            app.terminals.len()
+        )
     } else {
         base_help.to_string()
     };
@@ -1127,6 +1133,70 @@ fn render_empty_terminal_tab(frame: &mut Frame, area: Rect) {
     frame.render_widget(panel, area);
 }
 
+struct TerminalLiveBadge {
+    dot: &'static str,
+    chip_tag: Option<&'static str>,
+    detail_label: String,
+    color: Color,
+    is_perm: bool,
+}
+
+fn terminal_live_badge(app: &App, term: &EmbeddedTerminal) -> TerminalLiveBadge {
+    if term.is_exited() {
+        let detail = term
+            .exit_code
+            .map(|c| format!("EXIT {c}"))
+            .unwrap_or_else(|| "EXIT".to_string());
+        return TerminalLiveBadge {
+            dot: "×",
+            chip_tag: Some("[EXIT]"),
+            detail_label: detail,
+            color: Color::DarkGray,
+            is_perm: false,
+        };
+    }
+
+    match app.session_for_terminal(term).map(|s| &s.state) {
+        Some(st @ SessionState::WaitingPermission { .. }) => TerminalLiveBadge {
+            dot: "!",
+            chip_tag: Some("[PERM!]"),
+            detail_label: st.short_label(),
+            color: Color::Red,
+            is_perm: true,
+        },
+        Some(st @ SessionState::RunningTool { .. }) => TerminalLiveBadge {
+            dot: "●",
+            chip_tag: Some("[TOOL]"),
+            detail_label: st.short_label(),
+            color: Color::Yellow,
+            is_perm: false,
+        },
+        Some(st @ SessionState::Thinking) => TerminalLiveBadge {
+            dot: "●",
+            chip_tag: Some("[THINK]"),
+            detail_label: st.short_label(),
+            color: Color::Cyan,
+            is_perm: false,
+        },
+        Some(SessionState::WaitingForInput) | Some(SessionState::Idle) | None => {
+            TerminalLiveBadge {
+                dot: "●",
+                chip_tag: None,
+                detail_label: "LIVE".to_string(),
+                color: Color::Green,
+                is_perm: false,
+            }
+        }
+        Some(SessionState::Ended) => TerminalLiveBadge {
+            dot: "●",
+            chip_tag: None,
+            detail_label: "ENDED".to_string(),
+            color: Color::DarkGray,
+            is_perm: false,
+        },
+    }
+}
+
 fn render_embedded_terminal_workspace(frame: &mut Frame, app: &App, modal_open: bool) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -1141,7 +1211,7 @@ fn render_embedded_terminal_workspace(frame: &mut Frame, app: &App, modal_open: 
         .active_terminal_idx
         .min(app.terminals.len().saturating_sub(1));
 
-    // Top 1-line bar: open terminal tabs + global PERM alert + return shortcut
+    // Top 1-line bar: open terminal tabs + per-tab live state + global PERM alert + return shortcut
     let mut top_spans: Vec<Span> = vec![Span::styled(
         " AI Terminal ",
         Style::default()
@@ -1152,17 +1222,31 @@ fn render_embedded_terminal_workspace(frame: &mut Frame, app: &App, modal_open: 
 
     for (i, term) in app.terminals.iter().enumerate() {
         let is_active = i == active_idx;
-        let dot = if term.is_exited() { "×" } else { "●" };
-        let chip = format!(" {dot} {}:{} ", i + 1, term.label);
-        let style = if is_active {
+        let badge = terminal_live_badge(app, term);
+        let tag_suffix = badge
+            .chip_tag
+            .map(|t| format!(" {t}"))
+            .unwrap_or_default();
+        let chip = format!(" {} {}:{}{} ", badge.dot, i + 1, term.label, tag_suffix);
+        let style = if is_active && badge.is_perm {
+            Style::default()
+                .fg(Color::White)
+                .bg(Color::Red)
+                .add_modifier(Modifier::BOLD)
+        } else if is_active {
             Style::default()
                 .fg(Color::Black)
                 .bg(Color::Yellow)
                 .add_modifier(Modifier::BOLD)
+        } else if badge.is_perm {
+            Style::default()
+                .fg(Color::White)
+                .bg(Color::Red)
+                .add_modifier(Modifier::BOLD)
         } else if term.is_exited() {
             Style::default().fg(Color::DarkGray).bg(Color::Black)
         } else {
-            Style::default().fg(Color::White).bg(Color::DarkGray)
+            Style::default().fg(badge.color).bg(Color::DarkGray)
         };
         top_spans.push(Span::raw(" "));
         top_spans.push(Span::styled(chip, style));
@@ -1244,7 +1328,7 @@ fn render_embedded_terminal_workspace(frame: &mut Frame, app: &App, modal_open: 
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                " | F11 / Ctrl+PgDn: Switch Terminal | Ctrl+Alt+W: Close Tab | Ctrl+B d: Detach tmux",
+                " | Ctrl+]: Switcher | Ctrl+6/F11: Next Tab | Ctrl+Alt+W: Close | Ctrl+B d: Detach",
                 Style::default().fg(Color::DarkGray),
             ),
         ])
@@ -1455,6 +1539,140 @@ fn render_profile_picker_modal(frame: &mut Frame, app: &App, modal: &ProfilePick
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Yellow))
                 .title(" Choose Profile "),
+        )
+        .wrap(Wrap { trim: false });
+    frame.render_widget(widget, area);
+}
+
+fn render_terminal_switcher_modal(
+    frame: &mut Frame,
+    app: &App,
+    modal: &TerminalSwitcherModal,
+) {
+    let total = app.terminals.len();
+    let max_items = total.min(8).max(1);
+    let rows_per_item = 2usize;
+    let desired_height = (max_items * rows_per_item + 5) as u16;
+    let height = desired_height
+        .min(frame.area().height.saturating_sub(2))
+        .max(7);
+    let width_pct = if frame.area().width < 90 { 90 } else { 72 };
+    let area = centered_rect(width_pct, height, frame.area());
+    frame.render_widget(Clear, area);
+
+    let active_idx = app.active_terminal_idx.min(total.saturating_sub(1));
+    let selected = modal.selected.min(total.saturating_sub(1));
+    let start = selected.saturating_sub(max_items.saturating_sub(1));
+
+    let mut lines: Vec<Line> = vec![Line::from(Span::styled(
+        format!(
+            "Switch attached terminal ({total} open) — active: {}",
+            active_idx + 1
+        ),
+        Style::default().fg(Color::White),
+    ))];
+
+    for offset in 0..max_items {
+        let idx = start + offset;
+        let Some(term) = app.terminals.get(idx) else {
+            break;
+        };
+        let is_selected = idx == selected;
+        let is_active = idx == active_idx;
+        let badge = terminal_live_badge(app, term);
+        let marker = if is_selected { "▸" } else { " " };
+        let active_mark = if is_active { "*" } else { " " };
+
+        let matched_sess = app.session_for_terminal(term);
+        let branch_suffix = matched_sess
+            .and_then(|s| s.git_branch.as_deref())
+            .map(|b| format!(" · {b}"))
+            .unwrap_or_default();
+
+        if is_selected {
+            let row_style = Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD);
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "{marker}{active_mark}[{}] {}  [{}]  {} ({}{})",
+                    idx + 1,
+                    term.label,
+                    badge.detail_label,
+                    term.workspace_display,
+                    term.profile,
+                    branch_suffix,
+                ),
+                row_style,
+            )));
+        } else {
+            let mut spans = vec![
+                Span::raw(format!("{marker}{active_mark}[{}] ", idx + 1)),
+                Span::styled(
+                    term.label.clone(),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled(
+                    format!("[{}]", badge.detail_label),
+                    if badge.is_perm {
+                        Style::default()
+                            .fg(Color::White)
+                            .bg(Color::Red)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(badge.color)
+                    },
+                ),
+                Span::styled(
+                    format!(
+                        "  {} ({}{})",
+                        term.workspace_display, term.profile, branch_suffix
+                    ),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ];
+            if is_active {
+                spans.push(Span::styled(
+                    "  [active]",
+                    Style::default().fg(Color::Cyan),
+                ));
+            }
+            lines.push(Line::from(spans));
+        }
+
+        let detail = matched_sess
+            .map(|s| {
+                let name = s.display_session_name();
+                let preview = s.title();
+                format!("     {name} — {preview}")
+            })
+            .unwrap_or_else(|| format!("     container {}", term.container_id));
+        lines.push(Line::from(Span::styled(
+            detail,
+            Style::default().fg(if is_selected {
+                Color::White
+            } else {
+                Color::DarkGray
+            }),
+        )));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Enter / 1-9: Switch | Tab / Ctrl+]: Next | Shift+Tab: Prev | Esc: Close",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    let widget = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan))
+                .title(" Attached Terminals (Ctrl+]) "),
         )
         .wrap(Wrap { trim: false });
     frame.render_widget(widget, area);

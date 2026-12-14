@@ -311,13 +311,13 @@ fn ctrl_char_byte(c: char) -> Option<u8> {
     match c {
         'a'..='z' => Some((c as u8) - b'a' + 1),
         'A'..='Z' => Some((c as u8) - b'A' + 1),
-        '@' | ' ' => Some(0x00),
-        '[' => Some(0x1b),
-        '\\' => Some(0x1c),
-        ']' => Some(0x1d),
-        '^' => Some(0x1e),
-        '_' | '/' => Some(0x1f),
-        '?' => Some(0x7f),
+        '@' | ' ' | '2' => Some(0x00),
+        '[' | '3' => Some(0x1b),
+        '\\' | '4' => Some(0x1c),
+        ']' | '5' => Some(0x1d),
+        '^' | '6' => Some(0x1e),
+        '_' | '/' | '7' => Some(0x1f),
+        '?' | '8' => Some(0x7f),
         _ => None,
     }
 }

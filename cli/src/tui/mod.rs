@@ -239,6 +239,10 @@ impl ActiveBuild {
     }
 }
 
+pub struct TerminalSwitcherModal {
+    pub selected: usize,
+}
+
 enum SessionSelectionKey {
     Group(String),
     Session(SessionTool, String),
@@ -302,6 +306,7 @@ pub struct App {
     pub profile_picker_modal: Option<ProfilePickerModal>,
     pub build_modal: Option<BuildModal>,
     pub active_build: Option<ActiveBuild>,
+    pub terminal_switcher_modal: Option<TerminalSwitcherModal>,
     pub should_quit: bool,
 }
 
@@ -353,6 +358,7 @@ impl App {
             profile_picker_modal: None,
             build_modal: None,
             active_build: None,
+            terminal_switcher_modal: None,
             should_quit: false,
         };
         app.refresh_local_config();
@@ -672,8 +678,8 @@ impl App {
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Option<UiEffect> {
-        let is_toggle_terminal = key.code == KeyCode::F(12)
-            || (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('\\'));
+        let is_toggle_terminal = is_terminal_toggle_key(key);
+        let is_switcher_key = is_terminal_switcher_key(key);
 
         // Embedded Terminal tab captures nearly all keys directly — EXCEPT when a modal overlay is open,
         // or when switching back to the Manager with F12 / Ctrl+\, cycling terminals, or closing an ended tab.
@@ -681,30 +687,24 @@ impl App {
             || self.build_modal.is_some()
             || self.dir_prompt_modal.is_some()
             || self.profile_picker_modal.is_some()
-            || self.creating_profile_input.is_some();
+            || self.creating_profile_input.is_some()
+            || self.terminal_switcher_modal.is_some();
 
         if self.tab == Tab::Terminal && !modal_open && !self.terminals.is_empty() {
             if is_toggle_terminal {
                 self.tab = self.prev_manager_tab;
                 return None;
             }
-            if key.code == KeyCode::F(11)
-                || (key.modifiers.contains(KeyModifiers::CONTROL)
-                    && key.code == KeyCode::PageDown)
-            {
-                if self.terminals.len() > 1 {
-                    self.active_terminal_idx = (self.active_terminal_idx + 1) % self.terminals.len();
-                }
+            if is_switcher_key {
+                self.open_terminal_switcher();
                 return None;
             }
-            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::PageUp {
-                if self.terminals.len() > 1 {
-                    self.active_terminal_idx = if self.active_terminal_idx == 0 {
-                        self.terminals.len() - 1
-                    } else {
-                        self.active_terminal_idx - 1
-                    };
-                }
+            if is_terminal_next_key(key) {
+                self.cycle_terminal(true);
+                return None;
+            }
+            if is_terminal_prev_key(key) {
+                self.cycle_terminal(false);
                 return None;
             }
             if key.modifiers.contains(KeyModifiers::CONTROL)
@@ -815,6 +815,17 @@ impl App {
             return None;
         }
 
+        // Handle Terminal Quick-Switch modal if active
+        if self.terminal_switcher_modal.is_some() {
+            return self.handle_terminal_switcher_key(key);
+        }
+
+        // Open Terminal Quick-Switch modal with Ctrl+] from any tab when terminals are open
+        if is_switcher_key {
+            self.open_terminal_switcher();
+            return None;
+        }
+
         // Toggle back into Tab::Terminal with F12 / Ctrl+\ when terminals are open
         if is_toggle_terminal {
             if self.tab == Tab::Terminal {
@@ -890,24 +901,141 @@ impl App {
         self.tab = next;
     }
 
+    fn clamp_terminal_indices(&mut self) {
+        if self.terminals.is_empty() {
+            self.active_terminal_idx = 0;
+            self.terminal_switcher_modal = None;
+            if self.tab == Tab::Terminal {
+                self.tab = self.prev_manager_tab;
+            }
+        } else {
+            let max_idx = self.terminals.len() - 1;
+            if self.active_terminal_idx > max_idx {
+                self.active_terminal_idx = max_idx;
+            }
+            if let Some(modal) = &mut self.terminal_switcher_modal {
+                if modal.selected > max_idx {
+                    modal.selected = max_idx;
+                }
+            }
+        }
+    }
+
     pub fn close_active_terminal(&mut self) {
         if self.terminals.is_empty() {
             return;
         }
         let idx = self.active_terminal_idx.min(self.terminals.len() - 1);
         let removed = self.terminals.remove(idx);
-        if self.terminals.is_empty() {
-            self.active_terminal_idx = 0;
-            if self.tab == Tab::Terminal {
-                self.tab = self.prev_manager_tab;
-            }
+        let was_last = self.terminals.is_empty();
+        self.clamp_terminal_indices();
+        if was_last {
             self.status_message = Some(format!(
                 "Closed terminal tab '{}' (container {} stays running unless stopped).",
                 removed.label, removed.container_id
             ));
-        } else if self.active_terminal_idx >= self.terminals.len() {
-            self.active_terminal_idx = self.terminals.len() - 1;
         }
+    }
+
+    /// Finds the tracked `AiSession` currently matched to this terminal's container.
+    pub fn session_for_terminal(&self, term: &EmbeddedTerminal) -> Option<&AiSession> {
+        self.all_sessions.iter().find(|s| {
+            s.live_container.as_ref().is_some_and(|c| {
+                c.id == term.container_id
+                    || c.id.starts_with(&term.container_id)
+                    || term.container_id.starts_with(&c.id)
+            })
+        })
+    }
+
+    pub fn cycle_terminal(&mut self, forward: bool) {
+        let len = self.terminals.len();
+        if len <= 1 {
+            return;
+        }
+        self.active_terminal_idx = if forward {
+            (self.active_terminal_idx + 1) % len
+        } else if self.active_terminal_idx == 0 {
+            len - 1
+        } else {
+            self.active_terminal_idx - 1
+        };
+    }
+
+    pub fn open_terminal_switcher(&mut self) {
+        let len = self.terminals.len();
+        if len == 0 {
+            self.status_message = Some(
+                "No open terminal tabs yet. Launch a tool or press 'a' on a live session.".into(),
+            );
+            return;
+        }
+        let active = self.active_terminal_idx.min(len - 1);
+        let selected = if self.tab == Tab::Terminal && len > 1 {
+            (active + 1) % len
+        } else {
+            active
+        };
+        self.terminal_switcher_modal = Some(TerminalSwitcherModal { selected });
+    }
+
+    fn handle_terminal_switcher_key(&mut self, key: KeyEvent) -> Option<UiEffect> {
+        let len = self.terminals.len();
+        if len == 0 {
+            self.terminal_switcher_modal = None;
+            return None;
+        }
+
+        if is_terminal_toggle_key(key) {
+            self.terminal_switcher_modal = None;
+            if self.tab == Tab::Terminal {
+                self.tab = self.prev_manager_tab;
+            }
+            return None;
+        }
+
+        if is_terminal_switcher_key(key) {
+            if let Some(modal) = &mut self.terminal_switcher_modal {
+                modal.selected = (modal.selected + 1) % len;
+            }
+            return None;
+        }
+
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.terminal_switcher_modal = None;
+            }
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
+                if let Some(modal) = &mut self.terminal_switcher_modal {
+                    modal.selected = if modal.selected == 0 {
+                        len - 1
+                    } else {
+                        modal.selected - 1
+                    };
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                if let Some(modal) = &mut self.terminal_switcher_modal {
+                    modal.selected = (modal.selected + 1) % len;
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(modal) = self.terminal_switcher_modal.take() {
+                    self.active_terminal_idx = modal.selected.min(len - 1);
+                    self.switch_tab(Tab::Terminal);
+                }
+            }
+            KeyCode::Char(d @ '1'..='9') => {
+                let idx = (d as u8 - b'1') as usize;
+                if idx < len {
+                    self.terminal_switcher_modal = None;
+                    self.active_terminal_idx = idx;
+                    self.switch_tab(Tab::Terminal);
+                }
+            }
+            _ => {}
+        }
+        None
     }
 
     fn attach_effect_for_session(&self, sess: &AiSession) -> Option<UiEffect> {
@@ -984,14 +1112,7 @@ impl App {
                 any_exited = true;
                 if self.terminals[i].exit_code == Some(0) {
                     let removed = self.terminals.remove(i);
-                    if self.terminals.is_empty() {
-                        self.active_terminal_idx = 0;
-                        if self.tab == Tab::Terminal {
-                            self.tab = self.prev_manager_tab;
-                        }
-                    } else if self.active_terminal_idx >= self.terminals.len() {
-                        self.active_terminal_idx = self.terminals.len() - 1;
-                    }
+                    self.clamp_terminal_indices();
                     self.status_message = Some(format!(
                         "Terminal '{}' detached/ended.",
                         removed.label
@@ -2408,6 +2529,33 @@ pub fn run_tui(store: ProfileStore, workspace: PathBuf, initial_tab: Tab) -> Res
     result
 }
 
+fn is_terminal_toggle_key(key: KeyEvent) -> bool {
+    // Note: on Unix terminals without Kitty/CSI-u, crossterm decodes raw 0x1c (Ctrl+\) as Ctrl+'4'.
+    key.code == KeyCode::F(12)
+        || (key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('\\') | KeyCode::Char('4')))
+}
+
+fn is_terminal_switcher_key(key: KeyEvent) -> bool {
+    // Note: on Unix terminals without Kitty/CSI-u, crossterm decodes raw 0x1d (Ctrl+]) as Ctrl+'5'.
+    key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char(']') | KeyCode::Char('5'))
+}
+
+fn is_terminal_next_key(key: KeyEvent) -> bool {
+    // Note: crossterm decodes raw 0x1e (Ctrl+^ / Ctrl+6) as Ctrl+'6'.
+    key.code == KeyCode::F(11)
+        || (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::PageDown)
+        || (key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('^') | KeyCode::Char('6')))
+        || (key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Right)
+}
+
+fn is_terminal_prev_key(key: KeyEvent) -> bool {
+    (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::PageUp)
+        || (key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Left)
+}
+
 fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
@@ -3102,7 +3250,7 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
 
         let store = ProfileStore::with_home(home);
-        let mut app = App::new(store, ws, Tab::Sessions);
+        let mut app = App::new(store, ws.clone(), Tab::Sessions);
 
         // Spawn two lightweight interactive PTYs
         let mut cmd1 = portable_pty::CommandBuilder::new("sh");
@@ -3151,10 +3299,15 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::CONTROL));
         assert_eq!(app.active_terminal_idx, 0);
 
-        // Ctrl+\ returns to prev_manager_tab (Tab::Sessions) leaving terminals alive; F12 returns to Terminal
-        app.handle_key(KeyEvent::new(KeyCode::Char('\\'), KeyModifiers::CONTROL));
+        // Ctrl+\ returns to prev_manager_tab (Tab::Sessions) leaving terminals alive; F12 returns to Terminal.
+        // Test both Char('\\') (CSI-u/Windows) and Char('4') (crossterm Unix raw 0x1c).
+        app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::CONTROL));
         assert_eq!(app.tab, Tab::Sessions);
         assert_eq!(app.terminals.len(), 2);
+        app.handle_key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE));
+        assert_eq!(app.tab, Tab::Terminal);
+        app.handle_key(KeyEvent::new(KeyCode::Char('\\'), KeyModifiers::CONTROL));
+        assert_eq!(app.tab, Tab::Sessions);
         app.handle_key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE));
         assert_eq!(app.tab, Tab::Terminal);
 
@@ -3232,6 +3385,115 @@ mod tests {
         assert!(matches!(
             app.handle_key(enter),
             Some(UiEffect::Launch(opts)) if opts.resume_session_id.as_deref() == Some("sess-offline")
+        ));
+    }
+
+    #[test]
+    fn terminal_switcher_modal_opens_steps_jumps_by_number_and_direct_cycles() {
+        let tmp = TempDir::new().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let ws = home.join("demo");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let store = ProfileStore::with_home(home);
+        let mut app = App::new(store, ws.clone(), Tab::Sessions);
+
+        // No open terminals yet -> Ctrl+] sets helpful status without opening modal
+        app.handle_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::CONTROL));
+        assert!(app.terminal_switcher_modal.is_none());
+        assert!(app.status_message.as_deref().unwrap().contains("No open terminal"));
+
+        for idx in 1..=3 {
+            let mut cmd = portable_pty::CommandBuilder::new("cat");
+            cmd.arg("-");
+            let term = EmbeddedTerminal::spawn_command(
+                idx,
+                format!("ctr-{idx}"),
+                format!("claude:ws{idx}"),
+                format!("~/ws{idx}"),
+                "default".into(),
+                None,
+                cmd,
+                24,
+                80,
+            )
+            .unwrap();
+            app.terminals.push(term);
+        }
+        app.active_terminal_idx = 0;
+        app.switch_tab(Tab::Terminal);
+
+        // Direct cycling inside Tab 4: Ctrl+6 / Alt+Right (next) & Alt+Left (prev) with wraparound
+        app.handle_key(KeyEvent::new(KeyCode::Char('6'), KeyModifiers::CONTROL));
+        assert_eq!(app.active_terminal_idx, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
+        assert_eq!(app.active_terminal_idx, 2);
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
+        assert_eq!(app.active_terminal_idx, 0);
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT));
+        assert_eq!(app.active_terminal_idx, 2);
+        app.active_terminal_idx = 0;
+
+        // Ctrl+] (crossterm raw 0x1d -> Ctrl+'5') opens switcher pre-selecting next terminal (1)
+        app.handle_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::CONTROL));
+        assert_eq!(app.terminal_switcher_modal.as_ref().unwrap().selected, 1);
+
+        // Stepping via Ctrl+] / Tab / Shift+Tab wraps cleanly
+        app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL));
+        assert_eq!(app.terminal_switcher_modal.as_ref().unwrap().selected, 2);
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.terminal_switcher_modal.as_ref().unwrap().selected, 0);
+        app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(app.terminal_switcher_modal.as_ref().unwrap().selected, 2);
+
+        // Enter selects idx 2 and closes modal
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.terminal_switcher_modal.is_none());
+        assert_eq!(app.active_terminal_idx, 2);
+        assert_eq!(app.tab, Tab::Terminal);
+
+        // Switch back to Sessions via Ctrl+\, open switcher with Ctrl+], and jump directly to tab 2 via '2'
+        app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::CONTROL));
+        assert_eq!(app.tab, Tab::Sessions);
+        app.handle_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::CONTROL));
+        assert_eq!(app.terminal_switcher_modal.as_ref().unwrap().selected, 2);
+        app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        assert!(app.terminal_switcher_modal.is_none());
+        assert_eq!(app.tab, Tab::Terminal);
+        assert_eq!(app.active_terminal_idx, 1);
+
+        // Esc dismisses switcher without changing active tab
+        app.handle_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::CONTROL));
+        assert!(app.terminal_switcher_modal.is_some());
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.terminal_switcher_modal.is_none());
+        assert_eq!(app.active_terminal_idx, 1);
+
+        // Verify per-tab live session state correlation by container ID prefix
+        let mut sess = dummy_session(SessionTool::Claude, "s-perm");
+        sess.state = SessionState::WaitingPermission {
+            tool: Some("Bash".into()),
+            message: None,
+        };
+        sess.live_container = Some(RunningContainer {
+            id: "ctr-2-full-hash".into(),
+            name: "ai-claude-ws2".into(),
+            image: "ai-claude:latest".into(),
+            status: "Up 1m".into(),
+            tool: Some("claude".into()),
+            profile: Some("default".into()),
+            workspace: Some(ws.display().to_string()),
+            workspace_name: Some("demo".into()),
+            session_id: Some("s-perm".into()),
+        });
+        app.all_sessions = vec![sess];
+        let matched = app.session_for_terminal(&app.terminals[1]).unwrap();
+        assert!(matches!(
+            matched.state,
+            SessionState::WaitingPermission {
+                tool: Some(ref tool),
+                ..
+            } if tool == "Bash"
         ));
     }
 }
