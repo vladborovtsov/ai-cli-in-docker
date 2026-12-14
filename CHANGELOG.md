@@ -1,0 +1,60 @@
+# Changelog
+
+Notable changes introduced on the `rust` branch (`cli/` — the cross-platform `ai-docker` Rust CLI and `ratatui` TUI) since `master`.
+
+---
+
+## [Unreleased] — `rust` Branch
+
+### Added
+
+#### 1. `ai-docker` Rust CLI & Interactive 4-Tab TUI (`cli/`)
+- **Tab 1 — `Launch` (IDE Start Screen)**:
+  - Unified Setup card with interactive workspace folder picker/creator (`w`, supporting `Tab` autocomplete and `Ctrl+B` visual directory browser), profile switcher (`p`), per-workspace SSH toggle (`s`), Claude hooks toggle (`h`), and inline segmented **Session** mode switch (`New Session` [default] vs `Continue Most Recent`, `c` / `←` / `→`).
+  - Launches any tool (`claude`, `claude-auto`, `claude-dangerous`, `codex`, `opencode`, `antigravity`) directly into an embedded terminal tab.
+  - Displays live Docker image build status, build date, and relative age (`Built (YYYY-MM-DD · age)`), active containers, and startup loading indicators while the initial background snapshot loads.
+- **Tab 2 — `AI Sessions` (External Session Tracker & Inspector)**:
+  - Aggregates historical and live sessions across all **4 AI CLIs** outside the containers using a read-only background scanner (`1.5s` async refresh + mtime/WAL parse caching):
+    - **Claude Code**: `projects/**/*.jsonl` + `sessions-index.json` (including `/rename` custom titles & slugs) + optional non-destructive lifecycle hooks (`ai-docker hooks install`) for real-time tool & permission alerts (`WaitingPermission`).
+    - **OpenAI Codex**: Modern & legacy `sessions/**/rollout-*.jsonl` (prompts, tool calls, token totals, git branch, `cwd`), automatically filtering blank empty sessions while retaining live/titled ones.
+    - **OpenCode**: Read-only `opencode.db` SQLite queries + WAL invalidation + legacy JSON session fallback.
+    - **Antigravity CLI**: `brain/**/transcript.jsonl` + `cache/last_conversations.json`.
+  - Collapsible grouping (`g` cycles `Workspace` / `Profile` / `Tool` / `Flat`; `z` folds/unfolds all; `←`/`→`/`Space` expands/collapses).
+  - Filter stack: **Status filter** (`f`: `All` / `Live Only` / `Current Workspace`), **Tool filter** (`t`), **Project Scope** (`p` or jumped from Tab 3 `s`), and live incremental multi-word **`/` search**.
+  - Resumes historical sessions (`Enter`, `A`/`D` for Claude Auto/Dangerous, `w` for **Resume in Another Directory** when host dirs move or go missing) and re-attaches directly to already-running containers (`Enter` / `a`).
+- **Tab 3 — `Workspaces` (Recent Projects & Profiles)**:
+  - Collapsible grouping for recent projects (`g`: `Profile` / `Parent Dir` / `Flat`), pinning the active profile first and showing per-profile Claude hook badges.
+  - Inline per-project session badges (`· N sess` / `· N sess · M live`) and a live right-bottom **Project Sessions Preview** panel.
+  - Press **`s`** on any highlighted project to open **Tab 2** pre-scoped to that project; press **`/`** to search recent projects incrementally.
+  - Manage profiles (`n` to create, `Enter` to activate) and toggle Claude tracking hooks per profile (`H`).
+- **Tab 4 — `Terminal` (Embedded PTY Workspace)**:
+  - Embeds live `docker exec -it ... tmux attach` sessions directly inside the TUI using `portable-pty` and `vt100` (`10,000`-line host scrollback buffer).
+  - Supports multi-tab terminal multiplexing, **`Ctrl+]` Quick-Switch modal** (showing per-tab live/permission badges, branch, `[SSH: ON/OFF]`, and `1-9` jump), **`Ctrl+\` / `F12`** Manager/Terminal flip, **`Ctrl+6` / `F11`** tab cycling, and **`Ctrl+Alt+W`** / clean detach close.
+  - Live terminal resize propagation, UTF-8 + DEC Special Graphics (`ESC ( 0`) box-drawing translation, and protocol-aware **mouse capture** (`F9` / `Ctrl+_` switches to `[SEL MODE]` for native drag selection).
+  - **Native Bracketed Paste Mode** (`EnableBracketedPaste` + `DECSET ?2004h` tracking + chunked `4096`-byte FIFO PTY writer queue) so huge multiline clipboard pastes arrive atomically as `[Pasted text ...]` in Claude Code instead of splitting into multiple Enter-submitted messages. Also handles paste into `/` search and modal text inputs.
+
+#### 2. Per-Container SSH Isolation & Bottom-Line Indicator (`Ctrl+]` → `s`)
+- Tracks `ai-docker.ssh=true|false` container labels (and inspects `Config/Env` / mounts for legacy containers).
+- Displays a flush-right **`[SSH: ON]`** / **`[SSH: OFF]`** indicator in both Tab 4 and Manager Tab footers.
+- Containers with SSH OFF mount no host SSH socket at all; toggling SSH from **`Ctrl+]` → `s`** prompts for confirmation, persists the workspace SSH setting, cleanly stops & relaunches the container with the resumed session, and re-attaches in place at the same Tab 4 slot.
+
+#### 3. Session Suspend / Restore & `o` Options Modal
+- Interactive **`o` Options Modal** persisting settings in `~/.ai-docker-profiles/options.json`:
+  - **On quit** (3-way segmented switch): `Stop & Save` (default — saves `~/.ai-docker-profiles/suspended-sessions.json` with exact tool mode, session ID, workspace, SSH state, and Tab 4 order, then stops containers), `Keep Running`, or `Stop (No Restore)`.
+  - **Tab 1 launch**: `New Session` / `Continue Most Recent`.
+  - **Auto-restore on startup** and **Re-open Tab 4 terminals on restore** toggles.
+  - **Recent projects limit**: default is `100` (configurable via inline presets `30`, `50`, `100`, `200`, `500` or `AI_DOCKER_MAX_RECENTS`).
+  - Quick actions: **`S`** (Stop, Save & Quit Now), **`R`** (Restore Saved Snapshot), **`X`** (Discard Saved Snapshot).
+
+#### 4. Embedded Docker Build Modal (`b`) & CLI Subcommands
+- Press **`b`** from any Manager tab to build/rebuild `claude`, `antigravity`, `codex`, `opencode`, or `all` with streaming ANSI-cleaned logs, optional `--no-cache`, cancellation, and automatic repository discovery (`ai-docker build`).
+- Added headless CLI subcommands:
+  - `ai-docker sessions [--profile] [--tool] [--live] [--json] [-n <limit>]`
+  - `ai-docker launch <tool> [--resume <id>] [-c|--continue-recent] [--ssh|--no-ssh] [--dry-run]`
+  - `ai-docker attach <id-or-session>`
+  - `ai-docker hooks <install|uninstall|status> [--profile] [--all]`
+  - `ai-docker profiles [name]`
+  - `ai-docker build <claude|antigravity|codex|opencode|all> [--no-cache] [--repo-dir]`
+
+### Compatibility
+- Fully backward-compatible with existing `~/.ai-docker-profiles/` layouts, profile configs, `ai-docker-recents`, `project-profiles`, `project-ssh`, and unlabeled containers started via `activate.sh` / `activate.ps1`.
