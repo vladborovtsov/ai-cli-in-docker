@@ -64,12 +64,52 @@ impl QuitBehavior {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStartMode {
+    #[default]
+    New,
+    ContinueRecent,
+}
+
+impl SessionStartMode {
+    pub const ALL: [Self; 2] = [Self::New, Self::ContinueRecent];
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::New => Self::ContinueRecent,
+            Self::ContinueRecent => Self::New,
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::New => "New Session",
+            Self::ContinueRecent => "Continue Most Recent",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::New => {
+                "Start a fresh session on Tab 1 launch (use Tab 2 to resume saved ones)"
+            }
+            Self::ContinueRecent => {
+                "Continue the workspace's latest conversation (--continue / --last)"
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AppOptions {
     /// Action taken immediately when quitting ai-docker from Manager tabs.
     #[serde(default)]
     pub quit_behavior: QuitBehavior,
+    /// Default launch mode on Tab 1 when no explicit session ID is resumed.
+    #[serde(default)]
+    pub launch_session_mode: SessionStartMode,
     /// Automatically relaunch saved suspended sessions on startup.
     #[serde(default = "default_true")]
     pub auto_restore_on_launch: bool,
@@ -82,6 +122,7 @@ impl Default for AppOptions {
     fn default() -> Self {
         Self {
             quit_behavior: QuitBehavior::StopAndSave,
+            launch_session_mode: SessionStartMode::New,
             auto_restore_on_launch: true,
             reopen_terminals_on_restore: true,
         }
@@ -951,16 +992,18 @@ mod tests {
         let home = fs::canonicalize(tmp.path()).unwrap();
         let store = ProfileStore::with_home(home.clone());
 
-        // Defaults are StopAndSave + auto_restore + reopen_terminals
+        // Defaults are StopAndSave + New + auto_restore + reopen_terminals
         let def = store.load_options();
         assert_eq!(def, AppOptions::default());
         assert_eq!(def.quit_behavior, QuitBehavior::StopAndSave);
+        assert_eq!(def.launch_session_mode, SessionStartMode::New);
         assert!(def.auto_restore_on_launch);
         assert!(def.reopen_terminals_on_restore);
 
-        // Cycle through all 3 QuitBehavior variants and persist
+        // Cycle through QuitBehavior + SessionStartMode variants and persist
         let custom = AppOptions {
             quit_behavior: QuitBehavior::StopNoSave,
+            launch_session_mode: SessionStartMode::ContinueRecent,
             auto_restore_on_launch: false,
             reopen_terminals_on_restore: true,
         };

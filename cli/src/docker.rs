@@ -1,4 +1,4 @@
-use crate::config::{resolve_path, ProfilePaths, ProfileStore};
+use crate::config::{resolve_path, ProfilePaths, ProfileStore, SessionStartMode};
 use anyhow::{bail, Context, Result};
 use base64::Engine;
 use chrono::{DateTime, Utc};
@@ -95,7 +95,11 @@ impl Tool {
         }
     }
 
-    pub fn default_ai_command(self, resume_session_id: Option<&str>) -> String {
+    pub fn default_ai_command(
+        self,
+        resume_session_id: Option<&str>,
+        start_mode: SessionStartMode,
+    ) -> String {
         if let Some(sid) = resume_session_id.filter(|s| !s.trim().is_empty()) {
             let safe_sid = shell_quote_single(sid.trim());
             return match self {
@@ -110,19 +114,36 @@ impl Tool {
             };
         }
 
-        match self {
-            Self::Claude => "claude --continue || claude".to_string(),
-            Self::ClaudeAuto => {
+        match (self, start_mode) {
+            (Self::Claude, SessionStartMode::New) => "claude".to_string(),
+            (Self::ClaudeAuto, SessionStartMode::New) => {
+                "claude --permission-mode auto".to_string()
+            }
+            (Self::ClaudeDangerous, SessionStartMode::New) => {
+                "claude --dangerously-skip-permissions".to_string()
+            }
+            (Self::Antigravity, SessionStartMode::New) => "agy".to_string(),
+            (Self::Codex, SessionStartMode::New) => "codex".to_string(),
+            (Self::OpenCode, SessionStartMode::New) => "opencode".to_string(),
+
+            (Self::Claude, SessionStartMode::ContinueRecent) => {
+                "claude --continue || claude".to_string()
+            }
+            (Self::ClaudeAuto, SessionStartMode::ContinueRecent) => {
                 "claude --permission-mode auto --continue || claude --permission-mode auto"
                     .to_string()
             }
-            Self::ClaudeDangerous => {
+            (Self::ClaudeDangerous, SessionStartMode::ContinueRecent) => {
                 "claude --dangerously-skip-permissions --continue || claude --dangerously-skip-permissions"
                     .to_string()
             }
-            Self::Antigravity => "agy".to_string(),
-            Self::Codex => "codex resume --last".to_string(),
-            Self::OpenCode => "opencode -c || opencode".to_string(),
+            (Self::Antigravity, SessionStartMode::ContinueRecent) => "agy".to_string(),
+            (Self::Codex, SessionStartMode::ContinueRecent) => {
+                "codex resume --last || codex".to_string()
+            }
+            (Self::OpenCode, SessionStartMode::ContinueRecent) => {
+                "opencode -c || opencode".to_string()
+            }
         }
     }
 }
@@ -185,6 +206,7 @@ pub struct LaunchOptions {
     pub workspace: PathBuf,
     pub profile: String,
     pub resume_session_id: Option<String>,
+    pub start_mode: SessionStartMode,
     pub ssh_agent_enabled: bool,
     pub container_workspace_name: Option<String>,
 }
@@ -557,7 +579,7 @@ pub fn build_docker_run_args(
     let term = env::var("TERM").unwrap_or_else(|_| "xterm-256color".to_string());
     let ai_cmd = opts
         .tool
-        .default_ai_command(opts.resume_session_id.as_deref());
+        .default_ai_command(opts.resume_session_id.as_deref(), opts.start_mode);
 
     args.push("-e".into());
     args.push(format!("TZ={tz_value}"));
@@ -981,6 +1003,7 @@ mod tests {
             workspace: ws.clone(),
             profile: "work".to_string(),
             resume_session_id: Some("sess-abc-123".to_string()),
+            start_mode: SessionStartMode::New,
             ssh_agent_enabled: true,
             container_workspace_name: None,
         };
@@ -1018,20 +1041,67 @@ mod tests {
     #[test]
     fn resume_commands_generated_for_all_tools() {
         assert_eq!(
-            Tool::Claude.default_ai_command(Some("s1")),
+            Tool::Claude.default_ai_command(Some("s1"), SessionStartMode::New),
             "claude --resume 's1'"
         );
         assert_eq!(
-            Tool::Codex.default_ai_command(Some("thread-1")),
+            Tool::Codex.default_ai_command(Some("thread-1"), SessionStartMode::New),
             "codex resume 'thread-1'"
         );
         assert_eq!(
-            Tool::OpenCode.default_ai_command(Some("ses_99")),
+            Tool::OpenCode.default_ai_command(Some("ses_99"), SessionStartMode::New),
             "opencode -s 'ses_99'"
         );
         assert_eq!(
-            Tool::Antigravity.default_ai_command(Some("conv-42")),
+            Tool::Antigravity.default_ai_command(Some("conv-42"), SessionStartMode::New),
             "agy --conversation 'conv-42'"
+        );
+    }
+
+    #[test]
+    fn default_ai_commands_respect_new_vs_continue_recent_and_explicit_resume() {
+        // New session launches cleanly without --continue / --last / -c
+        assert_eq!(
+            Tool::Claude.default_ai_command(None, SessionStartMode::New),
+            "claude"
+        );
+        assert_eq!(
+            Tool::ClaudeAuto.default_ai_command(None, SessionStartMode::New),
+            "claude --permission-mode auto"
+        );
+        assert_eq!(
+            Tool::ClaudeDangerous.default_ai_command(None, SessionStartMode::New),
+            "claude --dangerously-skip-permissions"
+        );
+        assert_eq!(
+            Tool::Codex.default_ai_command(None, SessionStartMode::New),
+            "codex"
+        );
+        assert_eq!(
+            Tool::OpenCode.default_ai_command(None, SessionStartMode::New),
+            "opencode"
+        );
+        assert_eq!(
+            Tool::Antigravity.default_ai_command(None, SessionStartMode::New),
+            "agy"
+        );
+
+        // Continue most recent preserves fallback if no previous conversation exists
+        assert_eq!(
+            Tool::Claude.default_ai_command(None, SessionStartMode::ContinueRecent),
+            "claude --continue || claude"
+        );
+        assert_eq!(
+            Tool::ClaudeAuto.default_ai_command(None, SessionStartMode::ContinueRecent),
+            "claude --permission-mode auto --continue || claude --permission-mode auto"
+        );
+        assert_eq!(
+            Tool::Codex.default_ai_command(None, SessionStartMode::ContinueRecent),
+            "codex resume --last || codex"
+        );
+        assert_eq!(
+            Tool::OpenCode.default_ai_command(None, SessionStartMode::ContinueRecent),
+            "opencode -c || opencode"
         );
     }
 
@@ -1083,6 +1153,7 @@ mod tests {
             workspace: ws,
             profile: "default".to_string(),
             resume_session_id: None,
+            start_mode: SessionStartMode::New,
             ssh_agent_enabled: false,
             container_workspace_name: None,
         };

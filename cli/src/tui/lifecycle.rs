@@ -1,4 +1,4 @@
-use crate::config::{resolve_path, ProfileStore, SuspendedSession};
+use crate::config::{resolve_path, ProfileStore, SessionStartMode, SuspendedSession};
 use crate::docker::{
     docker_available, launch_tool_detached, stop_container, LaunchOptions, RunningContainer, Tool,
 };
@@ -260,6 +260,7 @@ fn restore_one_session(
         workspace: entry.workspace.clone(),
         profile: entry.profile.clone(),
         resume_session_id: entry.session_id.clone(),
+        start_mode: SessionStartMode::New,
         ssh_agent_enabled: entry.ssh_agent_enabled,
         container_workspace_name: entry.container_workspace_name.clone(),
     };

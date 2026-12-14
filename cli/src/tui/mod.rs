@@ -7,8 +7,8 @@ pub mod views;
 pub mod worker;
 
 use crate::config::{
-    resolve_path, AppOptions, ProfileStore, QuitBehavior, RecentProject, SuspendedSession,
-    SuspendedSnapshot,
+    resolve_path, AppOptions, ProfileStore, QuitBehavior, RecentProject, SessionStartMode,
+    SuspendedSession, SuspendedSnapshot,
 };
 use crate::docker::{
     is_valid_repo_dir, launch_tool_detached, list_running_containers, resolve_repo_dir,
@@ -1331,6 +1331,14 @@ impl App {
                     self.launch_selected = (self.launch_selected + 1) % len;
                 }
             }
+            KeyCode::Char('c') | KeyCode::Char('C') | KeyCode::Left | KeyCode::Right => {
+                self.options.launch_session_mode = self.options.launch_session_mode.toggle();
+                let _ = self.store.save_options(&self.options);
+                self.status_message = Some(format!(
+                    "Tab 1 launch mode: {}",
+                    self.options.launch_session_mode.short_label()
+                ));
+            }
             KeyCode::Char('w') => {
                 self.open_select_workspace_modal();
             }
@@ -1365,6 +1373,7 @@ impl App {
                                 workspace: self.active_workspace.clone(),
                                 profile: self.active_profile.clone(),
                                 resume_session_id: None,
+                                start_mode: self.options.launch_session_mode,
                                 ssh_agent_enabled: self.ssh_enabled,
                                 container_workspace_name: None,
                             }));
@@ -1680,6 +1689,7 @@ impl App {
                         workspace: ws,
                         profile: sess.profile,
                         resume_session_id: resume_id,
+                        start_mode: SessionStartMode::New,
                         ssh_agent_enabled: ssh_enabled,
                         container_workspace_name,
                     }));
@@ -2248,7 +2258,7 @@ impl App {
             return None;
         };
         let has_saved = self.saved_snapshot.is_some();
-        let row_count = if has_saved { 6 } else { 4 };
+        let row_count = if has_saved { 7 } else { 5 };
         if modal.selected >= row_count {
             modal.selected = row_count - 1;
         }
@@ -2292,7 +2302,7 @@ impl App {
                 let _ = self.store.clear_suspended_snapshot();
                 self.saved_snapshot = None;
                 self.status_message = Some("Discarded saved suspended snapshot.".into());
-                modal.selected = modal.selected.min(3);
+                modal.selected = modal.selected.min(4);
             }
             KeyCode::Left if modal.selected == 0 => {
                 self.options.quit_behavior = self.options.quit_behavior.prev();
@@ -2302,21 +2312,29 @@ impl App {
                 self.options.quit_behavior = self.options.quit_behavior.next();
                 let _ = self.store.save_options(&self.options);
             }
+            KeyCode::Left | KeyCode::Right if modal.selected == 1 => {
+                self.options.launch_session_mode = self.options.launch_session_mode.toggle();
+                let _ = self.store.save_options(&self.options);
+            }
             KeyCode::Enter | KeyCode::Char(' ') => match modal.selected {
                 0 => {
                     self.options.quit_behavior = self.options.quit_behavior.next();
                     let _ = self.store.save_options(&self.options);
                 }
                 1 => {
-                    self.options.auto_restore_on_launch = !self.options.auto_restore_on_launch;
+                    self.options.launch_session_mode = self.options.launch_session_mode.toggle();
                     let _ = self.store.save_options(&self.options);
                 }
                 2 => {
+                    self.options.auto_restore_on_launch = !self.options.auto_restore_on_launch;
+                    let _ = self.store.save_options(&self.options);
+                }
+                3 => {
                     self.options.reopen_terminals_on_restore =
                         !self.options.reopen_terminals_on_restore;
                     let _ = self.store.save_options(&self.options);
                 }
-                3 => {
+                4 => {
                     let entries = collect_suspended_sessions(
                         &self.store,
                         &self.running_containers,
@@ -2331,17 +2349,17 @@ impl App {
                         return None;
                     }
                 }
-                4 if has_saved => {
+                5 if has_saved => {
                     if let Some(snap) = self.saved_snapshot.clone() {
                         self.begin_restore_snapshot(snap);
                         return None;
                     }
                 }
-                5 if has_saved => {
+                6 if has_saved => {
                     let _ = self.store.clear_suspended_snapshot();
                     self.saved_snapshot = None;
                     self.status_message = Some("Discarded saved suspended snapshot.".into());
-                    modal.selected = 3;
+                    modal.selected = 4;
                 }
                 _ => {}
             },
@@ -2701,6 +2719,7 @@ impl App {
                     workspace: resolved,
                     profile,
                     resume_session_id: Some(session_id),
+                    start_mode: SessionStartMode::New,
                     ssh_agent_enabled: ssh_enabled,
                     container_workspace_name,
                 }))
@@ -4402,6 +4421,12 @@ mod tests {
         assert_eq!(app.options.quit_behavior, QuitBehavior::KeepRunning);
 
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(
+            app.options.launch_session_mode,
+            SessionStartMode::ContinueRecent
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
         assert!(!app.options.auto_restore_on_launch);
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -4450,6 +4475,7 @@ mod tests {
         store
             .save_options(&AppOptions {
                 quit_behavior: QuitBehavior::StopAndSave,
+                launch_session_mode: SessionStartMode::New,
                 auto_restore_on_launch: false,
                 reopen_terminals_on_restore: true,
             })
@@ -4486,5 +4512,44 @@ mod tests {
         assert!(app.lifecycle_modal.is_none());
         assert!(app.saved_snapshot.is_none());
         assert!(store.load_suspended_snapshot().is_none());
+    }
+
+    #[test]
+    fn launch_tab_toggles_and_persists_session_start_mode() {
+        let tmp = TempDir::new().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let ws = home.join("demo");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let store = ProfileStore::with_home(home);
+        let mut app = App::new(store.clone(), ws, Tab::Launch);
+        assert_eq!(app.options.launch_session_mode, SessionStartMode::New);
+
+        // Launching on Tab 1 defaults to SessionStartMode::New
+        assert!(matches!(
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(UiEffect::Launch(opts)) if opts.start_mode == SessionStartMode::New && opts.resume_session_id.is_none()
+        ));
+
+        // Pressing 'c' toggles to ContinueRecent and persists to options.json
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert_eq!(
+            app.options.launch_session_mode,
+            SessionStartMode::ContinueRecent
+        );
+        assert_eq!(
+            store.load_options().launch_session_mode,
+            SessionStartMode::ContinueRecent
+        );
+
+        // Launching now uses ContinueRecent
+        assert!(matches!(
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(UiEffect::Launch(opts)) if opts.start_mode == SessionStartMode::ContinueRecent
+        ));
+
+        // Right/Left arrows also toggle cleanly back to New
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(app.options.launch_session_mode, SessionStartMode::New);
     }
 }

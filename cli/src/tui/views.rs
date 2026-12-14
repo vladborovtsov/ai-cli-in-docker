@@ -1,4 +1,4 @@
-use crate::config::QuitBehavior;
+use crate::config::{QuitBehavior, SessionStartMode};
 use crate::docker::{is_valid_repo_dir, ImageStatus, Tool, BUILDABLE_TOOLS};
 use crate::sessions::{format_relative_time, SessionState, SessionTool};
 use crate::tui::dir_picker::{DirPicker, DirPickerEntry};
@@ -123,7 +123,7 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
 fn render_launch_tab(frame: &mut Frame, app: &App, area: Rect) {
     let sections = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(5), Constraint::Min(8)])
+        .constraints([Constraint::Length(6), Constraint::Min(8)])
         .split(area);
 
     // Top: IDE-style Project Setup card (Workspace + Profile + SSH + Hooks + Workspace History)
@@ -171,6 +171,39 @@ fn render_launch_tab(frame: &mut Frame, app: &App, area: Rect) {
                 Style::default().fg(Color::DarkGray),
             ),
         ]),
+        {
+            let mut session_spans = vec![Span::styled(
+                "  Session   : ",
+                Style::default().fg(Color::Cyan),
+            )];
+            for mode in SessionStartMode::ALL {
+                let active = app.options.launch_session_mode == mode;
+                let pill = if active {
+                    format!(" [{}] ", mode.short_label())
+                } else {
+                    format!("  {}  ", mode.short_label())
+                };
+                let style = if active {
+                    let bg = match mode {
+                        SessionStartMode::New => Color::Green,
+                        SessionStartMode::ContinueRecent => Color::Yellow,
+                    };
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                };
+                session_spans.push(Span::styled(pill, style));
+                session_spans.push(Span::raw(" "));
+            }
+            session_spans.push(Span::styled(
+                "  [c / ← / →] Switch",
+                Style::default().fg(Color::DarkGray),
+            ));
+            Line::from(session_spans)
+        },
         Line::from(vec![
             Span::styled("  Options   : ", Style::default().fg(Color::Cyan)),
             Span::raw("SSH Agent: "),
@@ -250,12 +283,12 @@ fn render_launch_tab(frame: &mut Frame, app: &App, area: Rect) {
     let mut list_state = ListState::default();
     list_state.select(Some(app.launch_selected));
 
+    let mode_title = match app.options.launch_session_mode {
+        SessionStartMode::New => " Launch AI Tool — New Session ('c' switch) ",
+        SessionStartMode::ContinueRecent => " Launch AI Tool — Continue Recent ('c' switch) ",
+    };
     let list = List::new(items)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" Launch AI Tool "),
-        )
+        .block(Block::default().borders(Borders::ALL).title(mode_title))
         .highlight_style(
             Style::default()
                 .bg(Color::DarkGray)
@@ -1013,7 +1046,7 @@ fn render_workspaces_tab(frame: &mut Frame, app: &App, area: Rect) {
 fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     let base_help = match app.tab {
         Tab::Launch => {
-            "↑/↓: Move | Enter: Run | w: Folder | p: Profile | b: Build | o: Options | s: SSH | h: Hooks | Tab/1-4: Tabs | r: Refresh | q: Quit"
+            "↑/↓: Move | Enter: Run | c: New/Recent | w: Folder | p: Profile | b: Build | o: Options | s: SSH | h: Hooks | Tab/1-4: Tabs | r: Refresh | q: Quit"
         }
         Tab::Sessions => {
             "↑/↓: Select | Enter: Attach/Resume/Fold | w: Resume in Dir | g: Group | f: Filter | t: Tool | b: Build | o: Options | a: Attach | x: Stop | q: Quit"
@@ -2452,7 +2485,7 @@ fn format_epoch_date_age(epoch_secs: u64) -> String {
 
 fn render_options_modal(frame: &mut Frame, app: &App, modal: &OptionsModal) {
     let has_saved = app.saved_snapshot.is_some();
-    let total_rows = if has_saved { 6usize } else { 4usize };
+    let total_rows = if has_saved { 7usize } else { 5usize };
     // 3 header lines + (label + hint + blank spacer) per option + 1 footer line + 2 borders
     let desired_height = (3 + total_rows * 3 + 1 + 2) as u16;
     let height = desired_height
@@ -2536,9 +2569,53 @@ fn render_options_modal(frame: &mut Frame, app: &App, modal: &OptionsModal) {
         lines.push(Line::from(""));
     }
 
+    // Row 1: 2-way segmented Tab 1 SessionStartMode switch
+    {
+        let is_sel = selected == 1;
+        let marker = if is_sel { "▸ " } else { "  " };
+        let mut spans = vec![Span::styled(
+            format!("{marker}Tab 1 launch: "),
+            if is_sel {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::White)
+            },
+        )];
+        for mode in SessionStartMode::ALL {
+            let active = app.options.launch_session_mode == mode;
+            let pill = if active {
+                format!(" [{}] ", mode.short_label())
+            } else {
+                format!("  {}  ", mode.short_label())
+            };
+            let style = if active {
+                let bg = match mode {
+                    SessionStartMode::New => Color::Green,
+                    SessionStartMode::ContinueRecent => Color::Yellow,
+                };
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
+            spans.push(Span::styled(pill, style));
+            spans.push(Span::raw(" "));
+        }
+        lines.push(Line::from(spans));
+        lines.push(Line::from(Span::styled(
+            format!("     {}", app.options.launch_session_mode.description()),
+            Style::default().fg(if is_sel { Color::Gray } else { Color::DarkGray }),
+        )));
+        lines.push(Line::from(""));
+    }
+
     let mut row_defs: Vec<(usize, String, &'static str, Color)> = vec![
         (
-            1,
+            2,
             format!(
                 "{} Auto-restore saved sessions on startup",
                 check(app.options.auto_restore_on_launch)
@@ -2547,7 +2624,7 @@ fn render_options_modal(frame: &mut Frame, app: &App, modal: &OptionsModal) {
             Color::White,
         ),
         (
-            2,
+            3,
             format!(
                 "{} Re-open Tab 4 terminals on restore",
                 check(app.options.reopen_terminals_on_restore)
@@ -2556,7 +2633,7 @@ fn render_options_modal(frame: &mut Frame, app: &App, modal: &OptionsModal) {
             Color::White,
         ),
         (
-            3,
+            4,
             format!(
                 "Stop, Save & Quit Now [S]  ({live_count} live container{})",
                 if live_count == 1 { "" } else { "s" }
@@ -2573,13 +2650,13 @@ fn render_options_modal(frame: &mut Frame, app: &App, modal: &OptionsModal) {
     if let Some(snap) = &app.saved_snapshot {
         let count = snap.sessions.len();
         row_defs.push((
-            4,
+            5,
             format!("Restore Saved Snapshot Now [R]  ({count} saved)"),
             "Relaunch saved suspended containers right now",
             Color::Green,
         ));
         row_defs.push((
-            5,
+            6,
             "Discard Saved Snapshot [X]".to_string(),
             "Clear suspended-sessions.json without launching",
             Color::Red,

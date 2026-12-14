@@ -6,7 +6,7 @@ mod tui;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use config::{resolve_path, ProfileStore};
+use config::{resolve_path, ProfileStore, SessionStartMode};
 use docker::{
     attach_container_tmux, build_image, docker_available, launch_tool, list_running_containers,
     resolve_repo_dir, LaunchOptions, Tool, BUILDABLE_TOOLS,
@@ -90,6 +90,10 @@ enum Commands {
         /// Resume a specific session ID (claude --resume / codex resume / opencode -s / agy --conversation)
         #[arg(short, long)]
         resume: Option<String>,
+
+        /// Continue the workspace's most recent conversation instead of starting a new session
+        #[arg(short = 'c', long)]
+        continue_recent: bool,
 
         /// Force enable SSH agent forwarding for this launch
         #[arg(long, conflicts_with = "no_ssh")]
@@ -180,10 +184,21 @@ fn main() -> Result<()> {
             tool,
             profile,
             resume,
+            continue_recent,
             ssh,
             no_ssh,
             dry_run,
-        }) => cmd_launch(&store, &workspace, &tool, profile, resume, ssh, no_ssh, dry_run),
+        }) => cmd_launch(
+            &store,
+            &workspace,
+            &tool,
+            profile,
+            resume,
+            continue_recent,
+            ssh,
+            no_ssh,
+            dry_run,
+        ),
         Some(Commands::Attach { target }) => cmd_attach(&store, &target),
         Some(Commands::Hooks { action }) => cmd_hooks(&store, &workspace, action),
         Some(Commands::Profiles { name }) => cmd_profiles(&store, &workspace, name),
@@ -279,6 +294,7 @@ fn cmd_launch(
     tool_str: &str,
     profile_opt: Option<String>,
     resume: Option<String>,
+    continue_recent: bool,
     ssh: bool,
     no_ssh: bool,
     dry_run: bool,
@@ -303,6 +319,11 @@ fn cmd_launch(
         workspace: workspace.clone(),
         profile,
         resume_session_id: resume,
+        start_mode: if continue_recent {
+            SessionStartMode::ContinueRecent
+        } else {
+            SessionStartMode::New
+        },
         ssh_agent_enabled,
         container_workspace_name: None,
     };
