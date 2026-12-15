@@ -1863,10 +1863,8 @@ impl App {
         let rows = frame_height.saturating_sub(TAB4_CHROME_ROWS).max(4);
         let cols = frame_width.max(20);
         self.terminal_viewport = (rows, cols);
-        if self.tab == Tab::Terminal {
-            if let Some(term) = self.terminals.get_mut(self.active_terminal_idx) {
-                term.resize(rows, cols);
-            }
+        for term in &mut self.terminals {
+            term.resize(rows, cols);
         }
     }
 
@@ -4081,6 +4079,9 @@ pub fn run_tui(store: ProfileStore, workspace: PathBuf, initial_tab: Tab) -> Res
     let mut terminal = Terminal::new(backend)?;
 
     let mut app = App::new(store.clone(), workspace, initial_tab);
+    if let Ok(size) = terminal.size() {
+        app.resize_active_terminal(size.width, size.height);
+    }
     app.check_startup_restore();
     let worker = RefreshWorker::spawn(store);
     let result = run_loop(&mut terminal, &mut app, &worker);
@@ -5733,5 +5734,39 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn resize_active_terminal_updates_all_open_terminal_tabs() {
+        let tmp = TempDir::new().unwrap();
+        let store = ProfileStore::with_home(tmp.path().to_path_buf());
+        let mut app = App::new(store, tmp.path().to_path_buf(), Tab::Launch);
+
+        for id in 1..=2 {
+            let mut cmd = portable_pty::CommandBuilder::new("cat");
+            cmd.arg("-");
+            let term = EmbeddedTerminal::spawn_command(
+                id,
+                format!("ctr-{id}"),
+                format!("claude:ws{id}"),
+                format!("~/ws{id}"),
+                "default".into(),
+                None,
+                cmd,
+                30,
+                100,
+            )
+            .unwrap();
+            app.terminals.push(term);
+        }
+        app.active_terminal_idx = 0;
+
+        // Even while on Tab::Launch, resize updates terminal_viewport and all background tabs
+        app.resize_active_terminal(200, 60);
+        assert_eq!(app.terminal_viewport, (56, 200));
+        for t in &app.terminals {
+            let parser = t.parser.lock().unwrap();
+            assert_eq!(parser.screen().size(), (56, 200));
+        }
     }
 }

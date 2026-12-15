@@ -68,11 +68,19 @@ if ! tmux has-session -t "${TMUX_SESSION}" 2>/dev/null; then
   # Set history-limit before creating panes so the initial AI CLI pane gets the full scrollback buffer
   tmux start-server >/dev/null 2>&1 || true
   (tmux set-option -g -q history-limit "${TMUX_HISTORY_LIMIT}" >/dev/null 2>&1 || true)
+  INIT_ROWS=30
+  INIT_COLS=100
+  if read -r _r _c < <(stty size 2>/dev/null); then
+    if [ "${_r:-0}" -ge 4 ] 2>/dev/null && [ "${_c:-0}" -ge 20 ] 2>/dev/null; then
+      INIT_ROWS="$_r"
+      INIT_COLS="$_c"
+    fi
+  fi
   # First tab: main AI CLI (kept alive with exec bash -l)
   AI_NAME="${AI_NAME:-codex}"
   AI_COMMAND="${AI_COMMAND:-codex resume --last}"
   AUTOEXEC_CMD='if [ -f .ai-docker/autoexec.sh ]; then echo "[ai-docker] Running .ai-docker/autoexec.sh..."; chmod +x .ai-docker/autoexec.sh 2>/dev/null || true; sed -i "s/\r$//" .ai-docker/autoexec.sh 2>/dev/null || true; /bin/bash .ai-docker/autoexec.sh || true; fi;'
-  tmux new-session -d -s "${TMUX_SESSION}" -n "${AI_NAME}" \
+  tmux new-session -d -s "${TMUX_SESSION}" -x "${INIT_COLS}" -y "${INIT_ROWS}" -n "${AI_NAME}" \
     "/bin/bash" -lc "${AUTOEXEC_CMD} ${AI_COMMAND} || true; exec bash -l" || {
       echo "[start-tmux-layout] Failed to create tmux session: ${TMUX_SESSION}" >&2
       exec /bin/bash -l
@@ -149,8 +157,14 @@ fi
 # Ensure main AI CLI window is selected on attach
 AI_NAME="${AI_NAME:-codex}"
 (tmux select-window -t "${TMUX_SESSION}:${AI_NAME}" >/dev/null 2>&1 || true)
+# When launched detached by ai-docker TUI, PID 1 only keeps the container alive; ignore its PTY size
+# so the embedded TUI PTY client controls window sizing cleanly without keystrokes.
+ATTACH_FLAGS=()
+if [ "${AI_DOCKER_DETACHED:-0}" = "1" ]; then
+  ATTACH_FLAGS+=(-f ignore-size)
+fi
 # Try to attach; on failure, show diagnostics and fall back to a shell
-if ! exec tmux attach -t "${TMUX_SESSION}"; then
+if ! exec tmux attach "${ATTACH_FLAGS[@]}" -t "${TMUX_SESSION}"; then
   echo "[start-tmux-layout] tmux attach failed. Diagnostics:" >&2
   tmux list-sessions 2>&1 || true
   ps -ef | grep tmux | grep -v grep || true

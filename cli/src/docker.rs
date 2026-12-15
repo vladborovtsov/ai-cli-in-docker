@@ -687,6 +687,10 @@ fn prepare_launch_args(
         // Insert "-d" right after "run" so the container stays alive in the background
         // and we can attach via an embedded PTY without stopping PID 1 on detach.
         args.insert(1, "-d".into());
+        // Pass AI_DOCKER_DETACHED=1 before image name so start-tmux-layout attaches PID 1 with `-f ignore-size`.
+        let img_idx = args.len().saturating_sub(3);
+        args.insert(img_idx, "-e".into());
+        args.insert(img_idx + 1, "AI_DOCKER_DETACHED=1".into());
         // Prepend `stty rows R cols C` to PID 1's `-lc` command so `start-tmux-layout`
         // boots Claude/Codex at the real PTY viewport dimensions instead of Docker's 80x24 default.
         if let Some(script) = args.last_mut() {
@@ -767,8 +771,20 @@ pub fn build_attach_pty_args(
         "for i in $(seq 1 50); do tmux ls >/dev/null 2>&1 && break; sleep 0.1; done; \
          stty rows {rows} cols {cols} 2>/dev/null || true; \
          tmux set-option -g window-size latest >/dev/null 2>&1 || true; \
+         tmux set-option -g aggressive-resize on >/dev/null 2>&1 || true; \
          tmux set-option -g mouse on >/dev/null 2>&1 || true; \
          tmux set-option -g history-limit 50000 >/dev/null 2>&1 || true; \
+         _fix_tmux_size() {{ \
+           for c in $(tmux list-clients -F '#{{client_pid}}:#{{client_tty}}' 2>/dev/null); do \
+             case \"$c\" in 1:*) tmux refresh-client -t \"${{c#1:}}\" -f ignore-size >/dev/null 2>&1 || true ;; esac; \
+           done; \
+           for w in $(tmux list-windows -a -F '#{{window_id}}' 2>/dev/null); do \
+             tmux resize-window -A -t \"$w\" >/dev/null 2>&1 || true; \
+           done; \
+           tmux refresh-client >/dev/null 2>&1 || true; \
+         }}; \
+         _fix_tmux_size; \
+         (for d in 0.2 0.6 1.5; do sleep \"$d\"; stty rows {rows} cols {cols} 2>/dev/null || true; _fix_tmux_size; done) >/dev/null 2>&1 & \
          if tmux ls >/dev/null 2>&1; then {attach_cmd}; else exec /bin/bash -l; fi"
     );
     vec![
@@ -1202,6 +1218,7 @@ mod tests {
         assert_eq!(detached_args[1], "-d");
         assert!(detached_args.contains(&"--rm".to_string()));
         assert!(detached_args.contains(&"-it".to_string()));
+        assert!(detached_args.contains(&"AI_DOCKER_DETACHED=1".to_string()));
         assert!(detached_args
             .last()
             .unwrap()
@@ -1215,6 +1232,8 @@ mod tests {
         assert!(attach.contains(&"abc123def456".to_string()));
         assert!(attach.last().unwrap().contains("stty rows 42 cols 132"));
         assert!(attach.last().unwrap().contains("window-size latest"));
+        assert!(attach.last().unwrap().contains("ignore-size"));
+        assert!(attach.last().unwrap().contains("resize-window -A"));
         assert!(attach.last().unwrap().contains("mouse on"));
         assert!(attach.last().unwrap().contains("history-limit 50000"));
         assert!(attach
