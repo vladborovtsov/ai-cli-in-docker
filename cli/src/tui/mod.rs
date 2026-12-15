@@ -4195,7 +4195,15 @@ fn is_terminal_next_key(key: KeyEvent) -> bool {
 }
 
 fn is_terminal_prev_key(key: KeyEvent) -> bool {
-    (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::PageUp)
+    // Note: on Unix terminals without Kitty/CSI-u, crossterm decodes raw 0x00
+    // (Ctrl+2 / Ctrl+@ / Ctrl+Space) as Ctrl+' ' (or Null / '@' / '2' under CSI-u/Windows).
+    key.code == KeyCode::F(10)
+        || (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::PageUp)
+        || (key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(
+                key.code,
+                KeyCode::Char('@') | KeyCode::Char(' ') | KeyCode::Char('2') | KeyCode::Null
+            ))
         || (key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Left)
 }
 
@@ -5147,7 +5155,7 @@ mod tests {
         app.active_terminal_idx = 0;
         app.switch_tab(Tab::Terminal);
 
-        // Direct cycling inside Tab 4: Ctrl+6 / Alt+Right (next) & Alt+Left (prev) with wraparound
+        // Direct cycling inside Tab 4: Ctrl+6 / F11 / Alt+Right (next) & F10 / Ctrl+2 (0x00) / Alt+Left / Ctrl+PgUp (prev)
         app.handle_key(KeyEvent::new(KeyCode::Char('6'), KeyModifiers::CONTROL));
         assert_eq!(app.active_terminal_idx, 1);
         app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
@@ -5155,6 +5163,18 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
         assert_eq!(app.active_terminal_idx, 0);
         app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT));
+        assert_eq!(app.active_terminal_idx, 2);
+        app.handle_key(KeyEvent::new(KeyCode::F(10), KeyModifiers::NONE));
+        assert_eq!(app.active_terminal_idx, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
+        assert_eq!(app.active_terminal_idx, 0);
+        app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::CONTROL));
+        assert_eq!(app.active_terminal_idx, 2);
+        app.handle_key(KeyEvent::new(KeyCode::Char('@'), KeyModifiers::CONTROL));
+        assert_eq!(app.active_terminal_idx, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Null, KeyModifiers::CONTROL));
+        assert_eq!(app.active_terminal_idx, 0);
+        app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::CONTROL));
         assert_eq!(app.active_terminal_idx, 2);
         app.active_terminal_idx = 0;
 

@@ -2004,7 +2004,7 @@ fn render_embedded_terminal_workspace(frame: &mut Frame, app: &App, modal_open: 
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                " | Ctrl+]: Switch/SSH | Ctrl+6/F11: Next | Ctrl+Alt+W: Close | ",
+                " | Ctrl+]: Switch/SSH | Ctrl+2/6 or F10/F11: Prev/Next | Ctrl+Alt+W: Close | ",
                 Style::default().fg(Color::DarkGray),
             ),
         ];
