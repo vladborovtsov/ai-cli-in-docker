@@ -2,6 +2,7 @@ pub mod build_runner;
 pub mod dir_picker;
 pub mod grouping;
 pub mod lifecycle;
+pub mod paste_bridge;
 pub mod terminal;
 pub mod views;
 pub mod worker;
@@ -27,6 +28,11 @@ use lifecycle::{
     collect_suspended_sessions, container_id_matches, start_restore_job, start_ssh_restart_job,
     start_suspend_job, suspend_targets_from_containers, RestartSshEvent, RestoreEvent, SuspendEvent,
     SuspendTarget,
+};
+use paste_bridge::{
+    clipboard_image_trigger, parse_pasted_host_files, start_clipboard_image_job,
+    start_stage_files_job, try_rewrite_all_in_workspace, ActivePasteBridge, PasteBridgeAction,
+    PasteBridgeResult,
 };
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -396,6 +402,7 @@ pub struct App {
     pub saved_snapshot: Option<SuspendedSnapshot>,
     pub options_modal: Option<OptionsModal>,
     pub lifecycle_modal: Option<LifecycleModal>,
+    pub active_paste_bridge: Option<ActivePasteBridge>,
     pub mouse_capture_enabled: bool,
     pub should_quit: bool,
 }
@@ -458,6 +465,7 @@ impl App {
             saved_snapshot: None,
             options_modal: None,
             lifecycle_modal: None,
+            active_paste_bridge: None,
             mouse_capture_enabled: true,
             should_quit: false,
         };
@@ -944,6 +952,24 @@ impl App {
                 self.close_active_terminal();
                 return None;
             }
+            if let Some(explicit_img_paste) = clipboard_image_trigger(key) {
+                if let Some(term) = self.terminals.get(self.active_terminal_idx) {
+                    if !term.is_exited() {
+                        if self.active_paste_bridge.is_none() {
+                            let rx = start_clipboard_image_job(
+                                term.id,
+                                term.container_id.clone(),
+                                explicit_img_paste,
+                            );
+                            self.active_paste_bridge = Some(ActivePasteBridge {
+                                label: "IMAGE".into(),
+                                receiver: rx,
+                            });
+                        }
+                        return None;
+                    }
+                }
+            }
 
             if let Some(term) = self.terminals.get_mut(self.active_terminal_idx) {
                 if term.is_exited() {
@@ -1423,11 +1449,97 @@ impl App {
         });
     }
 
+    pub fn terminal_workspace_target(
+        &self,
+        term: &EmbeddedTerminal,
+    ) -> (Option<PathBuf>, Option<String>) {
+        let ctr = self.container_for_terminal(term);
+        let sess = self.session_for_terminal(term);
+        let host_ws = sess
+            .and_then(|s| s.host_workspace.clone())
+            .or_else(|| {
+                ctr.and_then(|c| c.workspace.as_deref())
+                    .filter(|w| !w.is_empty())
+                    .map(PathBuf::from)
+            });
+        let container_ws_name = sess
+            .and_then(|s| s.container_workspace_mount_name().or_else(|| Some(s.workspace_name.clone())))
+            .or_else(|| ctr.and_then(|c| c.workspace_name.clone()));
+        (host_ws, container_ws_name)
+    }
+
+    pub fn drain_paste_bridge_events(&mut self) {
+        let Some(bridge) = self.active_paste_bridge.take() else {
+            return;
+        };
+        match bridge.receiver.try_recv() {
+            Ok(PasteBridgeResult {
+                terminal_id,
+                action,
+            }) => match action {
+                PasteBridgeAction::InjectPaths(paths_str) => {
+                    if let Some(term) = self.terminals.iter_mut().find(|t| t.id == terminal_id) {
+                        term.send_paste(&paths_str);
+                        self.status_message = Some(format!("Pasted into container: {paths_str}"));
+                    }
+                }
+                PasteBridgeAction::ForwardRawCtrlV => {
+                    if let Some(term) = self.terminals.iter_mut().find(|t| t.id == terminal_id) {
+                        term.send_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
+                    }
+                }
+                PasteBridgeAction::Info(msg) | PasteBridgeAction::Error(msg) => {
+                    self.status_message = Some(msg);
+                }
+            },
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.active_paste_bridge = Some(bridge);
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+        }
+    }
+
     pub fn handle_paste(&mut self, text: String) {
         if text.is_empty() {
             return;
         }
         if self.tab == Tab::Terminal && !self.has_modal_open() {
+            let Some((term_id, cid, exited, host_ws, container_ws_name)) =
+                self.terminals.get(self.active_terminal_idx).map(|t| {
+                    let (hws, cws) = self.terminal_workspace_target(t);
+                    (t.id, t.container_id.clone(), t.is_exited(), hws, cws)
+                })
+            else {
+                return;
+            };
+            if exited {
+                return;
+            }
+            if let Some(files) = parse_pasted_host_files(&text) {
+                if let Some(rewritten) = try_rewrite_all_in_workspace(
+                    &files,
+                    host_ws.as_deref(),
+                    container_ws_name.as_deref(),
+                ) {
+                    if let Some(term) = self.terminals.get_mut(self.active_terminal_idx) {
+                        term.send_paste(&rewritten);
+                        self.status_message =
+                            Some(format!("Rewrote workspace path: {rewritten}"));
+                    }
+                    return;
+                }
+                if self.active_paste_bridge.is_some() {
+                    self.status_message =
+                        Some("Another file/image stage is already in progress.".into());
+                    return;
+                }
+                let rx = start_stage_files_job(term_id, cid, host_ws, container_ws_name, files);
+                self.active_paste_bridge = Some(ActivePasteBridge {
+                    label: "FILE".into(),
+                    receiver: rx,
+                });
+                return;
+            }
             if let Some(term) = self.terminals.get_mut(self.active_terminal_idx) {
                 term.send_paste(&text);
             }
@@ -4060,6 +4172,8 @@ fn run_loop(
             worker.trigger_refresh(false);
         }
 
+        app.drain_paste_bridge_events();
+
         if app.poll_terminals() {
             worker.trigger_refresh(false);
         }
@@ -4072,6 +4186,7 @@ fn run_loop(
             || app.image_statuses.is_none()
             || app.active_build.as_ref().is_some_and(ActiveBuild::is_running)
             || app.lifecycle_modal.as_ref().is_some_and(LifecycleModal::is_running)
+            || app.active_paste_bridge.is_some()
         {
             app.spinner_tick = app.spinner_tick.wrapping_add(1);
         }
@@ -5527,5 +5642,79 @@ mod tests {
             app.dir_prompt_modal.as_ref().unwrap().input,
             "~/workspace/new-dir"
         );
+    }
+
+    #[test]
+    fn handle_paste_rewrites_in_workspace_file_path_into_terminal() {
+        let tmp = TempDir::new().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let ws = root.join("my-proj");
+        let assets = ws.join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        let shot = assets.join("ui bug.png");
+        std::fs::write(&shot, b"png").unwrap();
+
+        let out_file = root.join("captured_paste.bin");
+        let store = ProfileStore::with_home(root);
+        let mut app = App::new(store, ws.clone(), Tab::Terminal);
+
+        let mut cmd = portable_pty::CommandBuilder::new("sh");
+        cmd.arg("-c");
+        cmd.arg(format!(
+            "stty raw -echo 2>/dev/null || true; printf '\\033[?2004h'; exec cat > '{}'",
+            out_file.display()
+        ));
+        let term = EmbeddedTerminal::spawn_command(
+            7,
+            "ctr-ws-rewrite".into(),
+            "claude:my-proj".into(),
+            "~/my-proj".into(),
+            "default".into(),
+            None,
+            cmd,
+            24,
+            80,
+        )
+        .unwrap();
+        app.terminals.push(term);
+        app.running_containers.push(RunningContainer {
+            id: "ctr-ws-rewrite".into(),
+            name: "ai-claude-my-proj".into(),
+            image: "my-claude-image:latest".into(),
+            status: "Up 1m".into(),
+            tool: Some("claude".into()),
+            profile: Some("default".into()),
+            workspace: Some(ws.display().to_string()),
+            workspace_name: Some("my-proj".into()),
+            session_id: None,
+            ssh_enabled: Some(false),
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if app.terminals[0].bracketed_paste() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(app.terminals[0].bracketed_paste());
+
+        // Drop a quoted host file residing inside workspace -> rewritten synchronously to /workspace/my-proj/...
+        app.handle_paste(format!("'{}'", shot.display()));
+        assert!(app.active_paste_bridge.is_none());
+
+        let expected = "\x1b[200~'/workspace/my-proj/assets/ui bug.png'\x1b[201~";
+        let read_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut got = String::new();
+        while std::time::Instant::now() < read_deadline {
+            if let Ok(s) = std::fs::read_to_string(&out_file) {
+                got = s;
+                if got == expected {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert_eq!(got, expected);
     }
 }

@@ -32,6 +32,9 @@ Notable changes introduced on the `rust` branch (`cli/` — the cross-platform `
   - Supports multi-tab terminal multiplexing, **`Ctrl+]` Quick-Switch modal** (showing per-tab live/permission badges, branch, `[SSH: ON/OFF]`, and `1-9` jump), **`Ctrl+\` / `F12`** Manager/Terminal flip, **`Ctrl+6` / `F11`** tab cycling, and **`Ctrl+Alt+W`** / clean detach close.
   - Live terminal resize propagation, UTF-8 + DEC Special Graphics (`ESC ( 0`) box-drawing translation, and protocol-aware **mouse capture** (`F9` / `Ctrl+_` switches to `[SEL MODE]` for native drag selection).
   - **Native Bracketed Paste Mode** (`EnableBracketedPaste` + `DECSET ?2004h` tracking + chunked `4096`-byte FIFO PTY writer queue) so huge multiline clipboard pastes arrive atomically as `[Pasted text ...]` in Claude Code instead of splitting into multiple Enter-submitted messages. Also handles paste into `/` search and modal text inputs.
+  - **Host File Drag-and-Drop & Clipboard Screenshot Paste**:
+    - Dropping or pasting existing host file path(s) into Tab 4 automatically rewrites paths already inside the workspace to `/workspace/<name>/...`, and copies external files (up to `50 MB`) asynchronously into disposable `/tmp/ai-docker-paste/` via `docker cp`.
+    - Pressing **`Ctrl+V`** (or explicit **`F7`** / **`Ctrl+Alt+V`**) in Tab 4 extracts system clipboard image data (PNG/TIFF via native OS clipboard tools), stages it into `/tmp/ai-docker-paste/clipboard-*.png` in the background, and injects the container path via bracketed paste (passing raw `Ctrl+V` untouched when no image is on the clipboard).
 
 #### 2. Per-Container SSH Isolation & Bottom-Line Indicator (`Ctrl+]` → `s`)
 - Tracks `ai-docker.ssh=true|false` container labels (and inspects `Config/Env` / mounts for legacy containers).

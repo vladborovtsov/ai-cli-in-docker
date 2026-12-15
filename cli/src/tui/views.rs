@@ -1608,6 +1608,17 @@ fn render_embedded_terminal_workspace(frame: &mut Frame, app: &App, modal_open: 
         ));
     }
 
+    if let Some(pb) = &app.active_paste_bridge {
+        top_spans.push(Span::raw(" "));
+        top_spans.push(Span::styled(
+            format!(" [{} STAGING {}] ", app.spinner_char(), pb.label),
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
     if let Some(term) = app.terminals.get(active_idx) {
         let sb = term.scrollback_offset();
         if sb > 0 {
@@ -1721,7 +1732,7 @@ fn render_embedded_terminal_workspace(frame: &mut Frame, app: &App, modal_open: 
             ));
         }
         spans.push(Span::styled(
-            " | Ctrl+B d: Detach",
+            " | Ctrl+V/F7: Img | Ctrl+B d: Detach",
             Style::default().fg(Color::DarkGray),
         ));
         Line::from(spans)

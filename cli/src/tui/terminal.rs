@@ -20,6 +20,7 @@ const PTY_WRITE_CHUNK_BYTES: usize = 4096;
 /// Dropping `EmbeddedTerminal` closes only the host-side `docker exec` client, leaving the detached
 /// container running safely so you can re-attach anytime.
 pub struct EmbeddedTerminal {
+    pub id: usize,
     pub container_id: String,
     pub label: String,
     pub workspace_display: String,
@@ -156,6 +157,7 @@ impl EmbeddedTerminal {
             .ok();
 
         Ok(Self {
+            id,
             container_id,
             label,
             workspace_display,
