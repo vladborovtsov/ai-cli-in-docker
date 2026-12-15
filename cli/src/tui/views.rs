@@ -1,4 +1,6 @@
-use crate::config::{QuitBehavior, SessionStartMode, RECENT_PROJECT_LIMIT_PRESETS};
+use crate::config::{
+    QuitBehavior, SessionStartMode, TerminalRefreshMode, RECENT_PROJECT_LIMIT_PRESETS,
+};
 use crate::docker::{is_valid_repo_dir, ImageStatus, Tool, BUILDABLE_TOOLS};
 use crate::sessions::{format_relative_time, SessionState, SessionTool, StateSource};
 use crate::tui::dir_picker::{DirPicker, DirPickerEntry};
@@ -3116,7 +3118,7 @@ fn format_epoch_date_age(epoch_secs: u64) -> String {
 
 fn render_options_modal(frame: &mut Frame, app: &App, modal: &OptionsModal) {
     let has_saved = app.saved_snapshot.is_some();
-    let total_rows = if has_saved { 8usize } else { 6usize };
+    let total_rows = if has_saved { 9usize } else { 7usize };
     // 3 header lines + (label + hint + blank spacer) per option + 1 footer line + 2 borders
     let desired_height = (3 + total_rows * 3 + 1 + 2) as u16;
     let height = desired_height
@@ -3340,8 +3342,54 @@ fn render_options_modal(frame: &mut Frame, app: &App, modal: &OptionsModal) {
         lines.push(Line::from(""));
     }
 
+    // Row 5: 4-way segmented Tab 4 background sync switch
+    {
+        let is_sel = selected == 5;
+        let marker = if is_sel { "▸ " } else { "  " };
+        let mut spans = vec![Span::styled(
+            format!("{marker}Tab 4 sync: "),
+            if is_sel {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::White)
+            },
+        )];
+        for mode in TerminalRefreshMode::ALL {
+            let active = app.options.terminal_refresh_mode == mode;
+            let pill = if active {
+                format!(" [{}] ", mode.short_label())
+            } else {
+                format!("  {}  ", mode.short_label())
+            };
+            let style = if active {
+                let bg = match mode {
+                    TerminalRefreshMode::Fast => Color::Yellow,
+                    TerminalRefreshMode::Balanced => Color::Green,
+                    TerminalRefreshMode::LowCpu => Color::Cyan,
+                    TerminalRefreshMode::Paused => Color::Magenta,
+                };
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
+            spans.push(Span::styled(pill, style));
+            spans.push(Span::raw(" "));
+        }
+        lines.push(Line::from(spans));
+        lines.push(Line::from(Span::styled(
+            format!("     {}", app.options.terminal_refresh_mode.description()),
+            Style::default().fg(if is_sel { Color::Gray } else { Color::DarkGray }),
+        )));
+        lines.push(Line::from(""));
+    }
+
     let mut row_defs: Vec<(usize, String, &'static str, Color)> = vec![(
-        5,
+        6,
         format!(
             "Stop, Save & Quit Now [S]  ({live_count} live container{})",
             if live_count == 1 { "" } else { "s" }
@@ -3357,13 +3405,13 @@ fn render_options_modal(frame: &mut Frame, app: &App, modal: &OptionsModal) {
     if let Some(snap) = &app.saved_snapshot {
         let count = snap.sessions.len();
         row_defs.push((
-            6,
+            7,
             format!("Restore Saved Snapshot Now [R]  ({count} saved)"),
             "Relaunch saved suspended containers right now",
             Color::Green,
         ));
         row_defs.push((
-            7,
+            8,
             "Discard Saved Snapshot [X]".to_string(),
             "Clear suspended-sessions.json without launching",
             Color::Red,

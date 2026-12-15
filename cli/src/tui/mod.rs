@@ -9,14 +9,14 @@ pub mod worker;
 
 use crate::config::{
     next_recent_limit, prev_recent_limit, resolve_path, AppOptions, ProfileStore, QuitBehavior,
-    RecentProject, SessionStartMode, SuspendedSession, SuspendedSnapshot,
+    RecentProject, SessionStartMode, SuspendedSession, SuspendedSnapshot, TerminalRefreshMode,
 };
 use crate::docker::{
     is_valid_repo_dir, launch_tool_detached, list_running_containers, resolve_repo_dir,
     ImageStatus, ImageStatuses, LaunchOptions, RunningContainer, Tool, BUILDABLE_TOOLS,
 };
-use crate::hooks::{hooks_installed, install_hooks, uninstall_hooks};
-use crate::sessions::{AiSession, SessionTool, StateSource};
+use crate::hooks::{hooks_installed, install_hooks, uninstall_hooks, HookStatus};
+use crate::sessions::{claude::hook_to_session_state, AiSession, SessionTool, StateSource};
 use build_runner::{BuildEvent, BuildRunner};
 use dir_picker::{autocomplete_directory_input, DirPicker};
 use grouping::{
@@ -54,7 +54,7 @@ use terminal::{EmbeddedTerminal, DEFAULT_PTY_COLS, DEFAULT_PTY_ROWS};
 use worker::{RefreshWorker, WorkerEvent};
 
 const UI_POLL_INTERVAL: Duration = Duration::from_millis(50);
-const TERMINAL_POLL_INTERVAL: Duration = Duration::from_millis(16);
+const TERMINAL_POLL_INTERVAL: Duration = Duration::from_millis(25);
 pub const TAB4_TOP_BAR_HEIGHT: u16 = 3;
 pub const TAB4_BOTTOM_BAR_HEIGHT: u16 = 1;
 pub const TAB4_CHROME_ROWS: u16 = TAB4_TOP_BAR_HEIGHT + TAB4_BOTTOM_BAR_HEIGHT;
@@ -540,6 +540,60 @@ impl App {
             self.restore_session_selection_key(&sel);
         }
         self.clamp_selections();
+    }
+
+    /// Applies lightweight Claude hook updates to already-loaded live sessions without re-running `docker ps`.
+    pub fn apply_hook_states(
+        &mut self,
+        hook_updates: Vec<(String, HashMap<String, HookStatus>)>,
+    ) -> bool {
+        if hook_updates.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for (profile, by_sid) in hook_updates {
+            let mut by_hostname: HashMap<&str, &HookStatus> = HashMap::new();
+            for h in by_sid.values() {
+                if let Some(host) = h.hostname.as_deref() {
+                    let replace = match by_hostname.get(host) {
+                        Some(existing) => h.updated_at > existing.updated_at,
+                        None => true,
+                    };
+                    if replace {
+                        by_hostname.insert(host, h);
+                    }
+                }
+            }
+
+            for sess in &mut self.all_sessions {
+                if sess.tool != SessionTool::Claude || sess.profile != profile {
+                    continue;
+                }
+                let matched = by_sid.get(&sess.session_id).or_else(|| {
+                    sess.live_container.as_ref().and_then(|c| {
+                        by_hostname
+                            .iter()
+                            .find(|(host, _)| container_id_matches(&c.id, host))
+                            .map(|(_, h)| *h)
+                    })
+                });
+
+                if let Some(h) = matched {
+                    if sess.live_container.is_some() {
+                        let new_state = hook_to_session_state(h);
+                        if sess.state != new_state || sess.state_source != StateSource::Hook {
+                            sess.state = new_state;
+                            sess.state_source = StateSource::Hook;
+                            changed = true;
+                        }
+                        if h.updated_at > sess.updated_at {
+                            sess.updated_at = h.updated_at;
+                        }
+                    }
+                }
+            }
+        }
+        changed
     }
 
     pub fn session_matches_project_path(&self, sess: &AiSession, target_path: &std::path::Path) -> bool {
@@ -2981,7 +3035,7 @@ impl App {
             return None;
         };
         let has_saved = self.saved_snapshot.is_some();
-        let row_count = if has_saved { 8 } else { 6 };
+        let row_count = if has_saved { 9 } else { 7 };
         if modal.selected >= row_count {
             modal.selected = row_count - 1;
         }
@@ -3025,7 +3079,7 @@ impl App {
                 let _ = self.store.clear_suspended_snapshot();
                 self.saved_snapshot = None;
                 self.status_message = Some("Discarded saved suspended snapshot.".into());
-                modal.selected = modal.selected.min(5);
+                modal.selected = modal.selected.min(6);
             }
             KeyCode::Left if modal.selected == 0 => {
                 self.options.quit_behavior = self.options.quit_behavior.prev();
@@ -3046,6 +3100,14 @@ impl App {
             KeyCode::Right if modal.selected == 4 => {
                 let next = next_recent_limit(self.options.max_recents);
                 self.apply_max_recents_option(next);
+            }
+            KeyCode::Left if modal.selected == 5 => {
+                self.options.terminal_refresh_mode = self.options.terminal_refresh_mode.prev();
+                let _ = self.store.save_options(&self.options);
+            }
+            KeyCode::Right if modal.selected == 5 => {
+                self.options.terminal_refresh_mode = self.options.terminal_refresh_mode.next();
+                let _ = self.store.save_options(&self.options);
             }
             KeyCode::Enter | KeyCode::Char(' ') => match modal.selected {
                 0 => {
@@ -3070,6 +3132,10 @@ impl App {
                     self.apply_max_recents_option(next);
                 }
                 5 => {
+                    self.options.terminal_refresh_mode = self.options.terminal_refresh_mode.next();
+                    let _ = self.store.save_options(&self.options);
+                }
+                6 => {
                     let entries = collect_suspended_sessions(
                         &self.store,
                         &self.running_containers,
@@ -3084,17 +3150,17 @@ impl App {
                         return None;
                     }
                 }
-                6 if has_saved => {
+                7 if has_saved => {
                     if let Some(snap) = self.saved_snapshot.clone() {
                         self.begin_restore_snapshot(snap);
                         return None;
                     }
                 }
-                7 if has_saved => {
+                8 if has_saved => {
                     let _ = self.store.clear_suspended_snapshot();
                     self.saved_snapshot = None;
                     self.status_message = Some("Discarded saved suspended snapshot.".into());
-                    modal.selected = 5;
+                    modal.selected = 6;
                 }
                 _ => {}
             },
@@ -4139,7 +4205,22 @@ fn run_loop(
     worker: &RefreshWorker,
 ) -> Result<()> {
     let mut last_mouse_capture = app.mouse_capture_enabled;
+    let mut last_worker_ctx: Option<(bool, TerminalRefreshMode)> = None;
+    let mut needs_redraw = true;
+
     while !app.should_quit {
+        let on_terminal_tab = app.tab == Tab::Terminal;
+        let current_ctx = (on_terminal_tab, app.options.terminal_refresh_mode);
+        if last_worker_ctx != Some(current_ctx) {
+            let was_on_terminal = last_worker_ctx.is_some_and(|(was_term, _)| was_term);
+            worker.set_tab_context(on_terminal_tab, app.options.terminal_refresh_mode);
+            if was_on_terminal && !on_terminal_tab {
+                worker.trigger_refresh(false);
+            }
+            last_worker_ctx = Some(current_ctx);
+            needs_redraw = true;
+        }
+
         if app.mouse_capture_enabled != last_mouse_capture {
             if app.mouse_capture_enabled {
                 execute!(terminal.backend_mut(), EnableMouseCapture)?;
@@ -4147,12 +4228,18 @@ fn run_loop(
                 execute!(terminal.backend_mut(), DisableMouseCapture)?;
             }
             last_mouse_capture = app.mouse_capture_enabled;
+            needs_redraw = true;
         }
         // Drain any completed background worker events without blocking
         while let Some(ev) = worker.try_recv() {
             match ev {
                 WorkerEvent::Busy(busy) => {
-                    app.is_refreshing = busy;
+                    if app.is_refreshing != busy {
+                        app.is_refreshing = busy;
+                        if app.tab != Tab::Terminal || app.has_modal_open() {
+                            needs_redraw = true;
+                        }
+                    }
                 }
                 WorkerEvent::Snapshot {
                     running_containers,
@@ -4160,26 +4247,43 @@ fn run_loop(
                     image_statuses,
                 } => {
                     app.apply_snapshot(running_containers, all_sessions, image_statuses);
+                    needs_redraw = true;
+                }
+                WorkerEvent::HookStates { hooks } => {
+                    if app.apply_hook_states(hooks) {
+                        needs_redraw = true;
+                    }
                 }
                 WorkerEvent::ActionResult { message } => {
                     app.status_message = Some(message);
+                    needs_redraw = true;
                 }
             }
+        }
+
+        if app.active_build.is_some()
+            || app.lifecycle_modal.is_some()
+            || app.active_paste_bridge.is_some()
+        {
+            needs_redraw = true;
         }
 
         // Drain any streaming docker build log lines & refresh images on completion
         if app.drain_build_events() {
             worker.trigger_refresh(true);
+            needs_redraw = true;
         }
 
         if app.drain_lifecycle_events() {
             worker.trigger_refresh(false);
+            needs_redraw = true;
         }
 
         app.drain_paste_bridge_events();
 
         if app.poll_terminals() {
             worker.trigger_refresh(false);
+            needs_redraw = true;
         }
 
         if let Ok(size) = terminal.size() {
@@ -4195,9 +4299,22 @@ fn run_loop(
             app.spinner_tick = app.spinner_tick.wrapping_add(1);
         }
 
-        terminal.draw(|frame| views::render(frame, app))?;
+        let terminal_idle_screen =
+            app.tab == Tab::Terminal && !app.has_modal_open() && !app.terminals.is_empty();
+        if !terminal_idle_screen {
+            needs_redraw = true;
+        } else if let Some(active) = app.terminals.get(app.active_terminal_idx) {
+            if active.take_dirty() {
+                needs_redraw = true;
+            }
+        }
 
-        let poll_timeout = if app.tab == Tab::Terminal && !app.terminals.is_empty() {
+        if needs_redraw {
+            terminal.draw(|frame| views::render(frame, app))?;
+            needs_redraw = false;
+        }
+
+        let poll_timeout = if terminal_idle_screen {
             TERMINAL_POLL_INTERVAL
         } else {
             UI_POLL_INTERVAL
@@ -4207,6 +4324,7 @@ fn run_loop(
             loop {
                 match event::read()? {
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
+                        needs_redraw = true;
                         if let Some(effect) = app.handle_key(key) {
                             match effect {
                                 UiEffect::TriggerRefresh { include_images } => {
@@ -4270,14 +4388,17 @@ fn run_loop(
                     }
                     Event::Resize(w, h) => {
                         app.resize_active_terminal(w, h);
+                        needs_redraw = true;
                     }
                     Event::Mouse(mouse) => {
                         if let Ok(size) = terminal.size() {
                             app.handle_mouse(mouse, size.width, size.height);
+                            needs_redraw = true;
                         }
                     }
                     Event::Paste(text) => {
                         app.handle_paste(text);
+                        needs_redraw = true;
                     }
                     _ => {}
                 }
@@ -5332,6 +5453,7 @@ mod tests {
                 auto_restore_on_launch: false,
                 reopen_terminals_on_restore: true,
                 max_recents: 100,
+                terminal_refresh_mode: TerminalRefreshMode::Balanced,
             })
             .unwrap();
         store
@@ -5768,5 +5890,67 @@ mod tests {
             let parser = t.parser.lock().unwrap();
             assert_eq!(parser.screen().size(), (56, 200));
         }
+    }
+
+    #[test]
+    fn apply_hook_states_updates_live_claude_badge_and_options_cycles_sync_mode() {
+        let tmp = TempDir::new().unwrap();
+        let store = ProfileStore::with_home(tmp.path().to_path_buf());
+        let mut app = App::new(store.clone(), tmp.path().to_path_buf(), Tab::Launch);
+
+        let mut sess = dummy_session(SessionTool::Claude, "sess-hook-1");
+        sess.live_container = Some(RunningContainer {
+            id: "ctr1234567890".into(),
+            name: "ai-claude-app".into(),
+            image: "my-claude-image:latest".into(),
+            status: "Up 1m".into(),
+            tool: Some("claude".into()),
+            profile: Some("default".into()),
+            workspace: Some("/tmp/app".into()),
+            workspace_name: Some("app".into()),
+            session_id: Some("sess-hook-1".into()),
+            ssh_enabled: Some(false),
+        });
+        sess.state = SessionState::Idle;
+        app.all_sessions = vec![sess];
+
+        let mut hook_map = HashMap::new();
+        hook_map.insert(
+            "sess-hook-1".to_string(),
+            HookStatus {
+                session_id: "sess-hook-1".into(),
+                status: "waiting_permission".into(),
+                event: "PermissionRequest".into(),
+                tool_name: Some("Bash".into()),
+                notification_type: Some("permission_prompt".into()),
+                message: None,
+                cwd: Some("/workspace/app".into()),
+                hostname: Some("ctr1234567890".into()),
+                tmux_session: None,
+                profile: Some("default".into()),
+                updated_at: Some(chrono::Utc::now()),
+            },
+        );
+        assert!(app.apply_hook_states(vec![("default".to_string(), hook_map)]));
+        assert_eq!(
+            app.all_sessions[0].state,
+            SessionState::WaitingPermission {
+                tool: Some("Bash".into()),
+                message: None,
+            }
+        );
+        assert_eq!(app.all_sessions[0].state_source, StateSource::Hook);
+
+        // Open options modal and verify Row 5 cycles TerminalRefreshMode and persists
+        assert_eq!(app.options.terminal_refresh_mode, TerminalRefreshMode::Balanced);
+        app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
+        assert!(app.options_modal.is_some());
+        for _ in 0..5 {
+            app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        assert_eq!(app.options_modal.as_ref().unwrap().selected, 5);
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(app.options.terminal_refresh_mode, TerminalRefreshMode::LowCpu);
+        assert_eq!(store.load_options().terminal_refresh_mode, TerminalRefreshMode::LowCpu);
     }
 }

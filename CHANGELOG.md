@@ -36,6 +36,9 @@ Notable changes introduced on the `rust` branch (`cli/` — the cross-platform `
   - **Host File Drag-and-Drop & Clipboard Screenshot Paste**:
     - Dropping or pasting existing host file path(s) into Tab 4 automatically rewrites paths already inside the workspace to `/workspace/<name>/...`, and copies external files (up to `50 MB`) asynchronously into disposable `/tmp/ai-docker-paste/` via `docker cp`.
     - Pressing **`Ctrl+V`** (or explicit **`F7`** / **`Ctrl+Alt+V`**) in Tab 4 extracts system clipboard image data (PNG/TIFF via native OS clipboard tools), stages it into `/tmp/ai-docker-paste/clipboard-*.png` in the background, and injects the container path via bracketed paste (passing raw `Ctrl+V` untouched when no image is on the clipboard).
+  - **Low-CPU Idle & Adaptive Tab 4 Background Sync**:
+    - While working on Tab 4 (`Terminal`), `RefreshWorker` switches to two-tier adaptive sync: lightweight `stat`-gated Claude hook badge polling (`[PERM!]`, `[TOOL]`, `[THINK]`, `[LIVE]`) without running `docker ps` or transcript/SQLite scans, paired with throttled full Docker snapshots (auto-refreshing immediately when returning to Manager tabs `1–3`).
+    - Added dirty-gated Tab 4 rendering (`EmbeddedTerminal::take_dirty()`) so idle terminal views skip redundant 60 Hz redraws until new PTY output, user input, resize, scroll, or badge changes occur.
 
 #### 2. Per-Container SSH Isolation & Bottom-Line Indicator (`Ctrl+]` → `s`)
 - Tracks `ai-docker.ssh=true|false` container labels (and inspects `Config/Env` / mounts for legacy containers).
@@ -47,6 +50,7 @@ Notable changes introduced on the `rust` branch (`cli/` — the cross-platform `
   - **On quit** (3-way segmented switch): `Stop & Save` (default — saves `~/.ai-docker-profiles/suspended-sessions.json` with exact tool mode, session ID, workspace, SSH state, and Tab 4 order, then stops containers), `Keep Running`, or `Stop (No Restore)`.
   - **Tab 1 launch**: `New Session` / `Continue Most Recent`.
   - **Auto-restore on startup** and **Re-open Tab 4 terminals on restore** toggles.
+  - **Tab 4 sync**: configurable inline segmented switch (`Fast` [`1.5s`], `Balanced` [default: `2s` hooks / `10s` full], `Low CPU` [`5s` hooks / `30s` full], `Paused` [freeze on Tab 4 until switching back]).
   - **Recent projects limit**: default is `100` (configurable via inline presets `30`, `50`, `100`, `200`, `500` or `AI_DOCKER_MAX_RECENTS`).
   - Quick actions: **`S`** (Stop, Save & Quit Now), **`R`** (Restore Saved Snapshot), **`X`** (Discard Saved Snapshot).
 

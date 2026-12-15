@@ -123,6 +123,56 @@ impl SessionStartMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalRefreshMode {
+    Fast,
+    #[default]
+    Balanced,
+    LowCpu,
+    Paused,
+}
+
+impl TerminalRefreshMode {
+    pub const ALL: [Self; 4] = [Self::Fast, Self::Balanced, Self::LowCpu, Self::Paused];
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Fast => Self::Balanced,
+            Self::Balanced => Self::LowCpu,
+            Self::LowCpu => Self::Paused,
+            Self::Paused => Self::Fast,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Fast => Self::Paused,
+            Self::Balanced => Self::Fast,
+            Self::LowCpu => Self::Balanced,
+            Self::Paused => Self::LowCpu,
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Fast => "Fast",
+            Self::Balanced => "Balanced",
+            Self::LowCpu => "Low CPU",
+            Self::Paused => "Paused",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Fast => "Full Docker + session sync every 1.5s even while working in Tab 4",
+            Self::Balanced => "Default: hook badges every 2s via mtime, Docker sync every 10s",
+            Self::LowCpu => "Minimal overhead in Tab 4: hook badges every 5s, Docker sync every 30s",
+            Self::Paused => "Freeze background sync while in Tab 4 (auto-refreshes when leaving)",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AppOptions {
@@ -141,6 +191,9 @@ pub struct AppOptions {
     /// Maximum number of recent project entries retained and listed per profile.
     #[serde(default = "default_max_recents")]
     pub max_recents: usize,
+    /// Background Docker + session refresh policy while viewing Tab 4 (Terminal).
+    #[serde(default)]
+    pub terminal_refresh_mode: TerminalRefreshMode,
 }
 
 impl Default for AppOptions {
@@ -151,6 +204,7 @@ impl Default for AppOptions {
             auto_restore_on_launch: true,
             reopen_terminals_on_restore: true,
             max_recents: DEFAULT_MAX_RECENTS,
+            terminal_refresh_mode: TerminalRefreshMode::Balanced,
         }
     }
 }
@@ -1030,7 +1084,7 @@ mod tests {
         let home = fs::canonicalize(tmp.path()).unwrap();
         let store = ProfileStore::with_home(home.clone());
 
-        // Defaults are StopAndSave + New + auto_restore + reopen_terminals + max_recents=100
+        // Defaults are StopAndSave + New + auto_restore + reopen_terminals + max_recents=100 + Balanced
         let def = store.load_options();
         assert_eq!(def, AppOptions::default());
         assert_eq!(def.quit_behavior, QuitBehavior::StopAndSave);
@@ -1038,15 +1092,17 @@ mod tests {
         assert!(def.auto_restore_on_launch);
         assert!(def.reopen_terminals_on_restore);
         assert_eq!(def.max_recents, 100);
+        assert_eq!(def.terminal_refresh_mode, TerminalRefreshMode::Balanced);
         assert_eq!(DEFAULT_MAX_RECENTS, 100);
 
-        // Cycle through QuitBehavior + SessionStartMode + max_recents and persist
+        // Cycle through QuitBehavior + SessionStartMode + max_recents + TerminalRefreshMode and persist
         let custom = AppOptions {
             quit_behavior: QuitBehavior::StopNoSave,
             launch_session_mode: SessionStartMode::ContinueRecent,
             auto_restore_on_launch: false,
             reopen_terminals_on_restore: true,
             max_recents: 200,
+            terminal_refresh_mode: TerminalRefreshMode::LowCpu,
         };
         store.save_options(&custom).unwrap();
         assert_eq!(store.load_options(), custom);

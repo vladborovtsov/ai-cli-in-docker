@@ -1,19 +1,36 @@
-use crate::config::ProfileStore;
+use crate::config::{ProfileStore, TerminalRefreshMode};
 use crate::docker::{
     check_image_statuses, list_running_containers, stop_container, ImageStatuses, RunningContainer,
 };
+use crate::hooks::{load_hook_statuses, status_dir_path, HookStatus};
 use crate::sessions::{scan_all_sessions_cached, AiSession, SessionCache};
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 pub const REFRESH_INTERVAL: Duration = Duration::from_millis(1500);
+const BALANCED_HOOK_INTERVAL: Duration = Duration::from_secs(2);
+const BALANCED_FULL_INTERVAL: Duration = Duration::from_secs(10);
+const LOW_CPU_HOOK_INTERVAL: Duration = Duration::from_secs(5);
+const LOW_CPU_FULL_INTERVAL: Duration = Duration::from_secs(30);
+const IDLE_PAUSED_TIMEOUT: Duration = Duration::from_secs(3600);
 const PRUNE_EVERY_N_TICKS: u64 = 20;
 
 #[derive(Debug)]
 pub enum WorkerCmd {
-    Refresh { include_images: bool },
-    StopContainer { container_id: String },
+    Refresh {
+        include_images: bool,
+    },
+    StopContainer {
+        container_id: String,
+    },
+    SetTabContext {
+        on_terminal_tab: bool,
+        mode: TerminalRefreshMode,
+    },
     Shutdown,
 }
 
@@ -24,6 +41,9 @@ pub enum WorkerEvent {
         running_containers: Vec<RunningContainer>,
         all_sessions: Vec<AiSession>,
         image_statuses: Option<ImageStatuses>,
+    },
+    HookStates {
+        hooks: Vec<(String, HashMap<String, HookStatus>)>,
     },
     ActionResult {
         message: String,
@@ -68,6 +88,13 @@ impl RefreshWorker {
         let _ = self.cmd_tx.send(WorkerCmd::StopContainer { container_id });
     }
 
+    pub fn set_tab_context(&self, on_terminal_tab: bool, mode: TerminalRefreshMode) {
+        let _ = self.cmd_tx.send(WorkerCmd::SetTabContext {
+            on_terminal_tab,
+            mode,
+        });
+    }
+
     pub fn try_recv(&self) -> Option<WorkerEvent> {
         self.event_rx.try_recv().ok()
     }
@@ -86,6 +113,98 @@ impl Drop for RefreshWorker {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NextTick {
+    FullRefresh,
+    HookPoll,
+    PausedIdle,
+}
+
+fn compute_next_wait(
+    on_terminal_tab: bool,
+    mode: TerminalRefreshMode,
+    elapsed_since_full: Duration,
+) -> (Duration, NextTick) {
+    if !on_terminal_tab || mode == TerminalRefreshMode::Fast {
+        return (
+            REFRESH_INTERVAL.saturating_sub(elapsed_since_full),
+            NextTick::FullRefresh,
+        );
+    }
+    let (hook_interval, full_interval) = match mode {
+        TerminalRefreshMode::Balanced => (BALANCED_HOOK_INTERVAL, BALANCED_FULL_INTERVAL),
+        TerminalRefreshMode::LowCpu => (LOW_CPU_HOOK_INTERVAL, LOW_CPU_FULL_INTERVAL),
+        TerminalRefreshMode::Paused => return (IDLE_PAUSED_TIMEOUT, NextTick::PausedIdle),
+        TerminalRefreshMode::Fast => unreachable!(),
+    };
+    let remaining_full = full_interval.saturating_sub(elapsed_since_full);
+    if remaining_full <= hook_interval {
+        (remaining_full, NextTick::FullRefresh)
+    } else {
+        (hook_interval, NextTick::HookPoll)
+    }
+}
+
+type StatusDirFingerprint = (Option<SystemTime>, usize, Option<SystemTime>);
+
+fn status_dir_fingerprint(status_dir: &Path) -> Option<StatusDirFingerprint> {
+    let dir_mtime = fs::metadata(status_dir).ok()?.modified().ok();
+    let mut count = 0usize;
+    let mut max_file_mtime: Option<SystemTime> = None;
+    if let Ok(entries) = fs::read_dir(status_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            count += 1;
+            if let Ok(meta) = entry.metadata() {
+                if let Ok(mtime) = meta.modified() {
+                    max_file_mtime = Some(match max_file_mtime {
+                        Some(cur) if cur >= mtime => cur,
+                        _ => mtime,
+                    });
+                }
+            }
+        }
+    }
+    Some((dir_mtime, count, max_file_mtime))
+}
+
+fn collect_profile_fingerprints(store: &ProfileStore) -> HashMap<String, StatusDirFingerprint> {
+    let mut map = HashMap::new();
+    for profile in store.list_profiles() {
+        let dir = status_dir_path(&store.profile_paths(&profile).claude_config);
+        if let Some(fp) = status_dir_fingerprint(&dir) {
+            map.insert(profile, fp);
+        }
+    }
+    map
+}
+
+fn poll_changed_hook_statuses(
+    store: &ProfileStore,
+    prev_fingerprints: &mut HashMap<String, StatusDirFingerprint>,
+) -> Vec<(String, HashMap<String, HookStatus>)> {
+    let current = collect_profile_fingerprints(store);
+    let mut updates = Vec::new();
+
+    for (profile, fp) in &current {
+        if prev_fingerprints.get(profile) != Some(fp) {
+            let hooks = load_hook_statuses(&store.profile_paths(profile).claude_config);
+            updates.push((profile.clone(), hooks));
+        }
+    }
+    for profile in prev_fingerprints.keys() {
+        if !current.contains_key(profile) {
+            updates.push((profile.clone(), HashMap::new()));
+        }
+    }
+
+    *prev_fingerprints = current;
+    updates
+}
+
 fn worker_loop(
     store: ProfileStore,
     cmd_rx: Receiver<WorkerCmd>,
@@ -93,70 +212,91 @@ fn worker_loop(
 ) {
     let mut cache = SessionCache::new();
     let mut tick_count: u64 = 0;
+    let mut on_terminal_tab = false;
+    let mut terminal_mode = TerminalRefreshMode::Balanced;
+    let mut last_full_refresh = Instant::now();
+    let mut hook_fingerprints = HashMap::new();
 
     loop {
-        let next_cmd = match cmd_rx.recv_timeout(REFRESH_INTERVAL) {
-            Ok(cmd) => cmd,
-            Err(RecvTimeoutError::Timeout) => WorkerCmd::Refresh {
-                include_images: false,
+        let (wait_dur, next_tick) =
+            compute_next_wait(on_terminal_tab, terminal_mode, last_full_refresh.elapsed());
+
+        let mut pending: Vec<WorkerCmd> = Vec::new();
+        match cmd_rx.recv_timeout(wait_dur) {
+            Ok(cmd) => {
+                pending.push(cmd);
+                while let Ok(extra) = cmd_rx.try_recv() {
+                    pending.push(extra);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => match next_tick {
+                NextTick::FullRefresh => {
+                    pending.push(WorkerCmd::Refresh {
+                        include_images: false,
+                    });
+                }
+                NextTick::HookPoll => {
+                    let changed = poll_changed_hook_statuses(&store, &mut hook_fingerprints);
+                    if !changed.is_empty() {
+                        let _ = event_tx.send(WorkerEvent::HookStates { hooks: changed });
+                    }
+                    continue;
+                }
+                NextTick::PausedIdle => continue,
             },
             Err(RecvTimeoutError::Disconnected) => break,
-        };
+        }
 
-        match next_cmd {
-            WorkerCmd::Shutdown => break,
-            WorkerCmd::StopContainer { container_id } => {
-                let _ = event_tx.send(WorkerEvent::Busy(true));
-                let message = match stop_container(&container_id) {
-                    Ok(()) => format!("Stopped container {container_id}."),
-                    Err(e) => format!("Failed to stop {container_id}: {e}"),
-                };
-                let _ = event_tx.send(WorkerEvent::ActionResult { message });
-                // Immediately refresh after stop so UI updates right away
-                run_refresh(&store, &mut cache, false, &event_tx);
-                let _ = event_tx.send(WorkerEvent::Busy(false));
-            }
-            WorkerCmd::Refresh { mut include_images } => {
-                // Coalesce any queued Refresh requests while preserving Stop/Shutdown
-                let mut deferred_stop: Option<String> = None;
-                let mut should_shutdown = false;
-                while let Ok(extra) = cmd_rx.try_recv() {
-                    match extra {
-                        WorkerCmd::Refresh {
-                            include_images: img,
-                        } => {
-                            include_images |= img;
-                        }
-                        WorkerCmd::StopContainer { container_id } => {
-                            deferred_stop = Some(container_id);
-                        }
-                        WorkerCmd::Shutdown => {
-                            should_shutdown = true;
-                            break;
-                        }
-                    }
-                }
-                if should_shutdown {
+        let mut should_shutdown = false;
+        let mut refresh_images: Option<bool> = None;
+        let mut stops: Vec<String> = Vec::new();
+
+        for cmd in pending {
+            match cmd {
+                WorkerCmd::Shutdown => {
+                    should_shutdown = true;
                     break;
                 }
-
-                if let Some(cid) = deferred_stop {
-                    let _ = event_tx.send(WorkerEvent::Busy(true));
-                    let message = match stop_container(&cid) {
-                        Ok(()) => format!("Stopped container {cid}."),
-                        Err(e) => format!("Failed to stop {cid}: {e}"),
-                    };
-                    let _ = event_tx.send(WorkerEvent::ActionResult { message });
+                WorkerCmd::SetTabContext {
+                    on_terminal_tab: tab_term,
+                    mode,
+                } => {
+                    on_terminal_tab = tab_term;
+                    terminal_mode = mode;
                 }
-
-                let _ = event_tx.send(WorkerEvent::Busy(true));
-                run_refresh(&store, &mut cache, include_images, &event_tx);
-                tick_count += 1;
-                if tick_count % PRUNE_EVERY_N_TICKS == 0 {
-                    cache.prune_missing();
+                WorkerCmd::Refresh { include_images } => {
+                    refresh_images = Some(refresh_images.unwrap_or(false) || include_images);
                 }
-                let _ = event_tx.send(WorkerEvent::Busy(false));
+                WorkerCmd::StopContainer { container_id } => {
+                    stops.push(container_id);
+                }
             }
+        }
+
+        if should_shutdown {
+            break;
+        }
+
+        for cid in stops {
+            let _ = event_tx.send(WorkerEvent::Busy(true));
+            let message = match stop_container(&cid) {
+                Ok(()) => format!("Stopped container {cid}."),
+                Err(e) => format!("Failed to stop {cid}: {e}"),
+            };
+            let _ = event_tx.send(WorkerEvent::ActionResult { message });
+            refresh_images.get_or_insert(false);
+        }
+
+        if let Some(include_images) = refresh_images {
+            let _ = event_tx.send(WorkerEvent::Busy(true));
+            run_refresh(&store, &mut cache, include_images, &event_tx);
+            last_full_refresh = Instant::now();
+            hook_fingerprints = collect_profile_fingerprints(&store);
+            tick_count += 1;
+            if tick_count % PRUNE_EVERY_N_TICKS == 0 {
+                cache.prune_missing();
+            }
+            let _ = event_tx.send(WorkerEvent::Busy(false));
         }
     }
 }
@@ -237,5 +377,74 @@ mod tests {
 
         assert!(received_snapshot, "Timed out waiting for async snapshot");
         worker.shutdown();
+    }
+
+    #[test]
+    fn adaptive_wait_policy_matches_tab_and_mode() {
+        // On Manager tabs (1-3), all modes use 1.5s FullRefresh regardless of TerminalRefreshMode
+        assert_eq!(
+            compute_next_wait(false, TerminalRefreshMode::Paused, Duration::ZERO),
+            (REFRESH_INTERVAL, NextTick::FullRefresh)
+        );
+        // On Tab 4 Balanced: 2s hook poll until within 2s of 10s full refresh
+        assert_eq!(
+            compute_next_wait(true, TerminalRefreshMode::Balanced, Duration::from_secs(1)),
+            (BALANCED_HOOK_INTERVAL, NextTick::HookPoll)
+        );
+        assert_eq!(
+            compute_next_wait(true, TerminalRefreshMode::Balanced, Duration::from_secs(9)),
+            (Duration::from_secs(1), NextTick::FullRefresh)
+        );
+        // On Tab 4 LowCpu: 5s hook poll, 30s full refresh
+        assert_eq!(
+            compute_next_wait(true, TerminalRefreshMode::LowCpu, Duration::from_secs(2)),
+            (LOW_CPU_HOOK_INTERVAL, NextTick::HookPoll)
+        );
+        assert_eq!(
+            compute_next_wait(true, TerminalRefreshMode::LowCpu, Duration::from_secs(28)),
+            (Duration::from_secs(2), NextTick::FullRefresh)
+        );
+        // On Tab 4 Paused: long idle sleep
+        assert_eq!(
+            compute_next_wait(true, TerminalRefreshMode::Paused, Duration::from_secs(99)),
+            (IDLE_PAUSED_TIMEOUT, NextTick::PausedIdle)
+        );
+    }
+
+    #[test]
+    fn lightweight_hook_poll_emits_only_when_status_dir_changes() {
+        let tmp = TempDir::new().unwrap();
+        let store = ProfileStore::with_home(tmp.path().to_path_buf());
+        let paths = store.ensure_profile_dirs("default").unwrap();
+        let status_dir = status_dir_path(&paths.claude_config);
+        fs::create_dir_all(&status_dir).unwrap();
+
+        let mut fingerprints = collect_profile_fingerprints(&store);
+        // Nothing changed -> no emission
+        assert!(poll_changed_hook_statuses(&store, &mut fingerprints).is_empty());
+
+        // Write a new hook status JSON file -> detected once
+        let hook_file = status_dir.join("sess-1.json");
+        fs::write(
+            &hook_file,
+            json!({
+                "session_id": "sess-1",
+                "status": "waiting_permission",
+                "event": "PermissionRequest",
+                "tool_name": "Bash",
+                "profile": "default",
+                "hostname": "ai-ctr-1"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let changed = poll_changed_hook_statuses(&store, &mut fingerprints);
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].0, "default");
+        assert_eq!(changed[0].1.get("sess-1").unwrap().status, "waiting_permission");
+
+        // Second poll with no further edits -> quiet again
+        assert!(poll_changed_hook_statuses(&store, &mut fingerprints).is_empty());
     }
 }

@@ -28,6 +28,7 @@ pub struct EmbeddedTerminal {
     pub tmux_session: Option<String>,
     pub parser: Arc<Mutex<vt100::Parser>>,
     pub exited: Arc<AtomicBool>,
+    pub dirty: Arc<AtomicBool>,
     pub exit_code: Option<u32>,
     master: Box<dyn MasterPty + Send>,
     input_tx: Option<Sender<Vec<u8>>>,
@@ -133,6 +134,8 @@ impl EmbeddedTerminal {
         let parser_bg = Arc::clone(&parser);
         let exited = Arc::new(AtomicBool::new(false));
         let exited_bg = Arc::clone(&exited);
+        let dirty = Arc::new(AtomicBool::new(true));
+        let dirty_bg = Arc::clone(&dirty);
 
         let reader_handle = thread::Builder::new()
             .name(format!("ai-docker-pty-{id}"))
@@ -148,11 +151,13 @@ impl EmbeddedTerminal {
                             if let Ok(mut p) = parser_bg.lock() {
                                 p.process(&translated);
                             }
+                            dirty_bg.store(true, Ordering::Release);
                         }
                         Err(_) => break,
                     }
                 }
                 exited_bg.store(true, Ordering::Relaxed);
+                dirty_bg.store(true, Ordering::Release);
             })
             .ok();
 
@@ -165,6 +170,7 @@ impl EmbeddedTerminal {
             tmux_session,
             parser,
             exited,
+            dirty,
             exit_code: None,
             master: pair.master,
             input_tx: Some(input_tx),
@@ -191,6 +197,11 @@ impl EmbeddedTerminal {
         if let Ok(mut p) = self.parser.lock() {
             p.set_size(rows, cols);
         }
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    pub fn take_dirty(&self) -> bool {
+        self.dirty.swap(false, Ordering::AcqRel)
     }
 
     pub fn application_cursor(&self) -> bool {
@@ -236,6 +247,9 @@ impl EmbeddedTerminal {
                 current.saturating_sub(delta_lines.unsigned_abs())
             };
             p.set_scrollback(next);
+            if p.screen().scrollback() != current {
+                self.dirty.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -243,6 +257,7 @@ impl EmbeddedTerminal {
         if let Ok(mut p) = self.parser.lock() {
             if p.screen().scrollback() != 0 {
                 p.set_scrollback(0);
+                self.dirty.store(true, Ordering::Release);
             }
         }
     }
@@ -1091,5 +1106,45 @@ mod tests {
             &captured[6..captured.len() - 6],
             payload.as_bytes()
         );
+    }
+
+    #[test]
+    fn embedded_terminal_take_dirty_tracks_pty_output() {
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.arg("-c");
+        cmd.arg("printf 'hello-dirty\\r\\n'; exec cat");
+        let term = EmbeddedTerminal::spawn_command(
+            1,
+            "ctr-dirty".into(),
+            "claude:dirty".into(),
+            "~/dirty".into(),
+            "default".into(),
+            None,
+            cmd,
+            24,
+            80,
+        )
+        .unwrap();
+
+        // Initially dirty on creation
+        assert!(term.take_dirty());
+
+        // Wait briefly for PTY reader to consume 'hello-dirty'
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut saw_output_dirty = false;
+        while std::time::Instant::now() < deadline {
+            if term.take_dirty() {
+                let p = term.parser.lock().unwrap();
+                if p.screen().contents().contains("hello-dirty") {
+                    saw_output_dirty = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(saw_output_dirty, "expected PTY output to set dirty flag");
+        // Subsequent idle poll stays clean
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(!term.take_dirty());
     }
 }
