@@ -1,6 +1,6 @@
 use crate::config::{QuitBehavior, SessionStartMode, RECENT_PROJECT_LIMIT_PRESETS};
 use crate::docker::{is_valid_repo_dir, ImageStatus, Tool, BUILDABLE_TOOLS};
-use crate::sessions::{format_relative_time, SessionState, SessionTool};
+use crate::sessions::{format_relative_time, SessionState, SessionTool, StateSource};
 use crate::tui::dir_picker::{DirPicker, DirPickerEntry};
 use crate::tui::grouping::{
     format_tokens_compact, RecentGroupBy, RecentRow, SessionGroupBy, SessionRow,
@@ -9,7 +9,7 @@ use crate::tui::terminal::EmbeddedTerminal;
 use crate::tui::{
     ActiveBuild, App, BuildModal, DirPromptModal, DirPromptPurpose, LaunchAction,
     LifecycleModal, OptionsModal, ProfilePickerModal, SessionFilter, Tab,
-    TerminalSwitcherModal, WorkspacePane,
+    TerminalSwitcherModal, WorkspacePane, TAB4_TOP_BAR_HEIGHT,
 };
 use chrono::{DateTime, Local, Utc};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -1467,7 +1467,6 @@ fn render_empty_terminal_tab(frame: &mut Frame, area: Rect) {
 
 struct TerminalLiveBadge {
     dot: &'static str,
-    chip_tag: Option<&'static str>,
     detail_label: String,
     color: Color,
     is_perm: bool,
@@ -1481,7 +1480,6 @@ fn terminal_live_badge(app: &App, term: &EmbeddedTerminal) -> TerminalLiveBadge 
             .unwrap_or_else(|| "EXIT".to_string());
         return TerminalLiveBadge {
             dot: "×",
-            chip_tag: Some("[EXIT]"),
             detail_label: detail,
             color: Color::DarkGray,
             is_perm: false,
@@ -1491,21 +1489,18 @@ fn terminal_live_badge(app: &App, term: &EmbeddedTerminal) -> TerminalLiveBadge 
     match app.session_for_terminal(term).map(|s| &s.state) {
         Some(st @ SessionState::WaitingPermission { .. }) => TerminalLiveBadge {
             dot: "!",
-            chip_tag: Some("[PERM!]"),
             detail_label: st.short_label(),
             color: Color::Red,
             is_perm: true,
         },
         Some(st @ SessionState::RunningTool { .. }) => TerminalLiveBadge {
             dot: "●",
-            chip_tag: Some("[TOOL]"),
             detail_label: st.short_label(),
             color: Color::Yellow,
             is_perm: false,
         },
         Some(st @ SessionState::Thinking) => TerminalLiveBadge {
             dot: "●",
-            chip_tag: Some("[THINK]"),
             detail_label: st.short_label(),
             color: Color::Cyan,
             is_perm: false,
@@ -1513,7 +1508,6 @@ fn terminal_live_badge(app: &App, term: &EmbeddedTerminal) -> TerminalLiveBadge 
         Some(SessionState::WaitingForInput) | Some(SessionState::Idle) | None => {
             TerminalLiveBadge {
                 dot: "●",
-                chip_tag: None,
                 detail_label: "LIVE".to_string(),
                 color: Color::Green,
                 is_perm: false,
@@ -1521,7 +1515,6 @@ fn terminal_live_badge(app: &App, term: &EmbeddedTerminal) -> TerminalLiveBadge 
         }
         Some(SessionState::Ended) => TerminalLiveBadge {
             dot: "●",
-            chip_tag: None,
             detail_label: "ENDED".to_string(),
             color: Color::DarkGray,
             is_perm: false,
@@ -1529,13 +1522,191 @@ fn terminal_live_badge(app: &App, term: &EmbeddedTerminal) -> TerminalLiveBadge 
     }
 }
 
+struct TerminalTabChip {
+    is_active: bool,
+    is_perm: bool,
+    is_exited: bool,
+    badge_color: Color,
+    line1_raw: String,
+    line2_raw: String,
+    line3_raw: String,
+    rendered_width: usize,
+}
+
+fn fit_cell_text(s: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let char_count = s.chars().count();
+    if char_count <= width {
+        let mut out = String::with_capacity(s.len() + (width - char_count));
+        out.push_str(s);
+        for _ in 0..(width - char_count) {
+            out.push(' ');
+        }
+        out
+    } else if width == 1 {
+        s.chars().take(1).collect()
+    } else {
+        let mut out: String = s.chars().take(width - 1).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn terminal_tab_dir_name(term: &EmbeddedTerminal) -> String {
+    term.workspace_display
+        .rsplit(['/', '\\'])
+        .find(|p| !p.is_empty())
+        .or_else(|| term.label.split_once(':').map(|(_, rhs)| rhs))
+        .unwrap_or(&term.label)
+        .to_string()
+}
+
+fn terminal_tab_meta(app: &App, term: &EmbeddedTerminal) -> (String, String, String) {
+    let matched = app.session_for_terminal(term);
+    let tool_short = matched
+        .map(|s| s.tool.badge().to_ascii_lowercase())
+        .unwrap_or_else(|| term.label.split(':').next().unwrap_or("ai").to_string());
+
+    let conv = matched
+        .and_then(|s| {
+            s.custom_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    s.slug
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_string)
+                })
+                .or_else(|| {
+                    s.first_prompt
+                        .as_deref()
+                        .or(s.last_prompt.as_deref())
+                        .map(|p| p.split_whitespace().collect::<Vec<_>>().join(" "))
+                        .filter(|v| !v.is_empty())
+                })
+                .or_else(|| {
+                    (s.state_source != StateSource::Container)
+                        .then(|| s.display_session_name())
+                        .filter(|v| !v.is_empty())
+                })
+        })
+        .unwrap_or_else(|| "(new)".to_string());
+
+    (term.profile.clone(), tool_short, conv)
+}
+
+fn build_terminal_tab_chips(
+    app: &App,
+    active_idx: usize,
+    avail_width: usize,
+) -> (Vec<TerminalTabChip>, bool, bool) {
+    let mut chips: Vec<TerminalTabChip> = app
+        .terminals
+        .iter()
+        .enumerate()
+        .map(|(i, term)| {
+            let badge = terminal_live_badge(app, term);
+            let dir_name = terminal_tab_dir_name(term);
+            let (profile, tool_short, conv) = terminal_tab_meta(app, term);
+            let line1_raw = format!(" {} {}: {} ", badge.dot, i + 1, dir_name);
+            let line2_raw = format!("   {conv} ");
+            let line3_raw = format!("   [{profile}] / {tool_short} · {} ", badge.detail_label);
+            let natural = line1_raw
+                .chars()
+                .count()
+                .max(line2_raw.chars().count())
+                .max(line3_raw.chars().count())
+                .clamp(20, 36);
+            TerminalTabChip {
+                is_active: i == active_idx,
+                is_perm: badge.is_perm,
+                is_exited: term.is_exited(),
+                badge_color: badge.color,
+                line1_raw,
+                line2_raw,
+                line3_raw,
+                rendered_width: natural,
+            }
+        })
+        .collect();
+
+    if chips.is_empty() || avail_width == 0 {
+        return (Vec::new(), false, false);
+    }
+
+    let gap = 1usize;
+    let total_natural: usize = chips.iter().map(|c| c.rendered_width).sum::<usize>()
+        + gap * chips.len().saturating_sub(1);
+
+    if total_natural <= avail_width {
+        return (chips, false, false);
+    }
+
+    // Try shrinking chips cleanly down to 16 cols so all tabs stay visible together.
+    let usable = avail_width.saturating_sub(gap * chips.len().saturating_sub(1));
+    let fair_cap = (usable / chips.len()).max(1);
+    if fair_cap >= 16 {
+        for c in &mut chips {
+            c.rendered_width = c.rendered_width.min(fair_cap).max(16);
+        }
+        return (chips, false, false);
+    }
+
+    // Too many tabs to fit side-by-side: show a sliding window anchored around `active_idx`.
+    for c in &mut chips {
+        c.rendered_width = c.rendered_width.min(24);
+    }
+    let len = chips.len();
+    let active = active_idx.min(len - 1);
+    let mut start = active;
+    let mut end = active + 1;
+    loop {
+        let left_arrow = usize::from(start > 0) * 2;
+        let right_arrow = usize::from(end < len) * 2;
+        let window_w: usize = chips[start..end].iter().map(|c| c.rendered_width).sum::<usize>()
+            + gap * (end - start).saturating_sub(1);
+
+        let mut expanded = false;
+        if end < len {
+            let next_w = chips[end].rendered_width + gap;
+            let next_right_arrow = usize::from(end + 1 < len) * 2;
+            if left_arrow + window_w + next_w + next_right_arrow <= avail_width {
+                end += 1;
+                expanded = true;
+            }
+        }
+        if !expanded && start > 0 {
+            let prev_w = chips[start - 1].rendered_width + gap;
+            let prev_left_arrow = usize::from(start - 1 > 0) * 2;
+            if prev_left_arrow + window_w + prev_w + right_arrow <= avail_width {
+                start -= 1;
+                expanded = true;
+            }
+        }
+        if !expanded {
+            break;
+        }
+    }
+
+    let overflow_left = start > 0;
+    let overflow_right = end < len;
+    let visible = chips.drain(start..end).collect();
+    (visible, overflow_left, overflow_right)
+}
+
 fn render_embedded_terminal_workspace(frame: &mut Frame, app: &App, modal_open: bool) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1), // Slim top terminal tab bar
-            Constraint::Min(4),    // Full-width PTY viewport
-            Constraint::Length(1), // Slim bottom hint / exit bar
+            Constraint::Length(TAB4_TOP_BAR_HEIGHT), // 2-line terminal tabs bar
+            Constraint::Min(4),                      // Full-width PTY viewport
+            Constraint::Length(1),                   // Slim bottom hint / exit bar
         ])
         .split(frame.area());
 
@@ -1543,55 +1714,16 @@ fn render_embedded_terminal_workspace(frame: &mut Frame, app: &App, modal_open: 
         .active_terminal_idx
         .min(app.terminals.len().saturating_sub(1));
 
-    // Top 1-line bar: open terminal tabs + per-tab live state + global PERM alert + return shortcut
-    let mut top_spans: Vec<Span> = vec![Span::styled(
-        " AI Terminal ",
-        Style::default()
-            .fg(Color::Black)
-            .bg(Color::Cyan)
-            .add_modifier(Modifier::BOLD),
-    )];
-
-    for (i, term) in app.terminals.iter().enumerate() {
-        let is_active = i == active_idx;
-        let badge = terminal_live_badge(app, term);
-        let tag_suffix = badge
-            .chip_tag
-            .map(|t| format!(" {t}"))
-            .unwrap_or_default();
-        let chip = format!(" {} {}:{}{} ", badge.dot, i + 1, term.label, tag_suffix);
-        let style = if is_active && badge.is_perm {
-            Style::default()
-                .fg(Color::White)
-                .bg(Color::Red)
-                .add_modifier(Modifier::BOLD)
-        } else if is_active {
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Yellow)
-                .add_modifier(Modifier::BOLD)
-        } else if badge.is_perm {
-            Style::default()
-                .fg(Color::White)
-                .bg(Color::Red)
-                .add_modifier(Modifier::BOLD)
-        } else if term.is_exited() {
-            Style::default().fg(Color::DarkGray).bg(Color::Black)
-        } else {
-            Style::default().fg(badge.color).bg(Color::DarkGray)
-        };
-        top_spans.push(Span::raw(" "));
-        top_spans.push(Span::styled(chip, style));
-    }
-
+    // Collect right-side live badges (top-right line 1) & active workspace hint (top-right line 2)
+    let mut right_line1_spans: Vec<Span> = Vec::new();
     let perm_count = app
         .all_sessions
         .iter()
         .filter(|s| s.is_live() && matches!(s.state, SessionState::WaitingPermission { .. }))
         .count();
     if perm_count > 0 {
-        top_spans.push(Span::raw(" "));
-        top_spans.push(Span::styled(
+        right_line1_spans.push(Span::raw(" "));
+        right_line1_spans.push(Span::styled(
             format!(" [{perm_count} PERM!] "),
             Style::default()
                 .fg(Color::White)
@@ -1599,18 +1731,16 @@ fn render_embedded_terminal_workspace(frame: &mut Frame, app: &App, modal_open: 
                 .add_modifier(Modifier::BOLD),
         ));
     }
-
     if app.active_build.as_ref().is_some_and(ActiveBuild::is_running) {
-        top_spans.push(Span::raw(" "));
-        top_spans.push(Span::styled(
+        right_line1_spans.push(Span::raw(" "));
+        right_line1_spans.push(Span::styled(
             format!(" [{} BUILD] ", app.spinner_char()),
             Style::default().fg(Color::Black).bg(Color::Yellow),
         ));
     }
-
     if let Some(pb) = &app.active_paste_bridge {
-        top_spans.push(Span::raw(" "));
-        top_spans.push(Span::styled(
+        right_line1_spans.push(Span::raw(" "));
+        right_line1_spans.push(Span::styled(
             format!(" [{} STAGING {}] ", app.spinner_char(), pb.label),
             Style::default()
                 .fg(Color::Black)
@@ -1618,12 +1748,11 @@ fn render_embedded_terminal_workspace(frame: &mut Frame, app: &App, modal_open: 
                 .add_modifier(Modifier::BOLD),
         ));
     }
-
     if let Some(term) = app.terminals.get(active_idx) {
         let sb = term.scrollback_offset();
         if sb > 0 {
-            top_spans.push(Span::raw(" "));
-            top_spans.push(Span::styled(
+            right_line1_spans.push(Span::raw(" "));
+            right_line1_spans.push(Span::styled(
                 format!(" [SCROLL +{sb}] "),
                 Style::default()
                     .fg(Color::Black)
@@ -1632,8 +1761,8 @@ fn render_embedded_terminal_workspace(frame: &mut Frame, app: &App, modal_open: 
             ));
         }
         if !app.mouse_capture_enabled {
-            top_spans.push(Span::raw(" "));
-            top_spans.push(Span::styled(
+            right_line1_spans.push(Span::raw(" "));
+            right_line1_spans.push(Span::styled(
                 " [SEL MODE] ",
                 Style::default()
                     .fg(Color::White)
@@ -1641,16 +1770,176 @@ fn render_embedded_terminal_workspace(frame: &mut Frame, app: &App, modal_open: 
                     .add_modifier(Modifier::BOLD),
             ));
         }
-        top_spans.push(Span::styled(
-            format!("   {} ({})", term.workspace_display, term.profile),
-            Style::default().fg(Color::DarkGray),
-        ));
     }
 
+    let right1_len: usize = right_line1_spans
+        .iter()
+        .map(|s| s.content.chars().count())
+        .sum();
+    let ws_hint = app
+        .terminals
+        .get(active_idx)
+        .map(|t| t.workspace_display.clone())
+        .unwrap_or_default();
+    let right_col_width = (right1_len.max(ws_hint.chars().count().min(36) + 1))
+        .min((chunks[0].width as usize) / 3) as u16;
+
+    let top_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(10), Constraint::Length(right_col_width)])
+        .split(chunks[0]);
+
+    let (chips, overflow_left, overflow_right) =
+        build_terminal_tab_chips(app, active_idx, top_cols[0].width as usize);
+
+    let mut row1_spans: Vec<Span> = Vec::new();
+    let mut row2_spans: Vec<Span> = Vec::new();
+    let mut row3_spans: Vec<Span> = Vec::new();
+    if overflow_left {
+        row1_spans.push(Span::styled(
+            "◀ ",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+        row2_spans.push(Span::raw("  "));
+        row3_spans.push(Span::raw("  "));
+    }
+
+    for (pos, chip) in chips.iter().enumerate() {
+        if pos > 0 {
+            row1_spans.push(Span::raw(" "));
+            row2_spans.push(Span::raw(" "));
+            row3_spans.push(Span::raw(" "));
+        }
+        let line1_text = fit_cell_text(&chip.line1_raw, chip.rendered_width);
+        let line2_text = fit_cell_text(&chip.line2_raw, chip.rendered_width);
+        let line3_text = fit_cell_text(&chip.line3_raw, chip.rendered_width);
+
+        let (style1, style2, style3) = if chip.is_active && chip.is_perm {
+            let active_perm = Style::default()
+                .fg(Color::White)
+                .bg(Color::Red)
+                .add_modifier(Modifier::BOLD);
+            (active_perm, active_perm, active_perm)
+        } else if chip.is_active {
+            (
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(Color::Black).bg(Color::Yellow),
+                Style::default().fg(Color::Black).bg(Color::Yellow),
+            )
+        } else if chip.is_perm {
+            let perm_style = Style::default()
+                .fg(Color::White)
+                .bg(Color::Red)
+                .add_modifier(Modifier::BOLD);
+            (perm_style, perm_style, perm_style)
+        } else if chip.is_exited {
+            let exit_style = Style::default().fg(Color::DarkGray).bg(Color::Black);
+            (exit_style, exit_style, exit_style)
+        } else {
+            (
+                Style::default()
+                    .fg(Color::White)
+                    .bg(Color::DarkGray)
+                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(Color::Gray).bg(Color::DarkGray),
+                Style::default().fg(chip.badge_color).bg(Color::DarkGray),
+            )
+        };
+
+        row1_spans.push(Span::styled(line1_text, style1));
+        row2_spans.push(Span::styled(line2_text, style2));
+        row3_spans.push(Span::styled(line3_text, style3));
+    }
+
+    if overflow_right {
+        row1_spans.push(Span::styled(
+            " ▶",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+        row2_spans.push(Span::raw("  "));
+        row3_spans.push(Span::raw("  "));
+    }
+
+    let tabs_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .split(top_cols[0]);
     frame.render_widget(
-        Paragraph::new(Line::from(top_spans)).style(Style::default().bg(Color::Black)),
-        chunks[0],
+        Paragraph::new(Line::from(row1_spans)).style(Style::default().bg(Color::Black)),
+        tabs_rows[0],
     );
+    frame.render_widget(
+        Paragraph::new(Line::from(row2_spans)).style(Style::default().bg(Color::Black)),
+        tabs_rows[1],
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(row3_spans)).style(Style::default().bg(Color::Black)),
+        tabs_rows[2],
+    );
+
+    if right_col_width > 0 {
+        let right_rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+            ])
+            .split(top_cols[1]);
+        frame.render_widget(
+            Paragraph::new(Line::from(right_line1_spans))
+                .style(Style::default().bg(Color::Black))
+                .alignment(ratatui::layout::Alignment::Right),
+            right_rows[0],
+        );
+        let ws_display = if ws_hint.is_empty() {
+            String::new()
+        } else {
+            let max_ws = right_col_width as usize;
+            if ws_hint.chars().count() > max_ws && max_ws > 2 {
+                let tail: String = ws_hint
+                    .chars()
+                    .rev()
+                    .take(max_ws - 1)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                format!("…{tail}")
+            } else {
+                ws_hint
+            }
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                ws_display,
+                Style::default().fg(Color::DarkGray),
+            )))
+            .style(Style::default().bg(Color::Black))
+            .alignment(ratatui::layout::Alignment::Right),
+            right_rows[1],
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "Ctrl+]: Switch / SSH",
+                Style::default().fg(Color::DarkGray),
+            )))
+            .style(Style::default().bg(Color::Black))
+            .alignment(ratatui::layout::Alignment::Right),
+            right_rows[2],
+        );
+    }
 
     // Middle PTY viewport
     if let Some(term) = app.terminals.get(active_idx) {
@@ -3536,5 +3825,118 @@ mod tests {
             created_at: None,
         };
         assert_eq!(format_image_built_detail(&without_ts), "");
+    }
+
+    #[test]
+    fn terminal_tab_chips_resolve_directory_profile_and_conversation_name() {
+        use crate::config::ProfileStore;
+        use crate::docker::RunningContainer;
+        use crate::sessions::{AiSession, TokenUsage};
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let ws = home.join("ai-cli-in-docker");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let store = ProfileStore::with_home(home);
+        let mut app = App::new(store, ws, Tab::Terminal);
+
+        for idx in 0..3 {
+            let mut cmd = portable_pty::CommandBuilder::new("cat");
+            cmd.arg("-");
+            let term = EmbeddedTerminal::spawn_command(
+                idx + 1,
+                format!("ctr-{idx}"),
+                format!("claude:ai-cli-in-docker"),
+                "~/ai-cli-in-docker".into(),
+                if idx == 0 {
+                    "work".into()
+                } else {
+                    "default".into()
+                },
+                None,
+                cmd,
+                24,
+                80,
+            )
+            .unwrap();
+            app.terminals.push(term);
+        }
+
+        let make_sess = |cid: &str, tool: SessionTool, title: Option<&str>, slug: Option<&str>, prompt: Option<&str>, src: StateSource| AiSession {
+            tool,
+            session_id: format!("sid-{cid}"),
+            custom_title: title.map(str::to_string),
+            slug: slug.map(str::to_string),
+            profile: "work".into(),
+            project_dir_encoded: String::new(),
+            container_cwd: Some("/workspace/ai-cli-in-docker".into()),
+            workspace_name: "ai-cli-in-docker".into(),
+            host_workspace: None,
+            host_workspace_exists: false,
+            git_branch: None,
+            summary: None,
+            first_prompt: prompt.map(str::to_string),
+            last_prompt: None,
+            message_count: 1,
+            tokens: TokenUsage::default(),
+            started_at: None,
+            updated_at: None,
+            state: SessionState::WaitingForInput,
+            state_source: src,
+            live_container: Some(RunningContainer {
+                id: cid.into(),
+                name: cid.into(),
+                image: "my-claude-image".into(),
+                status: "Up 1m".into(),
+                tool: Some("claude".into()),
+                profile: Some("work".into()),
+                workspace: None,
+                workspace_name: Some("ai-cli-in-docker".into()),
+                session_id: Some(format!("sid-{cid}")),
+                ssh_enabled: Some(false),
+            }),
+            recent_turns: Vec::new(),
+            transcript_path: None,
+        };
+
+        app.all_sessions = vec![
+            make_sess("ctr-0", SessionTool::Claude, Some("2-line-tabs"), Some("auto-slug"), Some("first prompt"), StateSource::Transcript),
+            make_sess("ctr-1", SessionTool::Codex, None, None, Some("Fix   auth\nbug"), StateSource::Transcript),
+            make_sess("ctr-2", SessionTool::OpenCode, None, None, None, StateSource::Container),
+        ];
+
+        let (chips, ov_left, ov_right) = build_terminal_tab_chips(&app, 0, 120);
+        assert!(!ov_left && !ov_right);
+        assert_eq!(chips.len(), 3);
+
+        // Line 1: directory name, Line 2: conversation name, Line 3: [profile] / tool · status
+        assert!(chips[0].line1_raw.contains("1: ai-cli-in-docker"));
+        assert!(chips[0].line2_raw.contains("2-line-tabs"));
+        assert!(chips[0].line3_raw.contains("[work] / claude · LIVE"));
+
+        assert!(chips[1].line2_raw.contains("Fix auth bug"));
+        assert!(chips[1].line3_raw.contains("[default] / codex · LIVE"));
+
+        assert!(chips[2].line2_raw.contains("(new)"));
+        assert!(chips[2].line3_raw.contains("[default] / opencode · LIVE"));
+
+        for chip in &chips {
+            let l1 = fit_cell_text(&chip.line1_raw, chip.rendered_width);
+            let l2 = fit_cell_text(&chip.line2_raw, chip.rendered_width);
+            let l3 = fit_cell_text(&chip.line3_raw, chip.rendered_width);
+            assert_eq!(l1.chars().count(), chip.rendered_width);
+            assert_eq!(l2.chars().count(), chip.rendered_width);
+            assert_eq!(l3.chars().count(), chip.rendered_width);
+        }
+
+        // Narrow terminal width activates overflow window keeping active tab (idx 2) visible
+        let (windowed, wl, wr) = build_terminal_tab_chips(&app, 2, 42);
+        assert!(wl);
+        assert!(!wr);
+        assert!(windowed
+            .iter()
+            .any(|c| c.is_active && c.line3_raw.contains("opencode")));
     }
 }

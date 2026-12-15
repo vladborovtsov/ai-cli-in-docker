@@ -55,6 +55,9 @@ use worker::{RefreshWorker, WorkerEvent};
 
 const UI_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const TERMINAL_POLL_INTERVAL: Duration = Duration::from_millis(16);
+pub const TAB4_TOP_BAR_HEIGHT: u16 = 3;
+pub const TAB4_BOTTOM_BAR_HEIGHT: u16 = 1;
+pub const TAB4_CHROME_ROWS: u16 = TAB4_TOP_BAR_HEIGHT + TAB4_BOTTOM_BAR_HEIGHT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -1589,8 +1592,8 @@ impl App {
 
         if self.tab == Tab::Terminal && !modal_open {
             if let Some(term) = self.terminals.get_mut(self.active_terminal_idx) {
-                let viewport_h = frame_height.saturating_sub(2);
-                term.handle_mouse(mouse, 0, 1, frame_width, viewport_h);
+                let viewport_h = frame_height.saturating_sub(TAB4_CHROME_ROWS);
+                term.handle_mouse(mouse, 0, TAB4_TOP_BAR_HEIGHT, frame_width, viewport_h);
             }
             return;
         }
@@ -1857,7 +1860,7 @@ impl App {
     }
 
     pub fn resize_active_terminal(&mut self, frame_width: u16, frame_height: u16) {
-        let rows = frame_height.saturating_sub(2).max(4);
+        let rows = frame_height.saturating_sub(TAB4_CHROME_ROWS).max(4);
         let cols = frame_width.max(20);
         self.terminal_viewport = (rows, cols);
         if self.tab == Tab::Terminal {
@@ -5181,6 +5184,20 @@ mod tests {
         }
         app.terminals.push(term);
         app.switch_tab(Tab::Terminal);
+
+        // Verify 3-line top + 1-line bottom chrome leaves frame_height - 4 PTY rows
+        app.resize_active_terminal(100, 30);
+        assert_eq!(app.terminal_viewport, (26, 100));
+
+        // Scrolling on row 2 (third row of 3-line top tabs bar) is ignored
+        let tab_bar_wheel = MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 10,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_mouse(tab_bar_wheel, 100, 30);
+        assert_eq!(app.terminals[0].scrollback_offset(), 0);
 
         app.handle_mouse(wheel_up, 100, 30);
         assert_eq!(app.terminals[0].scrollback_offset(), 3);

@@ -29,6 +29,7 @@ Notable changes introduced on the `rust` branch (`cli/` — the cross-platform `
   - Manage profiles (`n` to create, `Enter` to activate) and toggle Claude tracking hooks per profile (`H`).
 - **Tab 4 — `Terminal` (Embedded PTY Workspace)**:
   - Embeds live `docker exec -it ... tmux attach` sessions directly inside the TUI using `portable-pty` and `vt100` (`10,000`-line host scrollback buffer).
+  - **Three-line terminal tabs bar**: each tab chip shows status dot, index, and **directory name** on Line 1, **conversation name** on Line 2, and **`[profile] / <tool> · <status>`** on Line 3 (with aligned cell widths and sliding overflow around the active tab).
   - Supports multi-tab terminal multiplexing, **`Ctrl+]` Quick-Switch modal** (showing per-tab live/permission badges, branch, `[SSH: ON/OFF]`, and `1-9` jump), **`Ctrl+\` / `F12`** Manager/Terminal flip, **`Ctrl+6` / `F11`** tab cycling, and **`Ctrl+Alt+W`** / clean detach close.
   - Live terminal resize propagation, UTF-8 + DEC Special Graphics (`ESC ( 0`) box-drawing translation, and protocol-aware **mouse capture** (`F9` / `Ctrl+_` switches to `[SEL MODE]` for native drag selection).
   - **Native Bracketed Paste Mode** (`EnableBracketedPaste` + `DECSET ?2004h` tracking + chunked `4096`-byte FIFO PTY writer queue) so huge multiline clipboard pastes arrive atomically as `[Pasted text ...]` in Claude Code instead of splitting into multiple Enter-submitted messages. Also handles paste into `/` search and modal text inputs.
