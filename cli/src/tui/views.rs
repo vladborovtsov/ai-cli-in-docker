@@ -1,5 +1,6 @@
 use crate::config::{
-    QuitBehavior, SessionStartMode, TerminalRefreshMode, RECENT_PROJECT_LIMIT_PRESETS,
+    NotifyFocusPolicy, QuitBehavior, SessionStartMode, TerminalRefreshMode,
+    NOTIFY_COOLDOWN_PRESETS, RECENT_PROJECT_LIMIT_PRESETS,
 };
 use crate::docker::{is_valid_repo_dir, ImageStatus, Tool, BUILDABLE_TOOLS};
 use crate::sessions::{format_relative_time, SessionState, SessionTool, StateSource};
@@ -9,8 +10,8 @@ use crate::tui::grouping::{
 };
 use crate::tui::terminal::EmbeddedTerminal;
 use crate::tui::{
-    ActiveBuild, App, BuildModal, DirPromptModal, DirPromptPurpose, LaunchAction,
-    LifecycleModal, OptionsModal, ProfilePickerModal, SessionFilter, Tab,
+    ActiveBuild, App, BuildModal, DirPromptModal, DirPromptPurpose, LaunchAction, LifecycleModal,
+    NotificationSettingsModal, OptionsModal, ProfilePickerModal, SessionFilter, Tab,
     TerminalSwitcherModal, WorkspacePane, TAB4_TOP_BAR_HEIGHT,
 };
 use chrono::{DateTime, Local, Utc};
@@ -51,6 +52,8 @@ pub fn render(frame: &mut Frame, app: &App) {
 
     if let Some(modal) = &app.lifecycle_modal {
         render_lifecycle_modal(frame, app, modal);
+    } else if let Some(modal) = &app.notification_modal {
+        render_notification_settings_modal(frame, app, modal);
     } else if let Some(modal) = &app.options_modal {
         render_options_modal(frame, app, modal);
     } else if let Some(build) = app.active_build.as_ref().filter(|b| b.visible) {
@@ -3118,7 +3121,7 @@ fn format_epoch_date_age(epoch_secs: u64) -> String {
 
 fn render_options_modal(frame: &mut Frame, app: &App, modal: &OptionsModal) {
     let has_saved = app.saved_snapshot.is_some();
-    let total_rows = if has_saved { 9usize } else { 7usize };
+    let total_rows = if has_saved { 10usize } else { 8usize };
     // 3 header lines + (label + hint + blank spacer) per option + 1 footer line + 2 borders
     let desired_height = (3 + total_rows * 3 + 1 + 2) as u16;
     let height = desired_height
@@ -3388,8 +3391,56 @@ fn render_options_modal(frame: &mut Frame, app: &App, modal: &OptionsModal) {
         lines.push(Line::from(""));
     }
 
+    // Row 6: Open Notification Settings sub-modal
+    {
+        let is_sel = selected == 6;
+        let marker = if is_sel { "▸ " } else { "  " };
+        let summary = app.options.notifications.active_channels_summary();
+        let active = app.options.notifications.any_channel_enabled();
+        let triggers = match (
+            app.options.notifications.notify_on_permission,
+            app.options.notifications.notify_on_ready,
+        ) {
+            (true, true) => "PERM, Ready",
+            (true, false) => "PERM only",
+            (false, true) => "Ready only",
+            (false, false) => "No triggers",
+        };
+        let pill_style = if is_sel {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else if active {
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Cyan)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{marker}Notifications [n]: "),
+                if is_sel {
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::White)
+                },
+            ),
+            Span::styled(format!(" {summary} ({triggers}) "), pill_style),
+            Span::styled("  → Configure & Test", Style::default().fg(Color::DarkGray)),
+        ]));
+        lines.push(Line::from(Span::styled(
+            "     Multi-channel alerts: OS Desktop, Terminal OSC/Bell & ntfy.sh push",
+            Style::default().fg(if is_sel { Color::Gray } else { Color::DarkGray }),
+        )));
+        lines.push(Line::from(""));
+    }
+
     let mut row_defs: Vec<(usize, String, &'static str, Color)> = vec![(
-        6,
+        7,
         format!(
             "Stop, Save & Quit Now [S]  ({live_count} live container{})",
             if live_count == 1 { "" } else { "s" }
@@ -3405,13 +3456,13 @@ fn render_options_modal(frame: &mut Frame, app: &App, modal: &OptionsModal) {
     if let Some(snap) = &app.saved_snapshot {
         let count = snap.sessions.len();
         row_defs.push((
-            7,
+            8,
             format!("Restore Saved Snapshot Now [R]  ({count} saved)"),
             "Relaunch saved suspended containers right now",
             Color::Green,
         ));
         row_defs.push((
-            8,
+            9,
             "Discard Saved Snapshot [X]".to_string(),
             "Clear suspended-sessions.json without launching",
             Color::Red,
@@ -3443,7 +3494,7 @@ fn render_options_modal(frame: &mut Frame, app: &App, modal: &OptionsModal) {
     }
 
     lines.push(Line::from(Span::styled(
-        "Enter/Space/←/→: Change/Run | S: Suspend & Quit | R: Restore | X: Discard | Esc: Close",
+        "Enter/Space/←/→: Change | N: Notifications | S: Suspend & Quit | R: Restore | X: Discard | Esc: Close",
         Style::default().fg(Color::DarkGray),
     )));
 
@@ -3458,6 +3509,374 @@ fn render_options_modal(frame: &mut Frame, app: &App, modal: &OptionsModal) {
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Cyan))
                 .title(" Options (o) "),
+        )
+        .wrap(Wrap { trim: false });
+    frame.render_widget(widget, area);
+}
+
+fn mask_secret_preview(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 4 {
+        return "•".repeat(chars.len());
+    }
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("••••{tail}")
+}
+
+fn format_with_cursor(text: &str, cursor: usize) -> String {
+    let pos = cursor.min(text.len());
+    let (left, right) = text.split_at(pos);
+    format!("{left}▏{right}")
+}
+
+fn render_notification_settings_modal(
+    frame: &mut Frame,
+    app: &App,
+    modal: &NotificationSettingsModal,
+) {
+    let width_pct = if frame.area().width < 100 { 94 } else { 82 };
+    let height = frame.area().height.saturating_sub(2).min(42).max(16);
+    let area = centered_rect(width_pct, height, frame.area());
+    frame.render_widget(Clear, area);
+
+    let n = &app.options.notifications;
+    let selected = modal.selected.min(13);
+    let check = |on: bool| if on { "[x]" } else { "[ ]" };
+
+    let mut lines: Vec<Line> = Vec::new();
+    let mut row_bottom_lines = [0usize; 14];
+
+    lines.push(Line::from(vec![
+        Span::styled("Active channels: ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            n.active_channels_summary(),
+            Style::default()
+                .fg(if n.any_channel_enabled() {
+                    Color::Green
+                } else {
+                    Color::Yellow
+                })
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    if app.options.terminal_refresh_mode == TerminalRefreshMode::Paused && n.any_channel_enabled() {
+        lines.push(Line::from(Span::styled(
+            "⚠ Tab 4 sync is Paused in Options — notifications won't detect changes while in Tab 4",
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        "─── Delivery Channels (multi-select: enable any combination) ───",
+        Style::default().fg(Color::Cyan),
+    )));
+
+    let channels: [(usize, bool, &str, &str); 4] = [
+        (
+            0,
+            n.channel_os_desktop,
+            "Native OS Desktop",
+            "macOS Notification Center / Linux notify-send / Windows Toast",
+        ),
+        (
+            1,
+            n.channel_terminal_osc,
+            "Terminal Notification (OSC 9 / 777)",
+            "Native banner & Dock badge in iTerm2, Ghostty, WezTerm (works over SSH)",
+        ),
+        (
+            2,
+            n.channel_terminal_bell,
+            "Terminal Bell (\\x07)",
+            "Bounces terminal Dock icon / highlights tab on alert",
+        ),
+        (
+            3,
+            n.channel_ntfy,
+            "ntfy.sh Push Notification",
+            "Sends HTTP push to phone/desktop via topic below (uses curl)",
+        ),
+    ];
+
+    for (idx, enabled, label, desc) in channels {
+        let is_sel = selected == idx;
+        let marker = if is_sel { "▸ " } else { "  " };
+        let style = if is_sel {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else if enabled {
+            Style::default().fg(Color::Green)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        lines.push(Line::from(Span::styled(
+            format!("{marker}{} {label}", check(enabled)),
+            style,
+        )));
+        lines.push(Line::from(Span::styled(
+            format!("      {desc}"),
+            Style::default().fg(if is_sel { Color::Gray } else { Color::DarkGray }),
+        )));
+        row_bottom_lines[idx] = lines.len().saturating_sub(1);
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "─── Triggers & Rules ───",
+        Style::default().fg(Color::Cyan),
+    )));
+
+    // Row 4 & 5: Trigger checkboxes
+    for (idx, enabled, label) in [
+        (4usize, n.notify_on_permission, "Permission Requested (Claude PERM! prompts)"),
+        (5usize, n.notify_on_ready, "Agent Ready / Turn Finished (Thinking/Tool → Waiting for input)"),
+    ] {
+        let is_sel = selected == idx;
+        let marker = if is_sel { "▸ " } else { "  " };
+        lines.push(Line::from(Span::styled(
+            format!("{marker}{} {label}", check(enabled)),
+            if is_sel {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else if enabled {
+                Style::default().fg(Color::Green)
+            } else {
+                Style::default().fg(Color::White)
+            },
+        )));
+        row_bottom_lines[idx] = lines.len().saturating_sub(1);
+    }
+
+    // Row 6: Focus rule segmented switch
+    {
+        let is_sel = selected == 6;
+        let marker = if is_sel { "▸ " } else { "  " };
+        let mut spans = vec![Span::styled(
+            format!("{marker}Focus rule: "),
+            if is_sel {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::White)
+            },
+        )];
+        for mode in NotifyFocusPolicy::ALL {
+            let active = n.focus_policy == mode;
+            let pill = if active {
+                format!(" [{}] ", mode.short_label())
+            } else {
+                format!("  {}  ", mode.short_label())
+            };
+            let style = if active {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
+            spans.push(Span::styled(pill, style));
+            spans.push(Span::raw(" "));
+        }
+        lines.push(Line::from(spans));
+        lines.push(Line::from(Span::styled(
+            format!("      {}", n.focus_policy.description()),
+            Style::default().fg(if is_sel { Color::Gray } else { Color::DarkGray }),
+        )));
+        row_bottom_lines[6] = lines.len().saturating_sub(1);
+    }
+
+    // Row 7: Sound enabled
+    {
+        let is_sel = selected == 7;
+        let marker = if is_sel { "▸ " } else { "  " };
+        lines.push(Line::from(Span::styled(
+            format!("{marker}{} Notification sound (OS desktop sound)", check(n.sound_enabled)),
+            if is_sel {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else if n.sound_enabled {
+                Style::default().fg(Color::Green)
+            } else {
+                Style::default().fg(Color::White)
+            },
+        )));
+        row_bottom_lines[7] = lines.len().saturating_sub(1);
+    }
+
+    // Row 8: Ready cooldown segmented selector
+    {
+        let is_sel = selected == 8;
+        let marker = if is_sel { "▸ " } else { "  " };
+        let mut spans = vec![Span::styled(
+            format!("{marker}Ready cooldown: "),
+            if is_sel {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::White)
+            },
+        )];
+        for &sec in &NOTIFY_COOLDOWN_PRESETS {
+            let active = n.cooldown_secs == sec;
+            let pill = if active {
+                format!(" [{sec}s] ")
+            } else {
+                format!("  {sec}s  ")
+            };
+            spans.push(Span::styled(
+                pill,
+                if active {
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                },
+            ));
+            spans.push(Span::raw(" "));
+        }
+        lines.push(Line::from(spans));
+        row_bottom_lines[8] = lines.len().saturating_sub(1);
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "─── ntfy.sh Configuration (Enter or 'e' to edit) ───",
+        Style::default().fg(Color::Cyan),
+    )));
+
+    let text_fields: [(usize, &str, String, &str); 4] = [
+        (
+            9,
+            "ntfy Topic:          ",
+            n.ntfy_topic.clone(),
+            "(required — e.g. my-ai-docker-alerts)",
+        ),
+        (
+            10,
+            "ntfy Subject/Title:  ",
+            n.ntfy_title_prefix.clone(),
+            "(default: ai-docker)",
+        ),
+        (
+            11,
+            "ntfy Server URL:     ",
+            n.ntfy_server_url.clone(),
+            "(default: https://ntfy.sh)",
+        ),
+        (
+            12,
+            "ntfy Token:          ",
+            mask_secret_preview(&n.ntfy_token),
+            "(optional — or set AI_DOCKER_NTFY_TOKEN)",
+        ),
+    ];
+
+    for (idx, label, display_val, placeholder) in text_fields {
+        let is_sel = selected == idx;
+        let marker = if is_sel { "▸ " } else { "  " };
+        let editing_this = modal.editing.as_ref().filter(|e| e.row == idx);
+        let label_style = if is_sel {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        let mut spans = vec![Span::styled(format!("{marker}{label}"), label_style)];
+        if let Some(edit) = editing_this {
+            spans.push(Span::styled(
+                format!(" {} ", format_with_cursor(&edit.text, edit.cursor)),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else if display_val.trim().is_empty() {
+            spans.push(Span::styled(
+                placeholder,
+                Style::default().fg(Color::DarkGray),
+            ));
+        } else {
+            spans.push(Span::styled(
+                display_val,
+                Style::default().fg(Color::Green),
+            ));
+        }
+        lines.push(Line::from(spans));
+        if idx == 9 {
+            if let Some(url) = n.ntfy_post_url() {
+                lines.push(Line::from(Span::styled(
+                    format!("      Target: {url}"),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+        }
+        row_bottom_lines[idx] = lines.len().saturating_sub(1);
+    }
+
+    lines.push(Line::from(""));
+    // Row 13: Send Test Notification action
+    {
+        let is_sel = selected == 13;
+        let marker = if is_sel { "▸ " } else { "  " };
+        lines.push(Line::from(Span::styled(
+            format!("{marker}Send Test Notification [t]"),
+            if is_sel {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            },
+        )));
+        row_bottom_lines[13] = lines.len().saturating_sub(1);
+    }
+
+    if let Some((ok, msg)) = &modal.last_test_result {
+        let icon = if *ok { "✓" } else { "✗" };
+        let col = if *ok { Color::Green } else { Color::Red };
+        lines.push(Line::from(Span::styled(
+            format!("  {icon} {msg}"),
+            Style::default().fg(col),
+        )));
+    }
+
+    lines.push(Line::from(""));
+    let footer_hint = if modal.editing.is_some() {
+        "Typing inline — Enter: Save | ←/→/Home/End: Cursor | Backspace/Del | Esc: Cancel"
+    } else {
+        "↑/↓/Tab: Move | Space/Enter: Toggle or Edit | ←/→: Cycle | t: Send Test | Esc: Back"
+    };
+    lines.push(Line::from(Span::styled(
+        footer_hint,
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    let inner_height = area.height.saturating_sub(2) as usize;
+    let target_line = row_bottom_lines[selected].saturating_add(1);
+    let scroll_y = target_line.saturating_sub(inner_height.saturating_sub(1)) as u16;
+
+    let widget = Paragraph::new(lines)
+        .scroll((scroll_y, 0))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan))
+                .title(" Notifications & ntfy.sh Settings "),
         )
         .wrap(Wrap { trim: false });
     frame.render_widget(widget, area);

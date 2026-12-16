@@ -52,6 +52,9 @@ Notable changes introduced on the `rust` branch (`cli/` — the cross-platform `
   - **Auto-restore on startup** and **Re-open Tab 4 terminals on restore** toggles.
   - **Tab 4 sync**: configurable inline segmented switch (`Fast` [`1.5s`], `Balanced` [default: `2s` hooks / `10s` full], `Low CPU` [`5s` hooks / `30s` full], `Paused` [freeze on Tab 4 until switching back]).
   - **Recent projects limit**: default is `100` (configurable via inline presets `30`, `50`, `100`, `200`, `500` or `AI_DOCKER_MAX_RECENTS`).
+  - **Multi-Channel Notifications & `ntfy.sh` (`o` → `n` / `Notifications`)**:
+    - Enable any combination of **Native OS Desktop** (`osascript` / `notify-send` / Windows Toast), **Terminal Escape** (`OSC 9` / `OSC 777` banner + Dock badge), **Terminal Bell** (`\x07`), and **`ntfy.sh` HTTP Push** (async via `curl --config -` with configurable Topic, Subject/Title prefix, custom Server URL, and Bearer token / `AI_DOCKER_NTFY_TOKEN`).
+    - Triggers on real live state transitions (**Permission Requested `[PERM!]`** and **Agent Ready / Turn Finished** across Claude, Codex, OpenCode, and Antigravity), with `Always` / `Smart` / `Background` focus rules, sound toggle, per-session cooldown (`0s`–`60s`), and a **Send Test Notification `[t]`** button with per-channel delivery feedback.
   - Quick actions: **`S`** (Stop, Save & Quit Now), **`R`** (Restore Saved Snapshot), **`X`** (Discard Saved Snapshot).
 
 #### 4. Embedded Docker Build Modal (`b`) & CLI Subcommands

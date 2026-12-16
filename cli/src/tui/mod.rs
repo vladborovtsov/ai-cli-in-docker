@@ -2,14 +2,16 @@ pub mod build_runner;
 pub mod dir_picker;
 pub mod grouping;
 pub mod lifecycle;
+pub mod notifications;
 pub mod paste_bridge;
 pub mod terminal;
 pub mod views;
 pub mod worker;
 
 use crate::config::{
-    next_recent_limit, prev_recent_limit, resolve_path, AppOptions, ProfileStore, QuitBehavior,
-    RecentProject, SessionStartMode, SuspendedSession, SuspendedSnapshot, TerminalRefreshMode,
+    next_notify_cooldown, next_recent_limit, prev_notify_cooldown, prev_recent_limit, resolve_path,
+    AppOptions, ProfileStore, QuitBehavior, RecentProject, SessionStartMode, SuspendedSession,
+    SuspendedSnapshot, TerminalRefreshMode,
 };
 use crate::docker::{
     is_valid_repo_dir, launch_tool_detached, list_running_containers, resolve_repo_dir,
@@ -28,6 +30,10 @@ use lifecycle::{
     collect_suspended_sessions, container_id_matches, start_restore_job, start_ssh_restart_job,
     start_suspend_job, suspend_targets_from_containers, RestartSshEvent, RestoreEvent, SuspendEvent,
     SuspendTarget,
+};
+use notifications::{
+    build_pending_terminal_notify, build_test_payload, NotificationDispatcher, NotificationPayload,
+    NotificationTracker,
 };
 use paste_bridge::{
     clipboard_image_trigger, parse_pasted_host_files, start_clipboard_image_job,
@@ -276,6 +282,28 @@ pub struct OptionsModal {
     pub selected: usize,
 }
 
+pub struct NotificationEditBuffer {
+    pub row: usize,
+    pub text: String,
+    pub cursor: usize,
+}
+
+pub struct NotificationSettingsModal {
+    pub selected: usize,
+    pub editing: Option<NotificationEditBuffer>,
+    pub last_test_result: Option<(bool, String)>,
+}
+
+impl NotificationSettingsModal {
+    pub fn new() -> Self {
+        Self {
+            selected: 0,
+            editing: None,
+            last_test_result: None,
+        }
+    }
+}
+
 pub enum LifecycleModal {
     RestorePrompt {
         snapshot: SuspendedSnapshot,
@@ -404,6 +432,9 @@ pub struct App {
     pub options: AppOptions,
     pub saved_snapshot: Option<SuspendedSnapshot>,
     pub options_modal: Option<OptionsModal>,
+    pub notification_modal: Option<NotificationSettingsModal>,
+    pub notification_tracker: NotificationTracker,
+    pub pending_notifications: Vec<NotificationPayload>,
     pub lifecycle_modal: Option<LifecycleModal>,
     pub active_paste_bridge: Option<ActivePasteBridge>,
     pub mouse_capture_enabled: bool,
@@ -467,6 +498,9 @@ impl App {
             options: AppOptions::default(),
             saved_snapshot: None,
             options_modal: None,
+            notification_modal: None,
+            notification_tracker: NotificationTracker::default(),
+            pending_notifications: Vec::new(),
             lifecycle_modal: None,
             active_paste_bridge: None,
             mouse_capture_enabled: true,
@@ -506,6 +540,7 @@ impl App {
             || self.creating_profile_input.is_some()
             || self.terminal_switcher_modal.is_some()
             || self.options_modal.is_some()
+            || self.notification_modal.is_some()
             || self.lifecycle_modal.is_some()
     }
 
@@ -540,6 +575,24 @@ impl App {
             self.restore_session_selection_key(&sel);
         }
         self.clamp_selections();
+        self.evaluate_notifications();
+    }
+
+    pub fn evaluate_notifications(&mut self) {
+        let active_cid = self
+            .terminals
+            .get(self.active_terminal_idx)
+            .map(|t| t.container_id.as_str());
+        let on_terminal = self.tab == Tab::Terminal;
+        let alerts = self.notification_tracker.evaluate(
+            &self.options.notifications,
+            &self.all_sessions,
+            active_cid,
+            on_terminal,
+        );
+        if !alerts.is_empty() {
+            self.pending_notifications.extend(alerts);
+        }
     }
 
     /// Applies lightweight Claude hook updates to already-loaded live sessions without re-running `docker ps`.
@@ -592,6 +645,9 @@ impl App {
                     }
                 }
             }
+        }
+        if changed {
+            self.evaluate_notifications();
         }
         changed
     }
@@ -1070,6 +1126,11 @@ impl App {
         // Handle lifecycle modals (Restore prompt / Stop / Restore progress) first
         if self.lifecycle_modal.is_some() {
             return self.handle_lifecycle_modal_key(key);
+        }
+
+        // Handle Notification Settings modal ('n' inside Options) before Options modal
+        if self.notification_modal.is_some() {
+            return self.handle_notification_modal_key(key);
         }
 
         // Handle Options modal ('o') if active
@@ -1608,6 +1669,13 @@ impl App {
             return;
         }
 
+        if let Some(modal) = &mut self.notification_modal {
+            if let Some(edit) = &mut modal.editing {
+                edit.text.insert_str(edit.cursor, &single_line);
+                edit.cursor += single_line.len();
+            }
+            return;
+        }
         if let Some(buf) = &mut self.creating_profile_input {
             buf.push_str(&single_line);
             return;
@@ -3035,7 +3103,7 @@ impl App {
             return None;
         };
         let has_saved = self.saved_snapshot.is_some();
-        let row_count = if has_saved { 9 } else { 7 };
+        let row_count = if has_saved { 10 } else { 8 };
         if modal.selected >= row_count {
             modal.selected = row_count - 1;
         }
@@ -3053,6 +3121,11 @@ impl App {
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 modal.selected = (modal.selected + 1) % row_count;
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') => {
+                self.options_modal = Some(modal);
+                self.notification_modal = Some(NotificationSettingsModal::new());
+                return None;
             }
             KeyCode::Char('s') | KeyCode::Char('S') => {
                 let entries = collect_suspended_sessions(
@@ -3079,7 +3152,7 @@ impl App {
                 let _ = self.store.clear_suspended_snapshot();
                 self.saved_snapshot = None;
                 self.status_message = Some("Discarded saved suspended snapshot.".into());
-                modal.selected = modal.selected.min(6);
+                modal.selected = modal.selected.min(7);
             }
             KeyCode::Left if modal.selected == 0 => {
                 self.options.quit_behavior = self.options.quit_behavior.prev();
@@ -3136,6 +3209,11 @@ impl App {
                     let _ = self.store.save_options(&self.options);
                 }
                 6 => {
+                    self.options_modal = Some(modal);
+                    self.notification_modal = Some(NotificationSettingsModal::new());
+                    return None;
+                }
+                7 => {
                     let entries = collect_suspended_sessions(
                         &self.store,
                         &self.running_containers,
@@ -3150,17 +3228,17 @@ impl App {
                         return None;
                     }
                 }
-                7 if has_saved => {
+                8 if has_saved => {
                     if let Some(snap) = self.saved_snapshot.clone() {
                         self.begin_restore_snapshot(snap);
                         return None;
                     }
                 }
-                8 if has_saved => {
+                9 if has_saved => {
                     let _ = self.store.clear_suspended_snapshot();
                     self.saved_snapshot = None;
                     self.status_message = Some("Discarded saved suspended snapshot.".into());
-                    modal.selected = 6;
+                    modal.selected = 7;
                 }
                 _ => {}
             },
@@ -3168,6 +3246,236 @@ impl App {
         }
 
         self.options_modal = Some(modal);
+        None
+    }
+
+    pub fn send_test_notification(&mut self) {
+        if !self.options.notifications.any_channel_enabled() {
+            let msg = "Enable at least one notification channel above first.".to_string();
+            if let Some(m) = &mut self.notification_modal {
+                m.last_test_result = Some((false, msg.clone()));
+            }
+            self.status_message = Some(msg);
+            return;
+        }
+        if let Some(m) = &mut self.notification_modal {
+            m.last_test_result = Some((true, "Sending test notification...".to_string()));
+        }
+        let payload = build_test_payload(&self.options.notifications);
+        self.pending_notifications.push(payload);
+    }
+
+    fn notification_text_field_value(&self, row: usize) -> String {
+        let n = &self.options.notifications;
+        match row {
+            9 => n.ntfy_topic.clone(),
+            10 => n.ntfy_title_prefix.clone(),
+            11 => n.ntfy_server_url.clone(),
+            12 => n.ntfy_token.clone(),
+            _ => String::new(),
+        }
+    }
+
+    fn apply_notification_text_field(&mut self, row: usize, value: String) {
+        let trimmed = value.trim().to_string();
+        match row {
+            9 => self.options.notifications.ntfy_topic = trimmed,
+            10 => self.options.notifications.ntfy_title_prefix = trimmed,
+            11 => {
+                self.options.notifications.ntfy_server_url = if trimmed.is_empty() {
+                    crate::config::DEFAULT_NTFY_SERVER_URL.to_string()
+                } else {
+                    trimmed
+                };
+            }
+            12 => self.options.notifications.ntfy_token = trimmed,
+            _ => {}
+        }
+        let _ = self.store.save_options(&self.options);
+    }
+
+    fn handle_notification_modal_key(&mut self, key: KeyEvent) -> Option<UiEffect> {
+        const ROW_COUNT: usize = 14;
+        let Some(mut modal) = self.notification_modal.take() else {
+            return None;
+        };
+        if modal.selected >= ROW_COUNT {
+            modal.selected = ROW_COUNT - 1;
+        }
+
+        if let Some(mut edit) = modal.editing.take() {
+            match key.code {
+                KeyCode::Esc => {
+                    // Cancel active text edit cleanly without closing modal
+                }
+                KeyCode::Enter => {
+                    let row = edit.row;
+                    let text = edit.text;
+                    self.apply_notification_text_field(row, text);
+                }
+                KeyCode::Left => {
+                    if let Some((prev_idx, _)) = edit.text[..edit.cursor].char_indices().next_back() {
+                        edit.cursor = prev_idx;
+                    }
+                    modal.editing = Some(edit);
+                }
+                KeyCode::Right => {
+                    if let Some(ch) = edit.text[edit.cursor..].chars().next() {
+                        edit.cursor += ch.len_utf8();
+                    }
+                    modal.editing = Some(edit);
+                }
+                KeyCode::Home => {
+                    edit.cursor = 0;
+                    modal.editing = Some(edit);
+                }
+                KeyCode::End => {
+                    edit.cursor = edit.text.len();
+                    modal.editing = Some(edit);
+                }
+                KeyCode::Backspace => {
+                    if let Some((prev_idx, _)) = edit.text[..edit.cursor].char_indices().next_back() {
+                        edit.text.remove(prev_idx);
+                        edit.cursor = prev_idx;
+                    }
+                    modal.editing = Some(edit);
+                }
+                KeyCode::Delete => {
+                    if edit.cursor < edit.text.len() {
+                        edit.text.remove(edit.cursor);
+                    }
+                    modal.editing = Some(edit);
+                }
+                KeyCode::Char(c)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    edit.text.insert(edit.cursor, c);
+                    edit.cursor += c.len_utf8();
+                    modal.editing = Some(edit);
+                }
+                _ => {
+                    modal.editing = Some(edit);
+                }
+            }
+            self.notification_modal = Some(modal);
+            return None;
+        }
+
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Char('n') => {
+                return None;
+            }
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
+                modal.selected = if modal.selected == 0 {
+                    ROW_COUNT - 1
+                } else {
+                    modal.selected - 1
+                };
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                modal.selected = (modal.selected + 1) % ROW_COUNT;
+            }
+            KeyCode::Char('t') | KeyCode::Char('T') => {
+                self.notification_modal = Some(modal);
+                self.send_test_notification();
+                return None;
+            }
+            KeyCode::Left if modal.selected == 6 => {
+                self.options.notifications.focus_policy =
+                    self.options.notifications.focus_policy.prev();
+                let _ = self.store.save_options(&self.options);
+            }
+            KeyCode::Right if modal.selected == 6 => {
+                self.options.notifications.focus_policy =
+                    self.options.notifications.focus_policy.next();
+                let _ = self.store.save_options(&self.options);
+            }
+            KeyCode::Left if modal.selected == 8 => {
+                self.options.notifications.cooldown_secs =
+                    prev_notify_cooldown(self.options.notifications.cooldown_secs);
+                let _ = self.store.save_options(&self.options);
+            }
+            KeyCode::Right if modal.selected == 8 => {
+                self.options.notifications.cooldown_secs =
+                    next_notify_cooldown(self.options.notifications.cooldown_secs);
+                let _ = self.store.save_options(&self.options);
+            }
+            KeyCode::Char('e') | KeyCode::Char('E') if (9..=12).contains(&modal.selected) => {
+                let cur = self.notification_text_field_value(modal.selected);
+                let len = cur.len();
+                modal.editing = Some(NotificationEditBuffer {
+                    row: modal.selected,
+                    text: cur,
+                    cursor: len,
+                });
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => match modal.selected {
+                0 => {
+                    self.options.notifications.channel_os_desktop =
+                        !self.options.notifications.channel_os_desktop;
+                    let _ = self.store.save_options(&self.options);
+                }
+                1 => {
+                    self.options.notifications.channel_terminal_osc =
+                        !self.options.notifications.channel_terminal_osc;
+                    let _ = self.store.save_options(&self.options);
+                }
+                2 => {
+                    self.options.notifications.channel_terminal_bell =
+                        !self.options.notifications.channel_terminal_bell;
+                    let _ = self.store.save_options(&self.options);
+                }
+                3 => {
+                    self.options.notifications.channel_ntfy =
+                        !self.options.notifications.channel_ntfy;
+                    let _ = self.store.save_options(&self.options);
+                }
+                4 => {
+                    self.options.notifications.notify_on_permission =
+                        !self.options.notifications.notify_on_permission;
+                    let _ = self.store.save_options(&self.options);
+                }
+                5 => {
+                    self.options.notifications.notify_on_ready =
+                        !self.options.notifications.notify_on_ready;
+                    let _ = self.store.save_options(&self.options);
+                }
+                6 => {
+                    self.options.notifications.focus_policy =
+                        self.options.notifications.focus_policy.next();
+                    let _ = self.store.save_options(&self.options);
+                }
+                7 => {
+                    self.options.notifications.sound_enabled =
+                        !self.options.notifications.sound_enabled;
+                    let _ = self.store.save_options(&self.options);
+                }
+                8 => {
+                    self.options.notifications.cooldown_secs =
+                        next_notify_cooldown(self.options.notifications.cooldown_secs);
+                    let _ = self.store.save_options(&self.options);
+                }
+                9..=12 => {
+                    let cur = self.notification_text_field_value(modal.selected);
+                    let len = cur.len();
+                    modal.editing = Some(NotificationEditBuffer {
+                        row: modal.selected,
+                        text: cur,
+                        cursor: len,
+                    });
+                }
+                13 => {
+                    self.notification_modal = Some(modal);
+                    self.send_test_notification();
+                    return None;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+
+        self.notification_modal = Some(modal);
         None
     }
 
@@ -4150,7 +4458,9 @@ pub fn run_tui(store: ProfileStore, workspace: PathBuf, initial_tab: Tab) -> Res
     }
     app.check_startup_restore();
     let worker = RefreshWorker::spawn(store);
-    let result = run_loop(&mut terminal, &mut app, &worker);
+    let dispatcher = NotificationDispatcher::spawn();
+    let result = run_loop(&mut terminal, &mut app, &worker, &dispatcher);
+    dispatcher.shutdown();
     worker.shutdown();
 
     disable_raw_mode()?;
@@ -4211,6 +4521,7 @@ fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
     worker: &RefreshWorker,
+    dispatcher: &NotificationDispatcher,
 ) -> Result<()> {
     let mut last_mouse_capture = app.mouse_capture_enabled;
     let mut last_worker_ctx: Option<(bool, TerminalRefreshMode)> = None;
@@ -4291,6 +4602,42 @@ fn run_loop(
 
         if app.poll_terminals() {
             worker.trigger_refresh(false);
+            needs_redraw = true;
+        }
+
+        // Dispatch any newly triggered local OS / terminal OSC / Bell / ntfy.sh alerts
+        if !app.pending_notifications.is_empty() {
+            let drained: Vec<NotificationPayload> = app.pending_notifications.drain(..).collect();
+            for payload in drained {
+                if let Some(term_notify) =
+                    build_pending_terminal_notify(&app.options.notifications, &payload)
+                {
+                    use std::io::Write;
+                    let mut stdout = io::stdout();
+                    if let Some(osc) = &term_notify.osc_seq {
+                        let _ = stdout.write_all(osc.as_bytes());
+                    }
+                    if term_notify.bell {
+                        let _ = stdout.write_all(b"\x07");
+                    }
+                    let _ = stdout.flush();
+                }
+                dispatcher.dispatch_background(payload, app.options.notifications.clone());
+            }
+        }
+
+        while let Some(fb) = dispatcher.try_recv() {
+            if fb.is_test {
+                if let Some(m) = &mut app.notification_modal {
+                    m.last_test_result = Some((!fb.had_error, fb.summary.clone()));
+                }
+                app.status_message = Some(format!("Test notification: {}", fb.summary));
+            } else if fb.had_error {
+                if let Some(m) = &mut app.notification_modal {
+                    m.last_test_result = Some((false, fb.summary.clone()));
+                }
+                app.status_message = Some(format!("Notify error: {}", fb.summary));
+            }
             needs_redraw = true;
         }
 
@@ -5474,6 +5821,7 @@ mod tests {
                 reopen_terminals_on_restore: true,
                 max_recents: 100,
                 terminal_refresh_mode: TerminalRefreshMode::Balanced,
+                notifications: crate::config::NotificationOptions::default(),
             })
             .unwrap();
         store
@@ -5972,5 +6320,54 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
         assert_eq!(app.options.terminal_refresh_mode, TerminalRefreshMode::LowCpu);
         assert_eq!(store.load_options().terminal_refresh_mode, TerminalRefreshMode::LowCpu);
+    }
+
+    #[test]
+    fn notification_modal_toggles_channels_edits_ntfy_and_queues_test_alert() {
+        let tmp = TempDir::new().unwrap();
+        let store = ProfileStore::with_home(tmp.path().to_path_buf());
+        let mut app = App::new(store.clone(), tmp.path().to_path_buf(), Tab::Launch);
+
+        // Open Options ('o') -> press 'n' -> opens NotificationSettingsModal cleanly
+        app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
+        assert!(app.options_modal.is_some());
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert!(app.notification_modal.is_some());
+
+        // Enable multiple channels simultaneously: Row 0 (OS Desktop) + Row 1 (OSC) + Row 3 (ntfy)
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+
+        let saved = store.load_options();
+        assert!(saved.notifications.channel_os_desktop);
+        assert!(saved.notifications.channel_terminal_osc);
+        assert!(!saved.notifications.channel_terminal_bell);
+        assert!(saved.notifications.channel_ntfy);
+
+        // Step to Row 9 (ntfy Topic), edit inline & save via Enter
+        while app.notification_modal.as_ref().unwrap().selected != 9 {
+            app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        for ch in "ai-alerts-test".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(store.load_options().notifications.ntfy_topic, "ai-alerts-test");
+
+        // Trigger Send Test Notification via 't' -> queues test payload
+        assert!(app.pending_notifications.is_empty());
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+        assert_eq!(app.pending_notifications.len(), 1);
+        assert!(app.pending_notifications[0].is_test);
+
+        // Esc closes NotificationSettingsModal back into OptionsModal
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.notification_modal.is_none());
+        assert!(app.options_modal.is_some());
     }
 }

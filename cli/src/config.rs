@@ -9,6 +9,39 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const DEFAULT_PROFILE: &str = "default";
 pub const DEFAULT_MAX_RECENTS: usize = 100;
 pub const RECENT_PROJECT_LIMIT_PRESETS: [usize; 5] = [30, 50, 100, 200, 500];
+pub const DEFAULT_NOTIFY_COOLDOWN_SECS: u64 = 5;
+pub const NOTIFY_COOLDOWN_PRESETS: [u64; 5] = [0, 5, 15, 30, 60];
+pub const DEFAULT_NTFY_SERVER_URL: &str = "https://ntfy.sh";
+pub const DEFAULT_NTFY_TITLE_PREFIX: &str = "ai-docker";
+
+pub fn next_notify_cooldown(current: u64) -> u64 {
+    NOTIFY_COOLDOWN_PRESETS
+        .iter()
+        .copied()
+        .find(|&n| n > current)
+        .unwrap_or(NOTIFY_COOLDOWN_PRESETS[0])
+}
+
+pub fn prev_notify_cooldown(current: u64) -> u64 {
+    NOTIFY_COOLDOWN_PRESETS
+        .iter()
+        .rev()
+        .copied()
+        .find(|&n| n < current)
+        .unwrap_or(*NOTIFY_COOLDOWN_PRESETS.last().unwrap_or(&DEFAULT_NOTIFY_COOLDOWN_SECS))
+}
+
+fn default_notify_cooldown() -> u64 {
+    DEFAULT_NOTIFY_COOLDOWN_SECS
+}
+
+fn default_ntfy_server_url() -> String {
+    DEFAULT_NTFY_SERVER_URL.to_string()
+}
+
+fn default_ntfy_title_prefix() -> String {
+    DEFAULT_NTFY_TITLE_PREFIX.to_string()
+}
 
 pub fn next_recent_limit(current: usize) -> usize {
     RECENT_PROJECT_LIMIT_PRESETS
@@ -173,6 +206,168 @@ impl TerminalRefreshMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifyFocusPolicy {
+    #[default]
+    Always,
+    Smart,
+    BackgroundOnly,
+}
+
+impl NotifyFocusPolicy {
+    pub const ALL: [Self; 3] = [Self::Always, Self::Smart, Self::BackgroundOnly];
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Always => Self::Smart,
+            Self::Smart => Self::BackgroundOnly,
+            Self::BackgroundOnly => Self::Always,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Always => Self::BackgroundOnly,
+            Self::Smart => Self::Always,
+            Self::BackgroundOnly => Self::Smart,
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Always => "Always",
+            Self::Smart => "Smart",
+            Self::BackgroundOnly => "Background",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Always => "Notify for all sessions including active Tab 4 (great for ntfy push)",
+            Self::Smart => "Always notify on PERM!; Ready only when session is in background",
+            Self::BackgroundOnly => "Skip notifications for whichever session is currently open in Tab 4",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct NotificationOptions {
+    #[serde(default)]
+    pub channel_os_desktop: bool,
+    #[serde(default)]
+    pub channel_terminal_osc: bool,
+    #[serde(default)]
+    pub channel_terminal_bell: bool,
+    #[serde(default)]
+    pub channel_ntfy: bool,
+
+    #[serde(default = "default_true")]
+    pub notify_on_permission: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_ready: bool,
+
+    #[serde(default)]
+    pub focus_policy: NotifyFocusPolicy,
+    #[serde(default = "default_true")]
+    pub sound_enabled: bool,
+    #[serde(default = "default_notify_cooldown")]
+    pub cooldown_secs: u64,
+
+    #[serde(default = "default_ntfy_server_url")]
+    pub ntfy_server_url: String,
+    #[serde(default)]
+    pub ntfy_topic: String,
+    #[serde(default = "default_ntfy_title_prefix")]
+    pub ntfy_title_prefix: String,
+    #[serde(default)]
+    pub ntfy_token: String,
+}
+
+impl Default for NotificationOptions {
+    fn default() -> Self {
+        Self {
+            channel_os_desktop: false,
+            channel_terminal_osc: false,
+            channel_terminal_bell: false,
+            channel_ntfy: false,
+            notify_on_permission: true,
+            notify_on_ready: true,
+            focus_policy: NotifyFocusPolicy::Always,
+            sound_enabled: true,
+            cooldown_secs: DEFAULT_NOTIFY_COOLDOWN_SECS,
+            ntfy_server_url: default_ntfy_server_url(),
+            ntfy_topic: String::new(),
+            ntfy_title_prefix: default_ntfy_title_prefix(),
+            ntfy_token: String::new(),
+        }
+    }
+}
+
+impl NotificationOptions {
+    pub fn any_channel_enabled(&self) -> bool {
+        self.channel_os_desktop
+            || self.channel_terminal_osc
+            || self.channel_terminal_bell
+            || self.channel_ntfy
+    }
+
+    pub fn active_channels_summary(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.channel_os_desktop {
+            parts.push("OS".to_string());
+        }
+        if self.channel_terminal_osc {
+            parts.push("OSC".to_string());
+        }
+        if self.channel_terminal_bell {
+            parts.push("Bell".to_string());
+        }
+        if self.channel_ntfy {
+            let topic = self.ntfy_topic.trim().trim_start_matches('/');
+            if topic.is_empty() {
+                parts.push("ntfy (no topic!)".to_string());
+            } else {
+                parts.push(format!("ntfy ({topic})"));
+            }
+        }
+        if parts.is_empty() {
+            "Off".to_string()
+        } else {
+            parts.join(" + ")
+        }
+    }
+
+    pub fn effective_ntfy_token(&self) -> Option<String> {
+        let trimmed = self.ntfy_token.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+        env::var("AI_DOCKER_NTFY_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn ntfy_post_url(&self) -> Option<String> {
+        let topic = self.ntfy_topic.trim().trim_start_matches('/');
+        if topic.is_empty() {
+            return None;
+        }
+        let server_raw = self.ntfy_server_url.trim().trim_end_matches('/');
+        let server = if server_raw.is_empty() {
+            DEFAULT_NTFY_SERVER_URL
+        } else {
+            server_raw
+        };
+        if !(server.starts_with("https://") || server.starts_with("http://")) {
+            return None;
+        }
+        Some(format!("{server}/{topic}"))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AppOptions {
@@ -194,6 +389,9 @@ pub struct AppOptions {
     /// Background Docker + session refresh policy while viewing Tab 4 (Terminal).
     #[serde(default)]
     pub terminal_refresh_mode: TerminalRefreshMode,
+    /// Local desktop, terminal escape/bell, and ntfy.sh notification settings.
+    #[serde(default)]
+    pub notifications: NotificationOptions,
 }
 
 impl Default for AppOptions {
@@ -205,6 +403,7 @@ impl Default for AppOptions {
             reopen_terminals_on_restore: true,
             max_recents: DEFAULT_MAX_RECENTS,
             terminal_refresh_mode: TerminalRefreshMode::Balanced,
+            notifications: NotificationOptions::default(),
         }
     }
 }
@@ -1103,9 +1302,37 @@ mod tests {
             reopen_terminals_on_restore: true,
             max_recents: 200,
             terminal_refresh_mode: TerminalRefreshMode::LowCpu,
+            notifications: NotificationOptions {
+                channel_os_desktop: true,
+                channel_terminal_osc: true,
+                channel_terminal_bell: false,
+                channel_ntfy: true,
+                notify_on_permission: true,
+                notify_on_ready: true,
+                focus_policy: NotifyFocusPolicy::Smart,
+                sound_enabled: false,
+                cooldown_secs: 15,
+                ntfy_server_url: "https://ntfy.example.com/".into(),
+                ntfy_topic: "/my-agents".into(),
+                ntfy_title_prefix: "MyWork".into(),
+                ntfy_token: "tk_secret".into(),
+            },
         };
         store.save_options(&custom).unwrap();
-        assert_eq!(store.load_options(), custom);
+        let loaded = store.load_options();
+        assert_eq!(loaded, custom);
+        assert_eq!(
+            loaded.notifications.ntfy_post_url().as_deref(),
+            Some("https://ntfy.example.com/my-agents")
+        );
+        assert_eq!(
+            loaded.notifications.effective_ntfy_token().as_deref(),
+            Some("tk_secret")
+        );
+        assert_eq!(
+            loaded.notifications.active_channels_summary(),
+            "OS + OSC + ntfy (my-agents)"
+        );
 
         // Legacy suspend_on_quit=false migrates cleanly to KeepRunning
         fs::write(
