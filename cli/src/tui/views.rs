@@ -218,7 +218,7 @@ fn render_launch_tab(frame: &mut Frame, app: &App, area: Rect) {
                 Span::styled("[Off]", Style::default().fg(Color::DarkGray))
             },
             Span::styled(" (s)  ·  ", Style::default().fg(Color::DarkGray)),
-            Span::raw("Claude Hooks: "),
+            Span::raw("AI Hooks: "),
             if app.active_profile_hooks_installed {
                 Span::styled(
                     format!(

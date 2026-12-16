@@ -407,12 +407,21 @@ fn correlate_containers_and_hooks(
     tool_filter: Option<SessionTool>,
     known_workspaces: &HashMap<String, PathBuf>,
 ) {
-    // Cache Claude hook statuses per profile
-    let mut claude_hooks_by_profile: HashMap<String, HashMap<String, HookStatus>> = HashMap::new();
-    for s in sessions.iter().filter(|s| s.tool == SessionTool::Claude) {
-        claude_hooks_by_profile
-            .entry(s.profile.clone())
-            .or_insert_with(|| load_hook_statuses(&store.profile_paths(&s.profile).claude_config));
+    // Cache hook statuses per (tool, profile) for Claude, Codex, and OpenCode
+    let mut hooks_by_tool_profile: HashMap<(SessionTool, String), HashMap<String, HookStatus>> =
+        HashMap::new();
+    for s in sessions.iter() {
+        let dir = match s.tool {
+            SessionTool::Claude => Some(store.profile_paths(&s.profile).claude_config),
+            SessionTool::Codex => Some(store.profile_paths(&s.profile).codex_config),
+            SessionTool::OpenCode => Some(store.profile_paths(&s.profile).opencode_config),
+            SessionTool::Antigravity => None,
+        };
+        if let Some(config_dir) = dir {
+            hooks_by_tool_profile
+                .entry((s.tool, s.profile.clone()))
+                .or_insert_with(|| load_hook_statuses(&config_dir));
+        }
     }
 
     // Sort indices by updated_at descending so workspace fallback binds to the most recent session
@@ -421,16 +430,12 @@ fn correlate_containers_and_hooks(
 
     let mut claimed_containers: HashSet<String> = HashSet::new();
 
-    // Pass 1: exact match via container session_id label or Claude hook hostname == container ID
+    // Pass 1: exact match via container session_id label or hook hostname == container ID
     for &idx in &order {
         let s = &mut sessions[idx];
-        let hook = if s.tool == SessionTool::Claude {
-            claude_hooks_by_profile
-                .get(&s.profile)
-                .and_then(|m| m.get(&s.session_id))
-        } else {
-            None
-        };
+        let hook = hooks_by_tool_profile
+            .get(&(s.tool, s.profile.clone()))
+            .and_then(|m| m.get(&s.session_id));
 
         if let Some(c) = running_containers.iter().find(|c| {
             if claimed_containers.contains(&c.id) {
@@ -494,28 +499,26 @@ fn correlate_containers_and_hooks(
 
     // Pass 3: reconcile final SessionState from HookStatus + Transcript/DB + Live Container status
     for s in sessions.iter_mut() {
-        if s.tool == SessionTool::Claude {
-            let hook = claude_hooks_by_profile
-                .get(&s.profile)
-                .and_then(|m| m.get(&s.session_id));
+        let hook = hooks_by_tool_profile
+            .get(&(s.tool, s.profile.clone()))
+            .and_then(|m| m.get(&s.session_id));
 
-            if let Some(h) = hook {
-                let hook_is_fresh = match (h.updated_at, s.updated_at) {
-                    (Some(ht), Some(st)) => ht + Duration::seconds(3) >= st,
-                    (Some(_), None) => true,
-                    _ => false,
-                };
-                if hook_is_fresh || s.live_container.is_some() {
-                    let hook_state = claude::hook_to_session_state(h);
-                    if s.live_container.is_some() {
-                        s.state = hook_state;
-                        s.state_source = StateSource::Hook;
-                        continue;
-                    } else if hook_state == SessionState::Ended {
-                        s.state = SessionState::Ended;
-                        s.state_source = StateSource::Hook;
-                        continue;
-                    }
+        if let Some(h) = hook {
+            let hook_is_fresh = match (h.updated_at, s.updated_at) {
+                (Some(ht), Some(st)) => ht + Duration::seconds(3) >= st,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if hook_is_fresh || s.live_container.is_some() {
+                let hook_state = claude::hook_to_session_state(h);
+                if s.live_container.is_some() {
+                    s.state = hook_state;
+                    s.state_source = StateSource::Hook;
+                    continue;
+                } else if hook_state == SessionState::Ended {
+                    s.state = SessionState::Ended;
+                    s.state_source = StateSource::Hook;
+                    continue;
                 }
             }
         }
@@ -833,5 +836,134 @@ mod tests {
         assert!(unk_s.host_workspace.is_none());
         assert!(!unk_s.host_workspace_exists);
         assert!(unk_s.has_missing_host_dir());
+    }
+
+    #[test]
+    fn correlates_codex_hook_permission_state_and_live_container() {
+        let tmp = TempDir::new().unwrap();
+        let store = ProfileStore::with_home(tmp.path().to_path_buf());
+        let paths = store.ensure_profile_dirs("default").unwrap();
+        let codex_sessions = paths.codex_config.join("sessions").join("2026").join("12").join("16");
+        fs::create_dir_all(&codex_sessions).unwrap();
+        fs::write(
+            codex_sessions.join("rollout-2026-12-16T10-00-00-codex-hook-1.jsonl"),
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-hook-1\",\"cwd\":\"/workspace/demo\"}}\n\
+             {\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"Run tests\"}}\n",
+        )
+        .unwrap();
+
+        let status_dir = crate::hooks::status_dir_path(&paths.codex_config);
+        fs::create_dir_all(&status_dir).unwrap();
+        fs::write(
+            status_dir.join("codex-hook-1.json"),
+            serde_json::json!({
+                "session_id": "codex-hook-1",
+                "status": "waiting_permission",
+                "event": "PermissionRequest",
+                "tool_name": "Bash",
+                "hostname": "codexctr1234",
+                "updated_at": "2026-12-16T11:00:00Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let running = vec![RunningContainer {
+            id: "codexctr1234".into(),
+            name: "ai-codex-demo".into(),
+            image: "my-codex-image:latest".into(),
+            status: "Up 1m".into(),
+            tool: Some("codex".into()),
+            profile: Some("default".into()),
+            workspace: Some("/tmp/demo".into()),
+            workspace_name: Some("demo".into()),
+            session_id: None,
+            ssh_enabled: Some(false),
+        }];
+
+        let sessions = scan_all_sessions(&store, None, None, &running);
+        let s = sessions
+            .iter()
+            .find(|s| s.session_id == "codex-hook-1")
+            .expect("expected codex session");
+        assert!(s.is_live());
+        assert_eq!(s.state_source, StateSource::Hook);
+        assert_eq!(
+            s.state,
+            SessionState::WaitingPermission {
+                tool: Some("Bash".into()),
+                message: None,
+            }
+        );
+    }
+
+    #[test]
+    fn correlates_opencode_hook_permission_state_and_live_container() {
+        let tmp = TempDir::new().unwrap();
+        let store = ProfileStore::with_home(tmp.path().to_path_buf());
+        let paths = store.ensure_profile_dirs("default").unwrap();
+        let legacy_dir = paths
+            .opencode_local
+            .join("share")
+            .join("opencode")
+            .join("storage")
+            .join("session")
+            .join("proj-1");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::write(
+            legacy_dir.join("ses_oc_1.json"),
+            serde_json::json!({
+                "id": "ses_oc_1",
+                "title": "Fix API auth",
+                "directory": "/workspace/demo",
+                "time": { "created": 1_760_000_000_000i64, "updated": 1_760_000_100_000i64 }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let status_dir = crate::hooks::status_dir_path(&paths.opencode_config);
+        fs::create_dir_all(&status_dir).unwrap();
+        fs::write(
+            status_dir.join("ses_oc_1.json"),
+            serde_json::json!({
+                "session_id": "ses_oc_1",
+                "status": "waiting_permission",
+                "event": "PermissionRequest",
+                "tool_name": "Question",
+                "hostname": "occtr5678",
+                "updated_at": "2026-12-16T14:00:00Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let running = vec![RunningContainer {
+            id: "occtr5678".into(),
+            name: "ai-opencode-demo".into(),
+            image: "my-opencode-image:latest".into(),
+            status: "Up 1m".into(),
+            tool: Some("opencode".into()),
+            profile: Some("default".into()),
+            workspace: Some("/tmp/demo".into()),
+            workspace_name: Some("demo".into()),
+            session_id: None,
+            ssh_enabled: Some(false),
+        }];
+
+        let sessions = scan_all_sessions(&store, None, None, &running);
+        let s = sessions
+            .iter()
+            .find(|s| s.session_id == "ses_oc_1")
+            .expect("expected opencode session");
+        assert!(s.is_live());
+        assert_eq!(s.state_source, StateSource::Hook);
+        assert_eq!(
+            s.state,
+            SessionState::WaitingPermission {
+                tool: Some("Question".into()),
+                message: None,
+            }
+        );
     }
 }

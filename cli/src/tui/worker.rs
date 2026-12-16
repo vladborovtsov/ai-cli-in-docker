@@ -3,7 +3,7 @@ use crate::docker::{
     check_image_statuses, list_running_containers, stop_container, ImageStatuses, RunningContainer,
 };
 use crate::hooks::{load_hook_statuses, status_dir_path, HookStatus};
-use crate::sessions::{scan_all_sessions_cached, AiSession, SessionCache};
+use crate::sessions::{scan_all_sessions_cached, AiSession, SessionCache, SessionTool};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -43,7 +43,7 @@ pub enum WorkerEvent {
         image_statuses: Option<ImageStatuses>,
     },
     HookStates {
-        hooks: Vec<(String, HashMap<String, HookStatus>)>,
+        hooks: Vec<(SessionTool, String, HashMap<String, HookStatus>)>,
     },
     ActionResult {
         message: String,
@@ -171,12 +171,20 @@ fn status_dir_fingerprint(status_dir: &Path) -> Option<StatusDirFingerprint> {
     Some((dir_mtime, count, max_file_mtime))
 }
 
-fn collect_profile_fingerprints(store: &ProfileStore) -> HashMap<String, StatusDirFingerprint> {
+fn collect_profile_fingerprints(
+    store: &ProfileStore,
+) -> HashMap<(SessionTool, String), StatusDirFingerprint> {
     let mut map = HashMap::new();
     for profile in store.list_profiles() {
-        let dir = status_dir_path(&store.profile_paths(&profile).claude_config);
-        if let Some(fp) = status_dir_fingerprint(&dir) {
-            map.insert(profile, fp);
+        let paths = store.profile_paths(&profile);
+        for (tool, dir) in [
+            (SessionTool::Claude, status_dir_path(&paths.claude_config)),
+            (SessionTool::Codex, status_dir_path(&paths.codex_config)),
+            (SessionTool::OpenCode, status_dir_path(&paths.opencode_config)),
+        ] {
+            if let Some(fp) = status_dir_fingerprint(&dir) {
+                map.insert((tool, profile.clone()), fp);
+            }
         }
     }
     map
@@ -184,20 +192,27 @@ fn collect_profile_fingerprints(store: &ProfileStore) -> HashMap<String, StatusD
 
 fn poll_changed_hook_statuses(
     store: &ProfileStore,
-    prev_fingerprints: &mut HashMap<String, StatusDirFingerprint>,
-) -> Vec<(String, HashMap<String, HookStatus>)> {
+    prev_fingerprints: &mut HashMap<(SessionTool, String), StatusDirFingerprint>,
+) -> Vec<(SessionTool, String, HashMap<String, HookStatus>)> {
     let current = collect_profile_fingerprints(store);
     let mut updates = Vec::new();
 
-    for (profile, fp) in &current {
-        if prev_fingerprints.get(profile) != Some(fp) {
-            let hooks = load_hook_statuses(&store.profile_paths(profile).claude_config);
-            updates.push((profile.clone(), hooks));
+    for ((tool, profile), fp) in &current {
+        if prev_fingerprints.get(&(*tool, profile.clone())) != Some(fp) {
+            let paths = store.profile_paths(profile);
+            let config_dir = match tool {
+                SessionTool::Claude => &paths.claude_config,
+                SessionTool::Codex => &paths.codex_config,
+                SessionTool::OpenCode => &paths.opencode_config,
+                SessionTool::Antigravity => continue,
+            };
+            let hooks = load_hook_statuses(config_dir);
+            updates.push((*tool, profile.clone(), hooks));
         }
     }
-    for profile in prev_fingerprints.keys() {
-        if !current.contains_key(profile) {
-            updates.push((profile.clone(), HashMap::new()));
+    for (tool, profile) in prev_fingerprints.keys() {
+        if !current.contains_key(&(*tool, profile.clone())) {
+            updates.push((*tool, profile.clone(), HashMap::new()));
         }
     }
 
@@ -441,10 +456,58 @@ mod tests {
 
         let changed = poll_changed_hook_statuses(&store, &mut fingerprints);
         assert_eq!(changed.len(), 1);
-        assert_eq!(changed[0].0, "default");
-        assert_eq!(changed[0].1.get("sess-1").unwrap().status, "waiting_permission");
+        assert_eq!(changed[0].0, SessionTool::Claude);
+        assert_eq!(changed[0].1, "default");
+        assert_eq!(changed[0].2.get("sess-1").unwrap().status, "waiting_permission");
 
         // Second poll with no further edits -> quiet again
         assert!(poll_changed_hook_statuses(&store, &mut fingerprints).is_empty());
+
+        // Write a Codex hook status JSON file -> detected with SessionTool::Codex
+        let codex_status_dir = status_dir_path(&paths.codex_config);
+        fs::create_dir_all(&codex_status_dir).unwrap();
+        fs::write(
+            codex_status_dir.join("codex-1.json"),
+            json!({
+                "session_id": "codex-1",
+                "status": "waiting_permission",
+                "event": "PermissionRequest",
+                "tool_name": "Bash",
+                "profile": "default",
+                "hostname": "ai-codex-1"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let codex_changed = poll_changed_hook_statuses(&store, &mut fingerprints);
+        assert_eq!(codex_changed.len(), 1);
+        assert_eq!(codex_changed[0].0, SessionTool::Codex);
+        assert_eq!(codex_changed[0].1, "default");
+        assert_eq!(
+            codex_changed[0].2.get("codex-1").unwrap().status,
+            "waiting_permission"
+        );
+
+        // Write an OpenCode hook status JSON file -> detected with SessionTool::OpenCode
+        let oc_status_dir = status_dir_path(&paths.opencode_config);
+        fs::create_dir_all(&oc_status_dir).unwrap();
+        fs::write(
+            oc_status_dir.join("ses_oc_1.json"),
+            json!({
+                "session_id": "ses_oc_1",
+                "status": "waiting_input",
+                "event": "Stop",
+                "profile": "default",
+                "hostname": "ai-oc-1"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let oc_changed = poll_changed_hook_statuses(&store, &mut fingerprints);
+        assert_eq!(oc_changed.len(), 1);
+        assert_eq!(oc_changed[0].0, SessionTool::OpenCode);
+        assert_eq!(oc_changed[0].2.get("ses_oc_1").unwrap().status, "waiting_input");
     }
 }

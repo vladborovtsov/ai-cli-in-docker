@@ -16,17 +16,17 @@ Notable changes introduced on the `rust` branch (`cli/` — the cross-platform `
 - **Tab 2 — `AI Sessions` (External Session Tracker & Inspector)**:
   - Aggregates historical and live sessions across all **4 AI CLIs** outside the containers using a read-only background scanner (`1.5s` async refresh + mtime/WAL parse caching):
     - **Claude Code**: `projects/**/*.jsonl` + `sessions-index.json` (including `/rename` custom titles & slugs) + optional non-destructive lifecycle hooks (`ai-docker hooks install`) for real-time tool & permission alerts (`WaitingPermission`).
-    - **OpenAI Codex**: Modern & legacy `sessions/**/rollout-*.jsonl` (prompts, tool calls, token totals, git branch, `cwd`), automatically filtering blank empty sessions while retaining live/titled ones.
-    - **OpenCode**: Read-only `opencode.db` SQLite queries + WAL invalidation + legacy JSON session fallback.
+    - **OpenAI Codex**: Modern & legacy `sessions/**/rollout-*.jsonl` (prompts, tool calls, token totals, git branch, `cwd`), automatically filtering blank empty sessions while retaining live/titled ones, plus optional native **`hooks.json`** + **`[hooks.state]`** lifecycle hooks (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PermissionRequest`, `Stop`, `Interrupt`, `SessionEnd`) for real-time `[PERM!]` / `[READY]` tracking and notifications.
+    - **OpenCode**: Read-only `opencode.db` SQLite queries + WAL invalidation + legacy JSON session fallback, plus optional zero-dependency local ES module plugin (`/root/.config/opencode/plugins/ai-docker-hook.js`) tracking `permission.asked`, `question.asked`, `tool.execute.before`/`after`, `session.status`, `session.idle`, and `session.deleted` for real-time `[PERM!]` / `[READY]` badges and notifications.
     - **Antigravity CLI**: `brain/**/transcript.jsonl` + `cache/last_conversations.json`.
   - Collapsible grouping (`g` cycles `Workspace` / `Profile` / `Tool` / `Flat`; `z` folds/unfolds all; `←`/`→`/`Space` expands/collapses).
   - Filter stack: **Status filter** (`f`: `All` / `Live Only` / `Current Workspace`), **Tool filter** (`t`), **Project Scope** (`p` or jumped from Tab 3 `s`), and live incremental multi-word **`/` search**.
   - Resumes historical sessions (`Enter`, `A`/`D` for Claude Auto/Dangerous, `w` for **Resume in Another Directory** when host dirs move or go missing) and re-attaches directly to already-running containers (`Enter` / `a`).
 - **Tab 3 — `Workspaces` (Recent Projects & Profiles)**:
-  - Collapsible grouping for recent projects (`g`: `Profile` / `Parent Dir` / `Flat`), pinning the active profile first and showing per-profile Claude hook badges.
+  - Collapsible grouping for recent projects (`g`: `Profile` / `Parent Dir` / `Flat`), pinning the active profile first and showing per-profile AI hook badges.
   - Inline per-project session badges (`· N sess` / `· N sess · M live`) and a live right-bottom **Project Sessions Preview** panel.
   - Press **`s`** on any highlighted project to open **Tab 2** pre-scoped to that project; press **`/`** to search recent projects incrementally.
-  - Manage profiles (`n` to create, `Enter` to activate) and toggle Claude tracking hooks per profile (`H`).
+  - Manage profiles (`n` to create, `Enter` to activate) and toggle Claude + Codex + OpenCode tracking hooks per profile (`H`).
 - **Tab 4 — `Terminal` (Embedded PTY Workspace)**:
   - Embeds live `docker exec -it ... tmux attach` sessions directly inside the TUI using `portable-pty` and `vt100` (`10,000`-line host scrollback buffer).
   - **Three-line terminal tabs bar**: each tab chip shows status dot, index, and **directory name** on Line 1, **conversation name** on Line 2, and **`[profile] / <tool> · <status>`** on Line 3 (with aligned cell widths and sliding overflow around the active tab).
@@ -63,7 +63,7 @@ Notable changes introduced on the `rust` branch (`cli/` — the cross-platform `
   - `ai-docker sessions [--profile] [--tool] [--live] [--json] [-n <limit>]`
   - `ai-docker launch <tool> [--resume <id>] [-c|--continue-recent] [--ssh|--no-ssh] [--dry-run]`
   - `ai-docker attach <id-or-session>`
-  - `ai-docker hooks <install|uninstall|status> [--profile] [--all]`
+  - `ai-docker hooks <install|uninstall|status> [--tool all|claude|codex|opencode] [--profile] [--all]`
   - `ai-docker profiles [name]`
   - `ai-docker build <claude|antigravity|codex|opencode|all> [--no-cache] [--repo-dir]`
 

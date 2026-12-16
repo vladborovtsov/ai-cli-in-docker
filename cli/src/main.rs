@@ -11,7 +11,11 @@ use docker::{
     attach_container_tmux, build_image, docker_available, launch_tool, list_running_containers,
     resolve_repo_dir, LaunchOptions, Tool, BUILDABLE_TOOLS,
 };
-use hooks::{hooks_installed, install_hooks, uninstall_hooks};
+use hooks::{
+    codex_hooks_installed, hooks_installed, install_codex_hooks, install_hooks,
+    install_opencode_hooks, opencode_hooks_installed, uninstall_codex_hooks, uninstall_hooks,
+    uninstall_opencode_hooks,
+};
 use sessions::{format_relative_time, scan_all_sessions, SessionTool};
 use std::env;
 use std::path::PathBuf;
@@ -114,7 +118,7 @@ enum Commands {
         target: String,
     },
 
-    /// Manage Claude Code lifecycle hooks for real-time permission & tool tracking
+    /// Manage Claude Code, Codex CLI & OpenCode lifecycle hooks for real-time permission & tool tracking
     Hooks {
         #[command(subcommand)]
         action: HookAction,
@@ -141,23 +145,37 @@ enum Commands {
     },
 }
 
+#[derive(Copy, Clone, Debug, ValueEnum, PartialEq, Eq)]
+enum HookToolScope {
+    All,
+    Claude,
+    Codex,
+    Opencode,
+}
+
 #[derive(Subcommand, Debug)]
 enum HookAction {
-    /// Install tracking hooks into Claude's settings.json (preserves existing user hooks)
+    /// Install tracking hooks into Claude, Codex, and/or OpenCode configs (preserves existing user hooks)
     Install {
         #[arg(short, long)]
         profile: Option<String>,
         /// Install for all profiles
         #[arg(long)]
         all: bool,
+        /// Target tool hooks to install
+        #[arg(long, value_enum, default_value_t = HookToolScope::All)]
+        tool: HookToolScope,
     },
-    /// Remove ai-docker tracking hooks from Claude's settings.json
+    /// Remove ai-docker tracking hooks from Claude, Codex, and/or OpenCode configs
     Uninstall {
         #[arg(short, long)]
         profile: Option<String>,
         /// Uninstall for all profiles
         #[arg(long)]
         all: bool,
+        /// Target tool hooks to uninstall
+        #[arg(long, value_enum, default_value_t = HookToolScope::All)]
+        tool: HookToolScope,
     },
     /// Show hook installation status across profiles
     Status,
@@ -367,20 +385,27 @@ fn cmd_attach(store: &ProfileStore, target: &str) -> Result<()> {
 fn cmd_hooks(store: &ProfileStore, workspace: &PathBuf, action: HookAction) -> Result<()> {
     match action {
         HookAction::Status => {
-            println!("{:<18} {:<14} {}", "PROFILE", "HOOKS", "SETTINGS PATH");
-            println!("{}", "-".repeat(72));
+            println!(
+                "{:<16} {:<14} {:<14} {:<14} {}",
+                "PROFILE", "CLAUDE", "CODEX", "OPENCODE", "CONFIG DIR"
+            );
+            println!("{}", "-".repeat(92));
             for profile in store.list_profiles() {
-                let claude_dir = store.profile_paths(&profile).claude_config;
-                let installed = hooks_installed(&claude_dir);
+                let paths = store.profile_paths(&profile);
+                let claude_on = hooks_installed(&paths.claude_config);
+                let codex_on = codex_hooks_installed(&paths.codex_config);
+                let opencode_on = opencode_hooks_installed(&paths.opencode_config);
                 println!(
-                    "{:<18} {:<14} {}",
+                    "{:<16} {:<14} {:<14} {:<14} {}",
                     profile,
-                    if installed { "Installed" } else { "Not Installed" },
-                    claude_dir.join("settings.json").display()
+                    if claude_on { "Installed" } else { "Not Installed" },
+                    if codex_on { "Installed" } else { "Not Installed" },
+                    if opencode_on { "Installed" } else { "Not Installed" },
+                    paths.claude_config.parent().unwrap_or(&paths.claude_config).display()
                 );
             }
         }
-        HookAction::Install { profile, all } => {
+        HookAction::Install { profile, all, tool } => {
             let targets = if all {
                 store.list_profiles()
             } else {
@@ -388,15 +413,37 @@ fn cmd_hooks(store: &ProfileStore, workspace: &PathBuf, action: HookAction) -> R
             };
             for p in targets {
                 let paths = store.ensure_profile_dirs(&p)?;
-                install_hooks(&paths.claude_config)?;
-                println!(
-                    "Installed Claude tracking hooks for profile '{}' ({}).",
-                    p,
-                    paths.claude_config.join("settings.json").display()
-                );
+                if matches!(tool, HookToolScope::All | HookToolScope::Claude) {
+                    install_hooks(&paths.claude_config)?;
+                    println!(
+                        "Installed Claude tracking hooks for profile '{}' ({}).",
+                        p,
+                        paths.claude_config.join("settings.json").display()
+                    );
+                }
+                if matches!(tool, HookToolScope::All | HookToolScope::Codex) {
+                    install_codex_hooks(&paths.codex_config)?;
+                    println!(
+                        "Installed Codex tracking hooks for profile '{}' ({}).",
+                        p,
+                        paths.codex_config.join("hooks.json").display()
+                    );
+                }
+                if matches!(tool, HookToolScope::All | HookToolScope::Opencode) {
+                    install_opencode_hooks(&paths.opencode_config)?;
+                    println!(
+                        "Installed OpenCode tracking plugin for profile '{}' ({}).",
+                        p,
+                        paths
+                            .opencode_config
+                            .join("plugins")
+                            .join("ai-docker-hook.js")
+                            .display()
+                    );
+                }
             }
         }
-        HookAction::Uninstall { profile, all } => {
+        HookAction::Uninstall { profile, all, tool } => {
             let targets = if all {
                 store.list_profiles()
             } else {
@@ -404,8 +451,18 @@ fn cmd_hooks(store: &ProfileStore, workspace: &PathBuf, action: HookAction) -> R
             };
             for p in targets {
                 let paths = store.profile_paths(&p);
-                uninstall_hooks(&paths.claude_config)?;
-                println!("Removed ai-docker Claude tracking hooks for profile '{p}'.");
+                if matches!(tool, HookToolScope::All | HookToolScope::Claude) {
+                    uninstall_hooks(&paths.claude_config)?;
+                    println!("Removed ai-docker Claude tracking hooks for profile '{p}'.");
+                }
+                if matches!(tool, HookToolScope::All | HookToolScope::Codex) {
+                    uninstall_codex_hooks(&paths.codex_config)?;
+                    println!("Removed ai-docker Codex tracking hooks for profile '{p}'.");
+                }
+                if matches!(tool, HookToolScope::All | HookToolScope::Opencode) {
+                    uninstall_opencode_hooks(&paths.opencode_config)?;
+                    println!("Removed ai-docker OpenCode tracking plugin for profile '{p}'.");
+                }
             }
         }
     }
@@ -423,10 +480,21 @@ fn cmd_profiles(store: &ProfileStore, workspace: &PathBuf, name: Option<String>)
     println!("Available profiles:");
     for p in store.list_profiles() {
         let marker = if p == active { "*" } else { " " };
-        let hooks_badge = if hooks_installed(&store.profile_paths(&p).claude_config) {
-            "  [claude-hooks]"
+        let paths = store.profile_paths(&p);
+        let mut enabled_tools = Vec::new();
+        if hooks_installed(&paths.claude_config) {
+            enabled_tools.push("claude");
+        }
+        if codex_hooks_installed(&paths.codex_config) {
+            enabled_tools.push("codex");
+        }
+        if opencode_hooks_installed(&paths.opencode_config) {
+            enabled_tools.push("opencode");
+        }
+        let hooks_badge = if enabled_tools.is_empty() {
+            String::new()
         } else {
-            ""
+            format!("  [hooks: {}]", enabled_tools.join("+"))
         };
         println!(" {marker} {p}{hooks_badge}");
     }

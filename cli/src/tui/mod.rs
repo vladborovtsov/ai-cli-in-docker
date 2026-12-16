@@ -17,7 +17,11 @@ use crate::docker::{
     is_valid_repo_dir, launch_tool_detached, list_running_containers, resolve_repo_dir,
     ImageStatus, ImageStatuses, LaunchOptions, RunningContainer, Tool, BUILDABLE_TOOLS,
 };
-use crate::hooks::{hooks_installed, install_hooks, uninstall_hooks, HookStatus};
+use crate::hooks::{
+    codex_hooks_installed, hooks_installed, install_codex_hooks, install_hooks,
+    install_opencode_hooks, opencode_hooks_installed, uninstall_codex_hooks, uninstall_hooks,
+    uninstall_opencode_hooks, HookStatus,
+};
 use crate::sessions::{claude::hook_to_session_state, AiSession, SessionTool, StateSource};
 use build_runner::{BuildEvent, BuildRunner};
 use dir_picker::{autocomplete_directory_input, DirPicker};
@@ -523,9 +527,13 @@ impl App {
             .and_then(|id| Tool::from_id(&id));
         self.profile_hooks_status.clear();
         for p in &self.profiles {
-            let dir = self.store.profile_paths(p).claude_config;
-            self.profile_hooks_status
-                .insert(p.clone(), hooks_installed(&dir));
+            let paths = self.store.profile_paths(p);
+            self.profile_hooks_status.insert(
+                p.clone(),
+                hooks_installed(&paths.claude_config)
+                    || codex_hooks_installed(&paths.codex_config)
+                    || opencode_hooks_installed(&paths.opencode_config),
+            );
         }
         self.active_profile_hooks_installed = self.profile_has_hooks(&self.active_profile);
         self.saved_snapshot = self.store.load_suspended_snapshot();
@@ -595,16 +603,16 @@ impl App {
         }
     }
 
-    /// Applies lightweight Claude hook updates to already-loaded live sessions without re-running `docker ps`.
+    /// Applies lightweight Claude/Codex hook updates to already-loaded live sessions without re-running `docker ps`.
     pub fn apply_hook_states(
         &mut self,
-        hook_updates: Vec<(String, HashMap<String, HookStatus>)>,
+        hook_updates: Vec<(SessionTool, String, HashMap<String, HookStatus>)>,
     ) -> bool {
         if hook_updates.is_empty() {
             return false;
         }
         let mut changed = false;
-        for (profile, by_sid) in hook_updates {
+        for (tool, profile, by_sid) in hook_updates {
             let mut by_hostname: HashMap<&str, &HookStatus> = HashMap::new();
             for h in by_sid.values() {
                 if let Some(host) = h.hostname.as_deref() {
@@ -619,7 +627,7 @@ impl App {
             }
 
             for sess in &mut self.all_sessions {
-                if sess.tool != SessionTool::Claude || sess.profile != profile {
+                if sess.tool != tool || sess.profile != profile {
                     continue;
                 }
                 let matched = by_sid.get(&sess.session_id).or_else(|| {
@@ -986,25 +994,38 @@ impl App {
     }
 
     fn toggle_hooks_for_profile(&mut self, profile: &str) {
-        let claude_dir = self.store.profile_paths(profile).claude_config;
-        if hooks_installed(&claude_dir) {
-            match uninstall_hooks(&claude_dir) {
-                Ok(()) => {
-                    self.status_message =
-                        Some(format!("Uninstalled Claude tracking hooks for '{profile}'."));
+        let paths = self.store.profile_paths(profile);
+        let claude_on = hooks_installed(&paths.claude_config);
+        let codex_on = codex_hooks_installed(&paths.codex_config);
+        let opencode_on = opencode_hooks_installed(&paths.opencode_config);
+
+        if claude_on && codex_on && opencode_on {
+            match (
+                uninstall_hooks(&paths.claude_config),
+                uninstall_codex_hooks(&paths.codex_config),
+                uninstall_opencode_hooks(&paths.opencode_config),
+            ) {
+                (Ok(()), Ok(()), Ok(())) => {
+                    self.status_message = Some(format!(
+                        "Uninstalled Claude + Codex + OpenCode tracking hooks for '{profile}'."
+                    ));
                 }
-                Err(e) => {
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
                     self.status_message = Some(format!("Failed to uninstall hooks: {e}"));
                 }
             }
         } else {
-            match install_hooks(&claude_dir) {
-                Ok(()) => {
+            match (
+                install_hooks(&paths.claude_config),
+                install_codex_hooks(&paths.codex_config),
+                install_opencode_hooks(&paths.opencode_config),
+            ) {
+                (Ok(()), Ok(()), Ok(())) => {
                     self.status_message = Some(format!(
-                        "Installed Claude tracking hooks for '{profile}' (settings.json updated)."
+                        "Installed Claude + Codex + OpenCode tracking hooks for '{profile}'."
                     ));
                 }
-                Err(e) => {
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
                     self.status_message = Some(format!("Failed to install hooks: {e}"));
                 }
             }
@@ -6299,7 +6320,7 @@ mod tests {
                 updated_at: Some(chrono::Utc::now()),
             },
         );
-        assert!(app.apply_hook_states(vec![("default".to_string(), hook_map)]));
+        assert!(app.apply_hook_states(vec![(SessionTool::Claude, "default".to_string(), hook_map)]));
         assert_eq!(
             app.all_sessions[0].state,
             SessionState::WaitingPermission {
@@ -6308,6 +6329,107 @@ mod tests {
             }
         );
         assert_eq!(app.all_sessions[0].state_source, StateSource::Hook);
+
+        // Also verify Codex hook update transitions live Codex session & queues notification
+        app.options.notifications.channel_terminal_osc = true;
+        let mut codex_sess = dummy_session(SessionTool::Codex, "codex-hook-1");
+        codex_sess.live_container = Some(RunningContainer {
+            id: "codexctr1".into(),
+            name: "ai-codex-app".into(),
+            image: "my-codex-image:latest".into(),
+            status: "Up 1m".into(),
+            tool: Some("codex".into()),
+            profile: Some("default".into()),
+            workspace: Some("/tmp/app".into()),
+            workspace_name: Some("app".into()),
+            session_id: Some("codex-hook-1".into()),
+            ssh_enabled: Some(false),
+        });
+        codex_sess.state = SessionState::Thinking;
+        app.apply_snapshot(vec![], vec![codex_sess], None);
+        assert!(app.pending_notifications.is_empty());
+
+        let mut codex_map = HashMap::new();
+        codex_map.insert(
+            "codex-hook-1".to_string(),
+            HookStatus {
+                session_id: "codex-hook-1".into(),
+                status: "waiting_permission".into(),
+                event: "PermissionRequest".into(),
+                tool_name: Some("Bash".into()),
+                notification_type: None,
+                message: None,
+                cwd: Some("/workspace/app".into()),
+                hostname: Some("codexctr1".into()),
+                tmux_session: None,
+                profile: Some("default".into()),
+                updated_at: Some(chrono::Utc::now()),
+            },
+        );
+        assert!(app.apply_hook_states(vec![(
+            SessionTool::Codex,
+            "default".to_string(),
+            codex_map
+        )]));
+        assert_eq!(
+            app.all_sessions[0].state,
+            SessionState::WaitingPermission {
+                tool: Some("Bash".into()),
+                message: None,
+            }
+        );
+        assert_eq!(app.pending_notifications.len(), 1);
+        app.pending_notifications.clear();
+
+        // Also verify OpenCode hook update transitions live OpenCode session & queues notification
+        let mut oc_sess = dummy_session(SessionTool::OpenCode, "ses_oc_1");
+        oc_sess.live_container = Some(RunningContainer {
+            id: "occtr1".into(),
+            name: "ai-opencode-app".into(),
+            image: "my-opencode-image:latest".into(),
+            status: "Up 1m".into(),
+            tool: Some("opencode".into()),
+            profile: Some("default".into()),
+            workspace: Some("/tmp/app".into()),
+            workspace_name: Some("app".into()),
+            session_id: Some("ses_oc_1".into()),
+            ssh_enabled: Some(false),
+        });
+        oc_sess.state = SessionState::Thinking;
+        app.apply_snapshot(vec![], vec![oc_sess], None);
+        assert!(app.pending_notifications.is_empty());
+
+        let mut oc_map = HashMap::new();
+        oc_map.insert(
+            "ses_oc_1".to_string(),
+            HookStatus {
+                session_id: "ses_oc_1".into(),
+                status: "waiting_permission".into(),
+                event: "PermissionRequest".into(),
+                tool_name: Some("Question".into()),
+                notification_type: None,
+                message: None,
+                cwd: Some("/workspace/app".into()),
+                hostname: Some("occtr1".into()),
+                tmux_session: None,
+                profile: Some("default".into()),
+                updated_at: Some(chrono::Utc::now()),
+            },
+        );
+        assert!(app.apply_hook_states(vec![(
+            SessionTool::OpenCode,
+            "default".to_string(),
+            oc_map
+        )]));
+        assert_eq!(
+            app.all_sessions[0].state,
+            SessionState::WaitingPermission {
+                tool: Some("Question".into()),
+                message: None,
+            }
+        );
+        assert_eq!(app.pending_notifications.len(), 1);
+        app.pending_notifications.clear();
 
         // Open options modal and verify Row 5 cycles TerminalRefreshMode and persists
         assert_eq!(app.options.terminal_refresh_mode, TerminalRefreshMode::Balanced);
