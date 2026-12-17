@@ -34,6 +34,7 @@ pub fn scan_profile(
         }
 
         let conv_workspace_map = load_last_conversations_map(&base);
+        let conv_meta_map = load_conversation_metadata_map(&base);
         let brain_dir = base.join("brain");
         if !brain_dir.is_dir() {
             continue;
@@ -62,16 +63,18 @@ pub fn scan_profile(
                 continue;
             }
 
-            let mapped_cwd = conv_workspace_map.get(&conv_id).cloned();
+            let meta = conv_meta_map.get(&conv_id);
+            let mapped_cwd = conv_workspace_map
+                .get(&conv_id)
+                .cloned()
+                .or_else(|| meta.and_then(|m| m.workspace_path.clone()));
             let Some(fp) = FileFingerprint::from_path(&transcript_path) else {
                 continue;
             };
             if let Some((cached_fp, cached)) = cache.antigravity_transcripts.get(&transcript_path) {
                 if *cached_fp == fp {
                     let mut s = cached.clone();
-                    if s.host_workspace.is_none() {
-                        s.host_workspace = known_workspaces.get(&s.workspace_name).cloned();
-                    }
+                    apply_conversation_meta(&mut s, meta, mapped_cwd.as_deref(), known_workspaces);
                     cache.record_hit();
                     sessions.push(s);
                     continue;
@@ -82,12 +85,13 @@ pub fn scan_profile(
             let Ok(mut session) = parse_transcript_file(
                 &transcript_path,
                 &conv_id,
-                mapped_cwd,
+                mapped_cwd.clone(),
                 profile,
                 known_workspaces,
             ) else {
                 continue;
             };
+            apply_conversation_meta(&mut session, meta, mapped_cwd.as_deref(), known_workspaces);
             if session.updated_at.is_none() {
                 session.updated_at = file_mtime_utc(&transcript_path);
             }
@@ -135,6 +139,154 @@ fn load_last_conversations_map(base: &Path) -> HashMap<String, String> {
     conv_to_cwd
 }
 
+#[derive(Debug, Clone, Default)]
+struct ConversationMeta {
+    title: Option<String>,
+    preview: Option<String>,
+    workspace_path: Option<String>,
+}
+
+/// Parses `cache/conversation_metadata.json` (`conversations.<id>.summary.{Title, Preview, WorkspaceURIs}`).
+fn load_conversation_metadata_map(base: &Path) -> HashMap<String, ConversationMeta> {
+    let mut out = HashMap::new();
+    let meta_path = base.join("cache").join("conversation_metadata.json");
+    let Ok(content) = fs::read_to_string(&meta_path) else {
+        return out;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&content) else {
+        return out;
+    };
+    let Some(convs) = val
+        .get("conversations")
+        .and_then(Value::as_object)
+        .or_else(|| val.as_object())
+    else {
+        return out;
+    };
+
+    for (cid, entry) in convs {
+        let summary = entry.get("summary").unwrap_or(entry);
+        let title = summary
+            .get("Title")
+            .or_else(|| summary.get("title"))
+            .and_then(Value::as_str)
+            .map(collapse_whitespace)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_chars(&s, 120));
+        let preview = summary
+            .get("Preview")
+            .or_else(|| summary.get("preview"))
+            .and_then(Value::as_str)
+            .map(extract_user_request)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_chars(&s, 140));
+        let workspace_path = summary
+            .get("WorkspaceURIs")
+            .or_else(|| summary.get("workspaceURIs"))
+            .or_else(|| summary.get("workspace_uris"))
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.iter().filter_map(Value::as_str).find_map(parse_workspace_uri));
+
+        if title.is_some() || preview.is_some() || workspace_path.is_some() {
+            out.insert(
+                cid.clone(),
+                ConversationMeta {
+                    title,
+                    preview,
+                    workspace_path,
+                },
+            );
+        }
+    }
+    out
+}
+
+fn parse_workspace_uri(uri: &str) -> Option<String> {
+    let trimmed = uri.trim();
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        let decoded = rest.replace("%20", " ");
+        if !decoded.is_empty() {
+            return Some(decoded);
+        }
+    } else if trimmed.starts_with('/') {
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
+fn apply_conversation_meta(
+    session: &mut AiSession,
+    meta: Option<&ConversationMeta>,
+    mapped_cwd: Option<&str>,
+    known_workspaces: &HashMap<String, PathBuf>,
+) {
+    if let Some(m) = meta {
+        if let Some(title) = &m.title {
+            session.custom_title = Some(title.clone());
+        }
+        if session.first_prompt.is_none() {
+            if let Some(preview) = &m.preview {
+                session.first_prompt = Some(preview.clone());
+            }
+        }
+        if session.last_prompt.is_none() {
+            if let Some(preview) = &m.preview {
+                session.last_prompt = Some(preview.clone());
+            }
+        }
+    }
+    if session.container_cwd.is_none() {
+        if let Some(cwd) = mapped_cwd {
+            session.container_cwd = Some(cwd.to_string());
+            session.workspace_name = extract_workspace_name(Some(cwd), "");
+        }
+    }
+    if session.host_workspace.is_none() {
+        session.host_workspace = known_workspaces.get(&session.workspace_name).cloned();
+    }
+}
+
+/// Extracts the clean user prompt from Antigravity `USER_INPUT.content`, which wraps prompts in
+/// `<USER_REQUEST>...</USER_REQUEST>` followed by `<ADDITIONAL_METADATA>` / settings XML blocks.
+fn extract_user_request(raw: &str) -> String {
+    if let Some(start_idx) = raw.find("<USER_REQUEST>") {
+        let after_start = &raw[start_idx + "<USER_REQUEST>".len()..];
+        let inner = match after_start.find("</USER_REQUEST>") {
+            Some(end_idx) => &after_start[..end_idx],
+            None => after_start,
+        };
+        return collapse_whitespace(inner);
+    }
+
+    let mut cleaned = raw.to_string();
+    for tag in [
+        "ADDITIONAL_METADATA",
+        "USER_SETTINGS_CHANGE",
+        "SYSTEM_MESSAGE",
+        "EPHEMERAL_MESSAGE",
+    ] {
+        cleaned = strip_xml_block(&cleaned, tag);
+    }
+    collapse_whitespace(&cleaned)
+}
+
+fn strip_xml_block(text: &str, tag: &str) -> String {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut out = text.to_string();
+    while let Some(start) = out.find(&open) {
+        let rest_start = start + open.len();
+        if let Some(rel_end) = out[rest_start..].find(&close) {
+            let end = rest_start + rel_end + close.len();
+            out.replace_range(start..end, " ");
+        } else {
+            out.truncate(start);
+            break;
+        }
+    }
+    out
+}
+
 pub fn parse_transcript_file(
     path: &Path,
     conv_id: &str,
@@ -152,6 +304,7 @@ pub fn parse_transcript_file(
     let mut started_at: Option<DateTime<Utc>> = None;
     let mut updated_at: Option<DateTime<Utc>> = None;
     let mut turns: Vec<SessionTurn> = Vec::new();
+    let mut tokens = TokenUsage::default();
     let mut last_state = SessionState::Idle;
 
     for line_res in reader.lines() {
@@ -186,7 +339,7 @@ pub fn parse_transcript_file(
         match step_type {
             "USER_INPUT" => {
                 if let Some(content) = val.get("content").and_then(Value::as_str) {
-                    let clean = collapse_whitespace(content);
+                    let clean = extract_user_request(content);
                     if !clean.is_empty() {
                         message_count += 1;
                         if first_prompt.is_none() {
@@ -201,6 +354,19 @@ pub fn parse_transcript_file(
             "PLANNER_RESPONSE" => {
                 let mut had_tools = false;
                 let mut last_tool_name: Option<String> = None;
+
+                tokens.input_tokens += val
+                    .get("input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                tokens.cache_read_tokens += val
+                    .get("cache_read_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                tokens.output_tokens += val
+                    .get("output_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
 
                 if let Some(calls) = val.get("tool_calls").and_then(Value::as_array) {
                     for call in calls {
@@ -271,7 +437,7 @@ pub fn parse_transcript_file(
         first_prompt,
         last_prompt,
         message_count,
-        tokens: TokenUsage::default(),
+        tokens,
         started_at,
         updated_at,
         state: last_state,
@@ -361,5 +527,76 @@ mod tests {
             Some("Inspect training pipeline metrics")
         );
         assert_eq!(s.recent_turns.len(), 3);
+    }
+
+    #[test]
+    fn strips_user_request_xml_loads_metadata_and_accumulates_tokens() {
+        let tmp = TempDir::new().unwrap();
+        let store = ProfileStore::with_home(tmp.path().to_path_buf());
+        let paths = store.ensure_profile_dirs("default").unwrap();
+
+        let agy_base = paths.antigravity_config.join("antigravity-cli");
+        let cache_dir = agy_base.join("cache");
+        let logs_dir = agy_base
+            .join("brain")
+            .join("conv-xml-123")
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::create_dir_all(&logs_dir).unwrap();
+
+        // Notice last_conversations.json is absent; WorkspaceURIs should still resolve cwd.
+        let meta = json!({
+            "conversations": {
+                "conv-xml-123": {
+                    "summary": {
+                        "ID": "conv-xml-123",
+                        "Title": "Casual Greeting",
+                        "Preview": "hi there",
+                        "WorkspaceURIs": ["file:///workspace/tmp-experiments_random_ai"]
+                    }
+                }
+            }
+        });
+        fs::write(
+            cache_dir.join("conversation_metadata.json"),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+
+        let lines = vec![
+            json!({
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-17T06:46:19Z",
+                "content": "<USER_REQUEST>\nhi there\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-17T07:46:19+01:00.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nskip\n</USER_SETTINGS_CHANGE>"
+            })
+            .to_string(),
+            json!({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-17T06:46:26Z",
+                "content": "Hi there! How can I help?",
+                "input_tokens": 1200,
+                "cache_read_tokens": 800,
+                "output_tokens": 45
+            })
+            .to_string(),
+        ];
+        fs::write(logs_dir.join("transcript.jsonl"), lines.join("\n")).unwrap();
+
+        let sessions = scan_all_sessions(&store, Some("default"), Some(SessionTool::Antigravity), &[]);
+        assert_eq!(sessions.len(), 1);
+        let s = &sessions[0];
+        assert_eq!(s.custom_title.as_deref(), Some("Casual Greeting"));
+        assert_eq!(s.first_prompt.as_deref(), Some("hi there"));
+        assert_eq!(s.display_session_name(), "Casual Greeting");
+        assert_eq!(s.workspace_name, "tmp-experiments_random_ai");
+        assert_eq!(s.tokens.input_tokens, 1200);
+        assert_eq!(s.tokens.cache_read_tokens, 800);
+        assert_eq!(s.tokens.output_tokens, 45);
+        assert_eq!(s.recent_turns[0].text, "hi there");
     }
 }

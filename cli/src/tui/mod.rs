@@ -18,9 +18,10 @@ use crate::docker::{
     ImageStatus, ImageStatuses, LaunchOptions, RunningContainer, Tool, BUILDABLE_TOOLS,
 };
 use crate::hooks::{
-    codex_hooks_installed, hooks_installed, install_codex_hooks, install_hooks,
-    install_opencode_hooks, opencode_hooks_installed, uninstall_codex_hooks, uninstall_hooks,
-    uninstall_opencode_hooks, HookStatus,
+    agy_hooks_installed, codex_hooks_installed, hooks_installed, install_agy_hooks,
+    install_codex_hooks, install_hooks, install_opencode_hooks, opencode_hooks_installed,
+    uninstall_agy_hooks, uninstall_codex_hooks, uninstall_hooks, uninstall_opencode_hooks,
+    HookStatus,
 };
 use crate::sessions::{claude::hook_to_session_state, AiSession, SessionTool, StateSource};
 use build_runner::{BuildEvent, BuildRunner};
@@ -532,7 +533,8 @@ impl App {
                 p.clone(),
                 hooks_installed(&paths.claude_config)
                     || codex_hooks_installed(&paths.codex_config)
-                    || opencode_hooks_installed(&paths.opencode_config),
+                    || opencode_hooks_installed(&paths.opencode_config)
+                    || agy_hooks_installed(&paths.antigravity_config),
             );
         }
         self.active_profile_hooks_installed = self.profile_has_hooks(&self.active_profile);
@@ -995,37 +997,38 @@ impl App {
 
     fn toggle_hooks_for_profile(&mut self, profile: &str) {
         let paths = self.store.profile_paths(profile);
-        let claude_on = hooks_installed(&paths.claude_config);
-        let codex_on = codex_hooks_installed(&paths.codex_config);
-        let opencode_on = opencode_hooks_installed(&paths.opencode_config);
+        let all_on = hooks_installed(&paths.claude_config)
+            && codex_hooks_installed(&paths.codex_config)
+            && opencode_hooks_installed(&paths.opencode_config)
+            && agy_hooks_installed(&paths.antigravity_config);
 
-        if claude_on && codex_on && opencode_on {
-            match (
-                uninstall_hooks(&paths.claude_config),
-                uninstall_codex_hooks(&paths.codex_config),
-                uninstall_opencode_hooks(&paths.opencode_config),
-            ) {
-                (Ok(()), Ok(()), Ok(())) => {
+        if all_on {
+            let res = uninstall_hooks(&paths.claude_config)
+                .and_then(|()| uninstall_codex_hooks(&paths.codex_config))
+                .and_then(|()| uninstall_opencode_hooks(&paths.opencode_config))
+                .and_then(|()| uninstall_agy_hooks(&paths.antigravity_config));
+            match res {
+                Ok(()) => {
                     self.status_message = Some(format!(
-                        "Uninstalled Claude + Codex + OpenCode tracking hooks for '{profile}'."
+                        "Uninstalled Claude + Codex + OpenCode + Antigravity hooks for '{profile}'."
                     ));
                 }
-                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                Err(e) => {
                     self.status_message = Some(format!("Failed to uninstall hooks: {e}"));
                 }
             }
         } else {
-            match (
-                install_hooks(&paths.claude_config),
-                install_codex_hooks(&paths.codex_config),
-                install_opencode_hooks(&paths.opencode_config),
-            ) {
-                (Ok(()), Ok(()), Ok(())) => {
+            let res = install_hooks(&paths.claude_config)
+                .and_then(|()| install_codex_hooks(&paths.codex_config))
+                .and_then(|()| install_opencode_hooks(&paths.opencode_config))
+                .and_then(|()| install_agy_hooks(&paths.antigravity_config));
+            match res {
+                Ok(()) => {
                     self.status_message = Some(format!(
-                        "Installed Claude + Codex + OpenCode tracking hooks for '{profile}'."
+                        "Installed Claude + Codex + OpenCode + Antigravity hooks for '{profile}'."
                     ));
                 }
-                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                Err(e) => {
                     self.status_message = Some(format!("Failed to install hooks: {e}"));
                 }
             }
@@ -6428,6 +6431,52 @@ mod tests {
                 message: None,
             }
         );
+        assert_eq!(app.pending_notifications.len(), 1);
+        app.pending_notifications.clear();
+
+        // Also verify Antigravity hook update transitions live session to Ready & queues notification
+        let mut agy_sess = dummy_session(SessionTool::Antigravity, "conv-agy-1");
+        agy_sess.live_container = Some(RunningContainer {
+            id: "agyctr1".into(),
+            name: "ai-agy-app".into(),
+            image: "my-antigravity-image:latest".into(),
+            status: "Up 1m".into(),
+            tool: Some("antigravity".into()),
+            profile: Some("default".into()),
+            workspace: Some("/tmp/app".into()),
+            workspace_name: Some("app".into()),
+            session_id: Some("conv-agy-1".into()),
+            ssh_enabled: Some(false),
+        });
+        agy_sess.state = SessionState::RunningTool {
+            tool: "run_command".into(),
+        };
+        app.apply_snapshot(vec![], vec![agy_sess], None);
+        assert!(app.pending_notifications.is_empty());
+
+        let mut agy_map = HashMap::new();
+        agy_map.insert(
+            "conv-agy-1".to_string(),
+            HookStatus {
+                session_id: "conv-agy-1".into(),
+                status: "waiting_input".into(),
+                event: "Stop".into(),
+                tool_name: None,
+                notification_type: None,
+                message: None,
+                cwd: Some("/workspace/app".into()),
+                hostname: Some("agyctr1".into()),
+                tmux_session: None,
+                profile: Some("default".into()),
+                updated_at: Some(chrono::Utc::now()),
+            },
+        );
+        assert!(app.apply_hook_states(vec![(
+            SessionTool::Antigravity,
+            "default".to_string(),
+            agy_map
+        )]));
+        assert_eq!(app.all_sessions[0].state, SessionState::WaitingForInput);
         assert_eq!(app.pending_notifications.len(), 1);
         app.pending_notifications.clear();
 

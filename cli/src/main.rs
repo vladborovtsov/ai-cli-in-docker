@@ -12,9 +12,9 @@ use docker::{
     resolve_repo_dir, LaunchOptions, Tool, BUILDABLE_TOOLS,
 };
 use hooks::{
-    codex_hooks_installed, hooks_installed, install_codex_hooks, install_hooks,
-    install_opencode_hooks, opencode_hooks_installed, uninstall_codex_hooks, uninstall_hooks,
-    uninstall_opencode_hooks,
+    agy_hooks_installed, codex_hooks_installed, hooks_installed, install_agy_hooks,
+    install_codex_hooks, install_hooks, install_opencode_hooks, opencode_hooks_installed,
+    uninstall_agy_hooks, uninstall_codex_hooks, uninstall_hooks, uninstall_opencode_hooks,
 };
 use sessions::{format_relative_time, scan_all_sessions, SessionTool};
 use std::env;
@@ -118,7 +118,7 @@ enum Commands {
         target: String,
     },
 
-    /// Manage Claude Code, Codex CLI & OpenCode lifecycle hooks for real-time permission & tool tracking
+    /// Manage Claude Code, Codex CLI, OpenCode & Antigravity CLI lifecycle hooks
     Hooks {
         #[command(subcommand)]
         action: HookAction,
@@ -151,11 +151,12 @@ enum HookToolScope {
     Claude,
     Codex,
     Opencode,
+    Antigravity,
 }
 
 #[derive(Subcommand, Debug)]
 enum HookAction {
-    /// Install tracking hooks into Claude, Codex, and/or OpenCode configs (preserves existing user hooks)
+    /// Install tracking hooks into Claude, Codex, OpenCode, and/or Antigravity configs (preserves existing user hooks)
     Install {
         #[arg(short, long)]
         profile: Option<String>,
@@ -166,7 +167,7 @@ enum HookAction {
         #[arg(long, value_enum, default_value_t = HookToolScope::All)]
         tool: HookToolScope,
     },
-    /// Remove ai-docker tracking hooks from Claude, Codex, and/or OpenCode configs
+    /// Remove ai-docker tracking hooks from Claude, Codex, OpenCode, and/or Antigravity configs
     Uninstall {
         #[arg(short, long)]
         profile: Option<String>,
@@ -386,21 +387,23 @@ fn cmd_hooks(store: &ProfileStore, workspace: &PathBuf, action: HookAction) -> R
     match action {
         HookAction::Status => {
             println!(
-                "{:<16} {:<14} {:<14} {:<14} {}",
-                "PROFILE", "CLAUDE", "CODEX", "OPENCODE", "CONFIG DIR"
+                "{:<16} {:<14} {:<14} {:<14} {:<14} {}",
+                "PROFILE", "CLAUDE", "CODEX", "OPENCODE", "AGY", "CONFIG DIR"
             );
-            println!("{}", "-".repeat(92));
+            println!("{}", "-".repeat(106));
             for profile in store.list_profiles() {
                 let paths = store.profile_paths(&profile);
                 let claude_on = hooks_installed(&paths.claude_config);
                 let codex_on = codex_hooks_installed(&paths.codex_config);
                 let opencode_on = opencode_hooks_installed(&paths.opencode_config);
+                let agy_on = agy_hooks_installed(&paths.antigravity_config);
                 println!(
-                    "{:<16} {:<14} {:<14} {:<14} {}",
+                    "{:<16} {:<14} {:<14} {:<14} {:<14} {}",
                     profile,
                     if claude_on { "Installed" } else { "Not Installed" },
                     if codex_on { "Installed" } else { "Not Installed" },
                     if opencode_on { "Installed" } else { "Not Installed" },
+                    if agy_on { "Installed" } else { "Not Installed" },
                     paths.claude_config.parent().unwrap_or(&paths.claude_config).display()
                 );
             }
@@ -441,6 +444,18 @@ fn cmd_hooks(store: &ProfileStore, workspace: &PathBuf, action: HookAction) -> R
                             .display()
                     );
                 }
+                if matches!(tool, HookToolScope::All | HookToolScope::Antigravity) {
+                    install_agy_hooks(&paths.antigravity_config)?;
+                    println!(
+                        "Installed Antigravity tracking hooks for profile '{}' ({}).",
+                        p,
+                        paths
+                            .antigravity_config
+                            .join("config")
+                            .join("hooks.json")
+                            .display()
+                    );
+                }
             }
         }
         HookAction::Uninstall { profile, all, tool } => {
@@ -462,6 +477,10 @@ fn cmd_hooks(store: &ProfileStore, workspace: &PathBuf, action: HookAction) -> R
                 if matches!(tool, HookToolScope::All | HookToolScope::Opencode) {
                     uninstall_opencode_hooks(&paths.opencode_config)?;
                     println!("Removed ai-docker OpenCode tracking plugin for profile '{p}'.");
+                }
+                if matches!(tool, HookToolScope::All | HookToolScope::Antigravity) {
+                    uninstall_agy_hooks(&paths.antigravity_config)?;
+                    println!("Removed ai-docker Antigravity tracking hooks for profile '{p}'.");
                 }
             }
         }
@@ -490,6 +509,9 @@ fn cmd_profiles(store: &ProfileStore, workspace: &PathBuf, name: Option<String>)
         }
         if opencode_hooks_installed(&paths.opencode_config) {
             enabled_tools.push("opencode");
+        }
+        if agy_hooks_installed(&paths.antigravity_config) {
+            enabled_tools.push("agy");
         }
         let hooks_badge = if enabled_tools.is_empty() {
             String::new()

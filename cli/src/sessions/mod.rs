@@ -407,21 +407,19 @@ fn correlate_containers_and_hooks(
     tool_filter: Option<SessionTool>,
     known_workspaces: &HashMap<String, PathBuf>,
 ) {
-    // Cache hook statuses per (tool, profile) for Claude, Codex, and OpenCode
+    // Cache hook statuses per (tool, profile) across all 4 supported CLIs
     let mut hooks_by_tool_profile: HashMap<(SessionTool, String), HashMap<String, HookStatus>> =
         HashMap::new();
     for s in sessions.iter() {
-        let dir = match s.tool {
-            SessionTool::Claude => Some(store.profile_paths(&s.profile).claude_config),
-            SessionTool::Codex => Some(store.profile_paths(&s.profile).codex_config),
-            SessionTool::OpenCode => Some(store.profile_paths(&s.profile).opencode_config),
-            SessionTool::Antigravity => None,
+        let config_dir = match s.tool {
+            SessionTool::Claude => store.profile_paths(&s.profile).claude_config,
+            SessionTool::Codex => store.profile_paths(&s.profile).codex_config,
+            SessionTool::OpenCode => store.profile_paths(&s.profile).opencode_config,
+            SessionTool::Antigravity => store.profile_paths(&s.profile).antigravity_config,
         };
-        if let Some(config_dir) = dir {
-            hooks_by_tool_profile
-                .entry((s.tool, s.profile.clone()))
-                .or_insert_with(|| load_hook_statuses(&config_dir));
-        }
+        hooks_by_tool_profile
+            .entry((s.tool, s.profile.clone()))
+            .or_insert_with(|| load_hook_statuses(&config_dir));
     }
 
     // Sort indices by updated_at descending so workspace fallback binds to the most recent session
@@ -965,5 +963,62 @@ mod tests {
                 message: None,
             }
         );
+    }
+
+    #[test]
+    fn correlates_antigravity_hook_state_and_live_container() {
+        let tmp = TempDir::new().unwrap();
+        let store = ProfileStore::with_home(tmp.path().to_path_buf());
+        let paths = store.ensure_profile_dirs("default").unwrap();
+        let logs_dir = paths
+            .antigravity_config
+            .join("antigravity-cli")
+            .join("brain")
+            .join("conv-agy-1")
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&logs_dir).unwrap();
+        fs::write(
+            logs_dir.join("transcript.jsonl"),
+            "{\"type\":\"USER_INPUT\",\"userInput\":{\"items\":[{\"text\":\"Check hooks\"}]},\"timestamp\":\"2026-12-16T15:00:00Z\"}\n",
+        )
+        .unwrap();
+
+        let status_dir = crate::hooks::status_dir_path(&paths.antigravity_config);
+        fs::create_dir_all(&status_dir).unwrap();
+        fs::write(
+            status_dir.join("conv-agy-1.json"),
+            serde_json::json!({
+                "session_id": "conv-agy-1",
+                "status": "waiting_input",
+                "event": "Stop",
+                "hostname": "agyctr999",
+                "updated_at": "2026-12-16T16:00:00Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let running = vec![RunningContainer {
+            id: "agyctr999".into(),
+            name: "ai-agy-demo".into(),
+            image: "my-antigravity-image:latest".into(),
+            status: "Up 1m".into(),
+            tool: Some("antigravity".into()),
+            profile: Some("default".into()),
+            workspace: Some("/tmp/demo".into()),
+            workspace_name: Some("demo".into()),
+            session_id: None,
+            ssh_enabled: Some(false),
+        }];
+
+        let sessions = scan_all_sessions(&store, None, None, &running);
+        let s = sessions
+            .iter()
+            .find(|s| s.session_id == "conv-agy-1")
+            .expect("expected antigravity session");
+        assert!(s.is_live());
+        assert_eq!(s.state_source, StateSource::Hook);
+        assert_eq!(s.state, SessionState::WaitingForInput);
     }
 }

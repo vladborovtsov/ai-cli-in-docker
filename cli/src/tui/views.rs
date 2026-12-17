@@ -1510,14 +1510,18 @@ fn terminal_live_badge(app: &App, term: &EmbeddedTerminal) -> TerminalLiveBadge 
             color: Color::Cyan,
             is_perm: false,
         },
-        Some(SessionState::WaitingForInput) | Some(SessionState::Idle) | None => {
-            TerminalLiveBadge {
-                dot: "●",
-                detail_label: "LIVE".to_string(),
-                color: Color::Green,
-                is_perm: false,
-            }
-        }
+        Some(SessionState::WaitingForInput) => TerminalLiveBadge {
+            dot: "●",
+            detail_label: "READY".to_string(),
+            color: Color::Green,
+            is_perm: false,
+        },
+        Some(SessionState::Idle) | None => TerminalLiveBadge {
+            dot: "●",
+            detail_label: "LIVE".to_string(),
+            color: Color::Gray,
+            is_perm: false,
+        },
         Some(SessionState::Ended) => TerminalLiveBadge {
             dot: "●",
             detail_label: "ENDED".to_string(),
@@ -4368,10 +4372,13 @@ mod tests {
             transcript_path: None,
         };
 
+        let mut idle_sess = make_sess("ctr-2", SessionTool::OpenCode, None, None, None, StateSource::Container);
+        idle_sess.state = SessionState::Idle;
+
         app.all_sessions = vec![
             make_sess("ctr-0", SessionTool::Claude, Some("2-line-tabs"), Some("auto-slug"), Some("first prompt"), StateSource::Transcript),
             make_sess("ctr-1", SessionTool::Codex, None, None, Some("Fix   auth\nbug"), StateSource::Transcript),
-            make_sess("ctr-2", SessionTool::OpenCode, None, None, None, StateSource::Container),
+            idle_sess,
         ];
 
         let (chips, ov_left, ov_right) = build_terminal_tab_chips(&app, 0, 120);
@@ -4381,13 +4388,16 @@ mod tests {
         // Line 1: directory name, Line 2: conversation name, Line 3: [profile] / tool · status
         assert!(chips[0].line1_raw.contains("1: ai-cli-in-docker"));
         assert!(chips[0].line2_raw.contains("2-line-tabs"));
-        assert!(chips[0].line3_raw.contains("[work] / claude · LIVE"));
+        assert!(chips[0].line3_raw.contains("[work] / claude · READY"));
+        assert_eq!(chips[0].badge_color, Color::Green);
 
         assert!(chips[1].line2_raw.contains("Fix auth bug"));
-        assert!(chips[1].line3_raw.contains("[default] / codex · LIVE"));
+        assert!(chips[1].line3_raw.contains("[default] / codex · READY"));
+        assert_eq!(chips[1].badge_color, Color::Green);
 
         assert!(chips[2].line2_raw.contains("(new)"));
         assert!(chips[2].line3_raw.contains("[default] / opencode · LIVE"));
+        assert_eq!(chips[2].badge_color, Color::Gray);
 
         for chip in &chips {
             let l1 = fit_cell_text(&chip.line1_raw, chip.rendered_width);

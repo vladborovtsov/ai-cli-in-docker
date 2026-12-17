@@ -181,6 +181,10 @@ fn collect_profile_fingerprints(
             (SessionTool::Claude, status_dir_path(&paths.claude_config)),
             (SessionTool::Codex, status_dir_path(&paths.codex_config)),
             (SessionTool::OpenCode, status_dir_path(&paths.opencode_config)),
+            (
+                SessionTool::Antigravity,
+                status_dir_path(&paths.antigravity_config),
+            ),
         ] {
             if let Some(fp) = status_dir_fingerprint(&dir) {
                 map.insert((tool, profile.clone()), fp);
@@ -204,7 +208,7 @@ fn poll_changed_hook_statuses(
                 SessionTool::Claude => &paths.claude_config,
                 SessionTool::Codex => &paths.codex_config,
                 SessionTool::OpenCode => &paths.opencode_config,
-                SessionTool::Antigravity => continue,
+                SessionTool::Antigravity => &paths.antigravity_config,
             };
             let hooks = load_hook_statuses(config_dir);
             updates.push((*tool, profile.clone(), hooks));
@@ -509,5 +513,30 @@ mod tests {
         assert_eq!(oc_changed.len(), 1);
         assert_eq!(oc_changed[0].0, SessionTool::OpenCode);
         assert_eq!(oc_changed[0].2.get("ses_oc_1").unwrap().status, "waiting_input");
+
+        // Write an Antigravity hook status JSON file -> detected with SessionTool::Antigravity
+        let agy_status_dir = status_dir_path(&paths.antigravity_config);
+        fs::create_dir_all(&agy_status_dir).unwrap();
+        fs::write(
+            agy_status_dir.join("conv-1.json"),
+            json!({
+                "session_id": "conv-1",
+                "status": "tool_use",
+                "event": "PreToolUse",
+                "tool_name": "run_command",
+                "profile": "default",
+                "hostname": "ai-agy-1"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let agy_changed = poll_changed_hook_statuses(&store, &mut fingerprints);
+        assert_eq!(agy_changed.len(), 1);
+        assert_eq!(agy_changed[0].0, SessionTool::Antigravity);
+        assert_eq!(
+            agy_changed[0].2.get("conv-1").unwrap().tool_name.as_deref(),
+            Some("run_command")
+        );
     }
 }

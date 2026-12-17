@@ -18,7 +18,7 @@ Notable changes introduced on the `rust` branch (`cli/` — the cross-platform `
     - **Claude Code**: `projects/**/*.jsonl` + `sessions-index.json` (including `/rename` custom titles & slugs) + optional non-destructive lifecycle hooks (`ai-docker hooks install`) for real-time tool & permission alerts (`WaitingPermission`).
     - **OpenAI Codex**: Modern & legacy `sessions/**/rollout-*.jsonl` (prompts, tool calls, token totals, git branch, `cwd`), automatically filtering blank empty sessions while retaining live/titled ones, plus optional native **`hooks.json`** + **`[hooks.state]`** lifecycle hooks (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PermissionRequest`, `Stop`, `Interrupt`, `SessionEnd`) for real-time `[PERM!]` / `[READY]` tracking and notifications.
     - **OpenCode**: Read-only `opencode.db` SQLite queries + WAL invalidation + legacy JSON session fallback, plus optional zero-dependency local ES module plugin (`/root/.config/opencode/plugins/ai-docker-hook.js`) tracking `permission.asked`, `question.asked`, `tool.execute.before`/`after`, `session.status`, `session.idle`, and `session.deleted` for real-time `[PERM!]` / `[READY]` badges and notifications.
-    - **Antigravity CLI**: `brain/**/transcript.jsonl` + `cache/last_conversations.json`.
+    - **Antigravity CLI**: `brain/**/transcript.jsonl` (unwrapping `<USER_REQUEST>` XML tags and accumulating token counts from `PLANNER_RESPONSE`) + `cache/conversation_metadata.json` (auto-generated titles, previews, and workspace URIs) + `cache/last_conversations.json`, plus optional lifecycle hooks (`/root/.gemini/config/hooks.json` tracking `SessionStart`, `PreInvocation`, `PreToolUse` including `ask_question` → `[PERM: Question]`, `PostToolUse`, and `Stop`) for real-time tool/ready tracking and notifications.
   - Collapsible grouping (`g` cycles `Workspace` / `Profile` / `Tool` / `Flat`; `z` folds/unfolds all; `←`/`→`/`Space` expands/collapses).
   - Filter stack: **Status filter** (`f`: `All` / `Live Only` / `Current Workspace`), **Tool filter** (`t`), **Project Scope** (`p` or jumped from Tab 3 `s`), and live incremental multi-word **`/` search**.
   - Resumes historical sessions (`Enter`, `A`/`D` for Claude Auto/Dangerous, `w` for **Resume in Another Directory** when host dirs move or go missing) and re-attaches directly to already-running containers (`Enter` / `a`).
@@ -26,10 +26,10 @@ Notable changes introduced on the `rust` branch (`cli/` — the cross-platform `
   - Collapsible grouping for recent projects (`g`: `Profile` / `Parent Dir` / `Flat`), pinning the active profile first and showing per-profile AI hook badges.
   - Inline per-project session badges (`· N sess` / `· N sess · M live`) and a live right-bottom **Project Sessions Preview** panel.
   - Press **`s`** on any highlighted project to open **Tab 2** pre-scoped to that project; press **`/`** to search recent projects incrementally.
-  - Manage profiles (`n` to create, `Enter` to activate) and toggle Claude + Codex + OpenCode tracking hooks per profile (`H`).
+  - Manage profiles (`n` to create, `Enter` to activate) and toggle Claude + Codex + OpenCode + Antigravity tracking hooks per profile (`H`).
 - **Tab 4 — `Terminal` (Embedded PTY Workspace)**:
   - Embeds live `docker exec -it ... tmux attach` sessions directly inside the TUI using `portable-pty` and `vt100` (`10,000`-line host scrollback buffer).
-  - **Three-line terminal tabs bar**: each tab chip shows status dot, index, and **directory name** on Line 1, **conversation name** on Line 2, and **`[profile] / <tool> · <status>`** on Line 3 (with aligned cell widths and sliding overflow around the active tab).
+  - **Three-line terminal tabs bar**: each tab chip shows status dot, index, and **directory name** on Line 1, **conversation name** on Line 2, and **`[profile] / <tool> · <status>`** on Line 3 (showing green `READY` when waiting for input vs gray `LIVE` when idle across all tools, with aligned cell widths and sliding overflow around the active tab).
   - Supports multi-tab terminal multiplexing, **`Ctrl+]` Quick-Switch modal** (showing per-tab live/permission badges, branch, `[SSH: ON/OFF]`, and `1-9` jump), **`Ctrl+\` / `F12`** Manager/Terminal flip, **`Ctrl+2/6` / `F10/F11`** (`Ctrl+PgUp/PgDn`, `Alt+Left/Right`) prev/next tab cycling, and **`Ctrl+Alt+W`** / clean detach close.
   - **Live terminal resize propagation**, full-viewport startup restore sizing (`terminal.size()` sampled before auto-restore + detached PID 1 `tmux` `ignore-size` isolation), UTF-8 + DEC Special Graphics (`ESC ( 0`) box-drawing translation, and protocol-aware **mouse capture** (`F9` / `Ctrl+_` switches to `[SEL MODE]` for native drag selection).
   - **Native Bracketed Paste Mode** (`EnableBracketedPaste` + `DECSET ?2004h` tracking + chunked `4096`-byte FIFO PTY writer queue) so huge multiline clipboard pastes arrive atomically as `[Pasted text ...]` in Claude Code instead of splitting into multiple Enter-submitted messages. Also handles paste into `/` search and modal text inputs.
@@ -37,7 +37,7 @@ Notable changes introduced on the `rust` branch (`cli/` — the cross-platform `
     - Dropping or pasting existing host file path(s) into Tab 4 automatically rewrites paths already inside the workspace to `/workspace/<name>/...`, and copies external files (up to `50 MB`) asynchronously into disposable `/tmp/ai-docker-paste/` via `docker cp`.
     - Pressing **`Ctrl+V`** (or explicit **`F7`** / **`Ctrl+Alt+V`**) in Tab 4 extracts system clipboard image data (PNG/TIFF via native OS clipboard tools), stages it into `/tmp/ai-docker-paste/clipboard-*.png` in the background, and injects the container path via bracketed paste (passing raw `Ctrl+V` untouched when no image is on the clipboard).
   - **Low-CPU Idle & Adaptive Tab 4 Background Sync**:
-    - While working on Tab 4 (`Terminal`), `RefreshWorker` switches to two-tier adaptive sync: lightweight `stat`-gated Claude hook badge polling (`[PERM!]`, `[TOOL]`, `[THINK]`, `[LIVE]`) without running `docker ps` or transcript/SQLite scans, paired with throttled full Docker snapshots (auto-refreshing immediately when returning to Manager tabs `1–3`).
+    - While working on Tab 4 (`Terminal`), `RefreshWorker` switches to two-tier adaptive sync: lightweight `stat`-gated hook badge polling (`[PERM!]`, `[TOOL]`, `[THINK]`, `[READY]`, `[LIVE]`) without running `docker ps` or transcript/SQLite scans, paired with throttled full Docker snapshots (auto-refreshing immediately when returning to Manager tabs `1–3`).
     - Added dirty-gated Tab 4 rendering (`EmbeddedTerminal::take_dirty()`) so idle terminal views skip redundant 60 Hz redraws until new PTY output, user input, resize, scroll, or badge changes occur.
 
 #### 2. Per-Container SSH Isolation & Bottom-Line Indicator (`Ctrl+]` → `s`)
@@ -63,7 +63,7 @@ Notable changes introduced on the `rust` branch (`cli/` — the cross-platform `
   - `ai-docker sessions [--profile] [--tool] [--live] [--json] [-n <limit>]`
   - `ai-docker launch <tool> [--resume <id>] [-c|--continue-recent] [--ssh|--no-ssh] [--dry-run]`
   - `ai-docker attach <id-or-session>`
-  - `ai-docker hooks <install|uninstall|status> [--tool all|claude|codex|opencode] [--profile] [--all]`
+  - `ai-docker hooks <install|uninstall|status> [--tool all|claude|codex|opencode|antigravity] [--profile] [--all]`
   - `ai-docker profiles [name]`
   - `ai-docker build <claude|antigravity|codex|opencode|all> [--no-cache] [--repo-dir]`
 

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 pub const HOOK_SCRIPT_NAME: &str = "ai-docker-hook.sh";
 pub const HOOK_CONTAINER_PATH: &str = "/root/.claude/ai-docker-hook.sh";
 pub const CODEX_HOOK_CONTAINER_PATH: &str = "/root/.codex/ai-docker-hook.sh";
+pub const AGY_HOOK_CONTAINER_PATH: &str = "/root/.gemini/ai-docker-hook.sh";
 pub const STATUS_DIR_NAME: &str = "ai-docker-status";
 pub const OPENCODE_PLUGIN_DIR_NAME: &str = "plugins";
 pub const OPENCODE_PLUGIN_FILE_NAME: &str = "ai-docker-hook.js";
@@ -218,39 +219,53 @@ const CODEX_HOOK_SPECS: &[HookEventSpec] = &[
     },
 ];
 
-/// Hook script executed inside Claude or Codex containers by CLI lifecycle hooks.
+/// Hook script executed inside Claude, Codex, or Antigravity containers by CLI lifecycle hooks.
 /// Uses `jq` (preinstalled via apt-packages-common) and writes atomic JSON snapshots
 /// into `<config_dir>/ai-docker-status/<session_id>.json`.
-/// Always exits 0 so it never blocks or disrupts the CLI.
+/// Always exits 0 so it never blocks or disrupts the CLI (emits `{}` stdout for Antigravity).
 const HOOK_SCRIPT_CONTENT: &str = r#"#!/usr/bin/env bash
-# Managed by ai-docker — tracks live Claude Code & Codex CLI session state for host monitoring.
+# Managed by ai-docker — tracks live Claude Code, Codex CLI & Antigravity CLI session state.
 set -u
 
 EVENT="${1:-unknown}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 STATUS_DIR="${AI_DOCKER_STATUS_DIR:-${SCRIPT_DIR}/ai-docker-status}"
-mkdir -p "$STATUS_DIR" 2>/dev/null || exit 0
+
+IS_AGY=0
+case "$SCRIPT_DIR" in
+  /root/.gemini|*/antigravity-cli-docker-config) IS_AGY=1 ;;
+esac
+finish() {
+  [ "$IS_AGY" = "1" ] && printf '{}\n'
+  exit 0
+}
+
+mkdir -p "$STATUS_DIR" 2>/dev/null || finish
 
 INPUT="$(cat 2>/dev/null || true)"
-[ -z "$INPUT" ] && exit 0
+[ -z "$INPUT" ] && finish
 
 if ! command -v jq >/dev/null 2>&1; then
-  exit 0
+  finish
 fi
 
-SESSION_ID="$(printf '%s' "$INPUT" | jq -r '.session_id // .thread_id // .conversation_id // empty' 2>/dev/null || true)"
+AGY_CONV_ID="$(printf '%s' "$INPUT" | jq -r '.conversationId // empty' 2>/dev/null || true)"
+[ -n "$AGY_CONV_ID" ] && IS_AGY=1
+
+SESSION_ID="$(printf '%s' "$INPUT" | jq -r '.session_id // .thread_id // .conversation_id // .conversationId // empty' 2>/dev/null || true)"
 [ -z "$SESSION_ID" ] && SESSION_ID="${CODEX_SESSION_ID:-}"
-[ -z "$SESSION_ID" ] && exit 0
+[ -z "$SESSION_ID" ] && finish
 # Sanitize session_id so it is always a safe filename
 SAFE_ID="$(printf '%s' "$SESSION_ID" | tr -cd 'A-Za-z0-9._-')"
-[ -z "$SAFE_ID" ] && exit 0
+[ -z "$SAFE_ID" ] && finish
 
-HOOK_EVENT="$(printf '%s' "$INPUT" | jq -r '.hook_event_name // empty' 2>/dev/null || true)"
+HOOK_EVENT="$(printf '%s' "$INPUT" | jq -r '.hook_event_name // .hookEventName // empty' 2>/dev/null || true)"
 [ -z "$HOOK_EVENT" ] && HOOK_EVENT="$EVENT"
-TOOL_NAME="$(printf '%s' "$INPUT" | jq -r '.tool_name // empty' 2>/dev/null || true)"
+TOOL_NAME="$(printf '%s' "$INPUT" | jq -r '.tool_name // .toolCall.name // empty' 2>/dev/null || true)"
 NOTIF_TYPE="$(printf '%s' "$INPUT" | jq -r '.notification_type // empty' 2>/dev/null || true)"
 MESSAGE="$(printf '%s' "$INPUT" | jq -r '.message // empty' 2>/dev/null || true)"
-CWD="$(printf '%s' "$INPUT" | jq -r '.cwd // .workspace_cwd // empty' 2>/dev/null || true)"
+CWD="$(printf '%s' "$INPUT" | jq -r '.cwd // .workspace_cwd // (.workspacePaths[0] // empty)' 2>/dev/null || true)"
+TERM_REASON="$(printf '%s' "$INPUT" | jq -r '.terminationReason // empty' 2>/dev/null || true)"
 NOW="$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || true)"
 HOST_ID="$(hostname 2>/dev/null || true)"
 
@@ -259,11 +274,16 @@ case "$HOOK_EVENT" in
   SessionStart|Interrupt)
     STATUS="idle"
     ;;
-  UserPromptSubmit|PostToolUse)
+  UserPromptSubmit|PostToolUse|PreInvocation|PostInvocation)
     STATUS="thinking"
     ;;
   PreToolUse)
-    STATUS="tool_use"
+    if [ "$IS_AGY" = "1" ] && [ "$TOOL_NAME" = "ask_question" ]; then
+      STATUS="waiting_permission"
+      TOOL_NAME="Question"
+    else
+      STATUS="tool_use"
+    fi
     ;;
   PermissionRequest)
     STATUS="waiting_permission"
@@ -282,7 +302,11 @@ case "$HOOK_EVENT" in
     esac
     ;;
   Stop)
-    STATUS="waiting_input"
+    if [ "$TERM_REASON" = "USER_CANCELED" ]; then
+      STATUS="idle"
+    else
+      STATUS="waiting_input"
+    fi
     ;;
   SessionEnd)
     STATUS="ended"
@@ -318,7 +342,7 @@ jq -n \
     updated_at: (if $updated_at == "" then null else $updated_at end)
   }' > "$TMP_FILE" 2>/dev/null && mv "$TMP_FILE" "$OUT_FILE" 2>/dev/null || rm -f "$TMP_FILE" 2>/dev/null
 
-exit 0
+finish
 "#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -362,6 +386,10 @@ pub fn opencode_plugin_path(opencode_config_dir: &Path) -> PathBuf {
         .join(OPENCODE_PLUGIN_FILE_NAME)
 }
 
+pub fn agy_hooks_json_path(agy_config_dir: &Path) -> PathBuf {
+    agy_config_dir.join("config").join("hooks.json")
+}
+
 pub fn hooks_installed(claude_config_dir: &Path) -> bool {
     check_hooks_installed(claude_config_dir, &settings_json_path(claude_config_dir), HOOK_CONTAINER_PATH)
 }
@@ -380,6 +408,14 @@ pub fn opencode_hooks_installed(opencode_config_dir: &Path) -> bool {
         return false;
     };
     content.contains(OPENCODE_PLUGIN_MARKER)
+}
+
+pub fn agy_hooks_installed(agy_config_dir: &Path) -> bool {
+    check_hooks_installed(
+        agy_config_dir,
+        &agy_hooks_json_path(agy_config_dir),
+        AGY_HOOK_CONTAINER_PATH,
+    )
 }
 
 fn check_hooks_installed(config_dir: &Path, json_path: &Path, container_script: &str) -> bool {
@@ -560,6 +596,85 @@ pub fn uninstall_opencode_hooks(opencode_config_dir: &Path) -> Result<()> {
             .with_context(|| format!("Failed to remove {}", plugin_path.display()))?;
     }
     Ok(())
+}
+
+/// Installs the Antigravity CLI hook script and merges the named `"ai-docker"` hook entry
+/// into `<agy_config_dir>/config/hooks.json` (`/root/.gemini/config/hooks.json`), preserving
+/// any existing user-defined top-level named hooks.
+pub fn install_agy_hooks(agy_config_dir: &Path) -> Result<()> {
+    write_hook_script(agy_config_dir)?;
+    let hooks_path = agy_hooks_json_path(agy_config_dir);
+    if let Some(parent) = hooks_path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create {}", parent.display()))?;
+    }
+
+    let mut root = load_settings_object(&hooks_path)?;
+    let agy_entry = json!({
+        "SessionStart": [
+            {
+                "type": "command",
+                "command": format!("bash {AGY_HOOK_CONTAINER_PATH} SessionStart"),
+                "timeout": 5
+            }
+        ],
+        "PreInvocation": [
+            {
+                "type": "command",
+                "command": format!("bash {AGY_HOOK_CONTAINER_PATH} PreInvocation"),
+                "timeout": 5
+            }
+        ],
+        "PreToolUse": [
+            {
+                "matcher": "*",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": format!("bash {AGY_HOOK_CONTAINER_PATH} PreToolUse"),
+                        "timeout": 5
+                    }
+                ]
+            }
+        ],
+        "PostToolUse": [
+            {
+                "matcher": "*",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": format!("bash {AGY_HOOK_CONTAINER_PATH} PostToolUse"),
+                        "timeout": 5
+                    }
+                ]
+            }
+        ],
+        "Stop": [
+            {
+                "type": "command",
+                "command": format!("bash {AGY_HOOK_CONTAINER_PATH} Stop"),
+                "timeout": 5
+            }
+        ]
+    });
+    root.insert("ai-docker".to_string(), agy_entry);
+    write_settings_atomic(&hooks_path, &Value::Object(root))
+}
+
+/// Removes the ai-docker named hook from `<agy_config_dir>/config/hooks.json`
+/// and deletes `<agy_config_dir>/ai-docker-hook.sh`, leaving sibling user hooks intact.
+pub fn uninstall_agy_hooks(agy_config_dir: &Path) -> Result<()> {
+    let script_path = hook_script_path(agy_config_dir);
+    if script_path.exists() {
+        let _ = fs::remove_file(&script_path);
+    }
+    let hooks_path = agy_hooks_json_path(agy_config_dir);
+    if !hooks_path.is_file() {
+        return Ok(());
+    }
+    let mut root = load_settings_object(&hooks_path)?;
+    root.remove("ai-docker");
+    write_settings_atomic(&hooks_path, &Value::Object(root))
 }
 
 fn is_managed_codex_trust_header(trimmed_line: &str) -> bool {
@@ -882,5 +997,56 @@ mod tests {
         assert!(!opencode_hooks_installed(oc_dir));
         assert!(!opencode_plugin_path(oc_dir).exists());
         assert!(user_plugin.is_file());
+    }
+
+    #[test]
+    fn install_and_uninstall_agy_hooks_preserve_existing_named_hooks() {
+        let tmp = TempDir::new().unwrap();
+        let agy_dir = tmp.path();
+        let hooks_path = agy_hooks_json_path(agy_dir);
+        fs::create_dir_all(hooks_path.parent().unwrap()).unwrap();
+
+        let initial = json!({
+            "user-linter": {
+                "PostToolUse": [
+                    {
+                        "matcher": "edit_file",
+                        "hooks": [{ "type": "command", "command": "./lint.sh", "timeout": 10 }]
+                    }
+                ]
+            }
+        });
+        fs::write(&hooks_path, serde_json::to_string_pretty(&initial).unwrap()).unwrap();
+
+        assert!(!agy_hooks_installed(agy_dir));
+        install_agy_hooks(agy_dir).unwrap();
+        assert!(agy_hooks_installed(agy_dir));
+        assert!(hook_script_path(agy_dir).is_file());
+
+        // Idempotent reinstall + preserves user named hook + exact flat vs matcher-grouped structure
+        install_agy_hooks(agy_dir).unwrap();
+        let parsed: Value =
+            serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        assert!(parsed.get("user-linter").is_some());
+        let managed = parsed.get("ai-docker").unwrap();
+        assert!(managed["SessionStart"].as_array().unwrap()[0]
+            .get("command")
+            .is_some());
+        assert!(managed["Stop"].as_array().unwrap()[0]
+            .get("command")
+            .is_some());
+        assert_eq!(managed["PreToolUse"][0]["matcher"], "*");
+        assert!(managed["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains(AGY_HOOK_CONTAINER_PATH));
+
+        uninstall_agy_hooks(agy_dir).unwrap();
+        assert!(!agy_hooks_installed(agy_dir));
+        assert!(!hook_script_path(agy_dir).exists());
+        let after: Value =
+            serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        assert!(after.get("ai-docker").is_none());
+        assert!(after.get("user-linter").is_some());
     }
 }
