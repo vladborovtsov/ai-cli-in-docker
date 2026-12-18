@@ -20,3 +20,7 @@ This repository provides wrapper scripts (`ai-docker.sh` / `activate.sh` for Uni
 ## 4. Shell / PowerShell Feature Parity
 - Keep Unix/macOS helper scripts (`ai-docker.sh`) and Windows PowerShell helper scripts (`ai-docker.ps1`) functionally aligned.
 - Any change to workspace directory tracking, config management, or container configuration should be implemented across both platforms.
+
+## 5. Changelog Maintenance (`CHANGELOG.md`)
+- **Update on User-Facing Changes**: Whenever implementing new features, CLI/TUI commands, hotkeys, configuration options, or bugfixes compared to the base branch (`master`), update `CHANGELOG.md` under `## [Unreleased]` before finishing or committing.
+- **Keep Entries User- & PR-Ready**: Group entries cleanly by feature area for end users and PR notes, folding refinements to unreleased work into the corresponding feature entry rather than listing internal follow-up fixes separately.
