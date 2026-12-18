@@ -30,7 +30,7 @@ Notable changes introduced on the `rust` branch (`cli/` — the cross-platform `
 - **Tab 4 — `Terminal` (Embedded PTY Workspace)**:
   - Embeds live `docker exec -it ... tmux attach` sessions directly inside the TUI using `portable-pty` and `vt100` (`10,000`-line host scrollback buffer).
   - **Three-line terminal tabs bar**: each tab chip shows status dot, index, and **directory name** on Line 1, **conversation name** on Line 2, and **`[profile] / <tool> · <status>`** on Line 3 (showing green `READY` when waiting for input vs gray `LIVE` when idle across all tools, with aligned cell widths and sliding overflow around the active tab).
-  - Supports multi-tab terminal multiplexing, **`Ctrl+]` Quick-Switch modal** (showing per-tab live/permission badges, branch, `[SSH: ON/OFF]`, and `1-9` jump), **`Ctrl+\` / `F12`** Manager/Terminal flip, **`Ctrl+2/6` / `F10/F11`** (`Ctrl+PgUp/PgDn`, `Alt+Left/Right`) prev/next tab cycling, and **`Ctrl+Alt+W`** / clean detach close.
+  - Supports multi-tab terminal multiplexing, **`F8` / `Ctrl+Q` Quick-Switch modal** (showing per-tab live/permission badges, branch, `[SSH: ON/OFF]`, and `1-9` jump, leaving `Ctrl+]` free for Claude Code CLI), **`Ctrl+\` / `F12`** Manager/Terminal flip, **`Ctrl+2/6` / `F10/F11`** (`Ctrl+PgUp/PgDn`, `Alt+Left/Right`) prev/next tab cycling, and **`Ctrl+Alt+W`** / clean detach close.
   - **Live terminal resize propagation**, full-viewport startup restore sizing (`terminal.size()` sampled before auto-restore + detached PID 1 `tmux` `ignore-size` isolation), UTF-8 + DEC Special Graphics (`ESC ( 0`) box-drawing translation, and protocol-aware **mouse capture** (`F9` / `Ctrl+_` switches to `[SEL MODE]` for native drag selection).
   - **Native Bracketed Paste Mode** (`EnableBracketedPaste` + `DECSET ?2004h` tracking + chunked `4096`-byte FIFO PTY writer queue) so huge multiline clipboard pastes arrive atomically as `[Pasted text ...]` in Claude Code instead of splitting into multiple Enter-submitted messages. Also handles paste into `/` search and modal text inputs.
   - **Host File Drag-and-Drop & Clipboard Screenshot Paste**:
@@ -40,10 +40,10 @@ Notable changes introduced on the `rust` branch (`cli/` — the cross-platform `
     - While working on Tab 4 (`Terminal`), `RefreshWorker` switches to two-tier adaptive sync: lightweight `stat`-gated hook badge polling (`[PERM!]`, `[TOOL]`, `[THINK]`, `[READY]`, `[LIVE]`) without running `docker ps` or transcript/SQLite scans, paired with throttled full Docker snapshots (auto-refreshing immediately when returning to Manager tabs `1–3`).
     - Added dirty-gated Tab 4 rendering (`EmbeddedTerminal::take_dirty()`) so idle terminal views skip redundant 60 Hz redraws until new PTY output, user input, resize, scroll, or badge changes occur.
 
-#### 2. Per-Container SSH Isolation & Bottom-Line Indicator (`Ctrl+]` → `s`)
+#### 2. Per-Container SSH Isolation & Bottom-Line Indicator (`F8` / `Ctrl+Q` → `s`)
 - Tracks `ai-docker.ssh=true|false` container labels (and inspects `Config/Env` / mounts for legacy containers).
 - Displays a flush-right **`[SSH: ON]`** / **`[SSH: OFF]`** indicator in both Tab 4 and Manager Tab footers.
-- Containers with SSH OFF mount no host SSH socket at all; toggling SSH from **`Ctrl+]` → `s`** prompts for confirmation, persists the workspace SSH setting, cleanly stops & relaunches the container with the resumed session, and re-attaches in place at the same Tab 4 slot.
+- Containers with SSH OFF mount no host SSH socket at all; toggling SSH from **`F8` / `Ctrl+Q` → `s`** prompts for confirmation, persists the workspace SSH setting, cleanly stops & relaunches the container with the resumed session, and re-attaches in place at the same Tab 4 slot.
 
 #### 3. Session Suspend / Restore & `o` Options Modal
 - Interactive **`o` Options Modal** persisting settings in `~/.ai-docker-profiles/options.json`:

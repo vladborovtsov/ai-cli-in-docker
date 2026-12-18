@@ -1338,7 +1338,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     let mut help = format!("{base_help} | {mouse_hint}");
     if !app.terminals.is_empty() && app.tab != Tab::Terminal {
         help.push_str(&format!(
-            " | Ctrl+\\/F12: Terminal ({}) | Ctrl+]: Tabs",
+            " | Ctrl+\\/F12: Terminal ({}) | F8/Ctrl+Q: Tabs",
             app.terminals.len()
         ));
     }
@@ -1781,6 +1781,7 @@ fn render_embedded_terminal_workspace(frame: &mut Frame, app: &App, modal_open: 
         }
     }
 
+    let switch_hint = "F8/Ctrl+Q: Switch / SSH";
     let right1_len: usize = right_line1_spans
         .iter()
         .map(|s| s.content.chars().count())
@@ -1790,7 +1791,9 @@ fn render_embedded_terminal_workspace(frame: &mut Frame, app: &App, modal_open: 
         .get(active_idx)
         .map(|t| t.workspace_display.clone())
         .unwrap_or_default();
-    let right_col_width = (right1_len.max(ws_hint.chars().count().min(36) + 1))
+    let right_col_width = right1_len
+        .max(switch_hint.chars().count() + 1)
+        .max(ws_hint.chars().count().min(36) + 1)
         .min((chunks[0].width as usize) / 3) as u16;
 
     let top_cols = Layout::default()
@@ -1941,7 +1944,7 @@ fn render_embedded_terminal_workspace(frame: &mut Frame, app: &App, modal_open: 
         );
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                "Ctrl+]: Switch / SSH",
+                switch_hint,
                 Style::default().fg(Color::DarkGray),
             )))
             .style(Style::default().bg(Color::Black))
@@ -2011,7 +2014,7 @@ fn render_embedded_terminal_workspace(frame: &mut Frame, app: &App, modal_open: 
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                " | Ctrl+]: Switch/SSH | Ctrl+2/6 or F10/F11: Prev/Next | Ctrl+Alt+W: Close | ",
+                " | F8/Ctrl+Q: Switch/SSH | Ctrl+2/6 or F10/F11: Prev/Next | Ctrl+Alt+W: Close | ",
                 Style::default().fg(Color::DarkGray),
             ),
         ];
@@ -2384,7 +2387,7 @@ fn render_terminal_switcher_modal(
 
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "Enter / 1-9: Switch | s: SSH (restart) | Tab / Ctrl+]: Next | Esc: Close",
+        "Enter / 1-9: Switch | s: SSH (restart) | Tab / F8: Next | Esc: Close",
         Style::default().fg(Color::DarkGray),
     )));
 
@@ -2393,7 +2396,7 @@ fn render_terminal_switcher_modal(
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Cyan))
-                .title(" Attached Terminals (Ctrl+]) "),
+                .title(" Attached Terminals (F8 / Ctrl+Q) "),
         )
         .wrap(Wrap { trim: false });
     frame.render_widget(widget, area);

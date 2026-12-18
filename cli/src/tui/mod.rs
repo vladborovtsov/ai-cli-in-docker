@@ -1232,7 +1232,7 @@ impl App {
             return self.handle_terminal_switcher_key(key);
         }
 
-        // Open Terminal Quick-Switch modal with Ctrl+] from any tab when terminals are open
+        // Open Terminal Quick-Switch modal with F8 / Ctrl+Q from any tab when terminals are open
         if is_switcher_key {
             self.open_terminal_switcher();
             return None;
@@ -1808,12 +1808,7 @@ impl App {
             return;
         }
         let active = self.active_terminal_idx.min(len - 1);
-        let selected = if self.tab == Tab::Terminal && len > 1 {
-            (active + 1) % len
-        } else {
-            active
-        };
-        self.terminal_switcher_modal = Some(TerminalSwitcherModal { selected });
+        self.terminal_switcher_modal = Some(TerminalSwitcherModal { selected: active });
     }
 
     fn handle_terminal_switcher_key(&mut self, key: KeyEvent) -> Option<UiEffect> {
@@ -4514,9 +4509,10 @@ fn is_terminal_toggle_key(key: KeyEvent) -> bool {
 }
 
 fn is_terminal_switcher_key(key: KeyEvent) -> bool {
-    // Note: on Unix terminals without Kitty/CSI-u, crossterm decodes raw 0x1d (Ctrl+]) as Ctrl+'5'.
-    key.modifiers.contains(KeyModifiers::CONTROL)
-        && matches!(key.code, KeyCode::Char(']') | KeyCode::Char('5'))
+    key.code == KeyCode::F(8)
+        || (key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q')))
 }
 
 fn is_terminal_next_key(key: KeyEvent) -> bool {
@@ -5501,8 +5497,8 @@ mod tests {
         let store = ProfileStore::with_home(home);
         let mut app = App::new(store, ws.clone(), Tab::Sessions);
 
-        // No open terminals yet -> Ctrl+] sets helpful status without opening modal
-        app.handle_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::CONTROL));
+        // No open terminals yet -> F8 sets helpful status without opening modal
+        app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
         assert!(app.terminal_switcher_modal.is_none());
         assert!(app.status_message.as_deref().unwrap().contains("No open terminal"));
 
@@ -5549,40 +5545,54 @@ mod tests {
         assert_eq!(app.active_terminal_idx, 2);
         app.active_terminal_idx = 0;
 
-        // Ctrl+] (crossterm raw 0x1d -> Ctrl+'5') opens switcher pre-selecting next terminal (1)
+        // Ctrl+] and raw 0x1d (Ctrl+5) must NOT open the switcher on Tab 4 so Claude Code receives Ctrl+]
+        app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL));
+        assert!(app.terminal_switcher_modal.is_none());
         app.handle_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::CONTROL));
+        assert!(app.terminal_switcher_modal.is_none());
+
+        // F8 opens switcher highlighting the currently active terminal (0)
+        app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
+        assert_eq!(app.terminal_switcher_modal.as_ref().unwrap().selected, 0);
+
+        // Stepping via F8 / Ctrl+Q / Tab / Shift+Tab wraps cleanly
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+        assert_eq!(app.terminal_switcher_modal.as_ref().unwrap().selected, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.terminal_switcher_modal.as_ref().unwrap().selected, 2);
+        app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
         assert_eq!(app.terminal_switcher_modal.as_ref().unwrap().selected, 1);
 
-        // Stepping via Ctrl+] / Tab / Shift+Tab wraps cleanly
-        app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL));
-        assert_eq!(app.terminal_switcher_modal.as_ref().unwrap().selected, 2);
-        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        assert_eq!(app.terminal_switcher_modal.as_ref().unwrap().selected, 0);
-        app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
-        assert_eq!(app.terminal_switcher_modal.as_ref().unwrap().selected, 2);
-
-        // Enter selects idx 2 and closes modal
+        // Enter selects idx 1 and closes modal
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(app.terminal_switcher_modal.is_none());
-        assert_eq!(app.active_terminal_idx, 2);
+        assert_eq!(app.active_terminal_idx, 1);
         assert_eq!(app.tab, Tab::Terminal);
 
-        // Switch back to Sessions via Ctrl+\, open switcher with Ctrl+], and jump directly to tab 2 via '2'
+        // Switch back to Sessions via Ctrl+\, open switcher with Ctrl+Q, and jump directly to tab 3 via '3'
         app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::CONTROL));
         assert_eq!(app.tab, Tab::Sessions);
-        app.handle_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::CONTROL));
-        assert_eq!(app.terminal_switcher_modal.as_ref().unwrap().selected, 2);
-        app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+        assert_eq!(app.terminal_switcher_modal.as_ref().unwrap().selected, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
         assert!(app.terminal_switcher_modal.is_none());
         assert_eq!(app.tab, Tab::Terminal);
-        assert_eq!(app.active_terminal_idx, 1);
+        assert_eq!(app.active_terminal_idx, 2);
+
+        // Plain 'q' on Sessions tab still triggers quit, NOT switcher
+        app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::CONTROL));
+        assert_eq!(app.tab, Tab::Sessions);
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert!(app.should_quit || app.lifecycle_modal.is_some());
+        app.should_quit = false;
+        app.lifecycle_modal = None;
 
         // Esc dismisses switcher without changing active tab
-        app.handle_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
         assert!(app.terminal_switcher_modal.is_some());
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.terminal_switcher_modal.is_none());
-        assert_eq!(app.active_terminal_idx, 1);
+        assert_eq!(app.active_terminal_idx, 2);
 
         // Verify per-tab live session state correlation by container ID prefix
         let mut sess = dummy_session(SessionTool::Claude, "s-perm");
@@ -5967,12 +5977,14 @@ mod tests {
 
         assert!(!app.terminal_ssh_enabled(&app.terminals[0]));
 
-        // F8 must NOT be intercepted in Tab 4
-        app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
+        // Ctrl+] / Ctrl+5 must pass through untouched in Tab 4
+        app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL));
+        assert!(!app.has_modal_open());
+        app.handle_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::CONTROL));
         assert!(!app.has_modal_open());
 
-        // Ctrl+] opens terminal switcher, 's' opens RestartSshConfirm targeting ON
-        app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL));
+        // F8 opens terminal switcher, 's' opens RestartSshConfirm targeting ON
+        app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
         assert!(app.terminal_switcher_modal.is_some());
 
         app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
