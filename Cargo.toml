@@ -1,0 +1,26 @@
+[package]
+name = "ai-docker"
+version = "0.1.0"
+edition = "2021"
+description = "Cross-platform CLI & TUI for running AI CLIs (Claude Code, OpenAI Codex, OpenCode, Antigravity) in Docker with external session tracking"
+readme = "README.md"
+repository = "https://github.com/vladborovtsov/ai-cli-in-docker"
+keywords = ["docker", "cli", "tui", "claude", "codex"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
+dirs = "5"
+portable-pty = "0.8"
+ratatui = "0.29"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+vt100 = "0.15"
+
+[dev-dependencies]
+tempfile = "3"

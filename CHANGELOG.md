@@ -1,6 +1,6 @@
 # Changelog
 
-Notable changes introduced on the `rust` branch (`cli/` — the cross-platform `ai-docker` Rust CLI and `ratatui` TUI) since `master`.
+Notable changes introduced on the `rust` branch (the cross-platform `ai-docker` Rust CLI and 4-tab `ratatui` TUI) since `master`.
 
 ---
 
@@ -8,9 +8,9 @@ Notable changes introduced on the `rust` branch (`cli/` — the cross-platform `
 
 ### Added
 
-#### 1. `ai-docker` Rust CLI & Interactive 4-Tab TUI (`cli/`)
+#### 1. `ai-docker` Rust CLI & Interactive 4-Tab TUI
 - **Tab 1 — `Launch` (IDE Start Screen)**:
-  - Unified Setup card with interactive workspace folder picker/creator (`w`, supporting `Tab` autocomplete and `Ctrl+B` visual directory browser), profile switcher (`p`), per-workspace SSH toggle (`s`), Claude hooks toggle (`h`), and inline segmented **Session** mode switch (`New Session` [default] vs `Continue Most Recent`, `c` / `←` / `→`).
+  - Unified Setup card with interactive workspace folder picker/creator (`w`, supporting `Tab` autocomplete and `Ctrl+B` visual directory browser), profile switcher (`p`), per-workspace SSH toggle (`s`), 4-tool hooks toggle (`h`), and inline segmented **Session** mode switch (`New Session` [default] vs `Continue Most Recent`, `c` / `←` / `→`).
   - Launches any tool (`claude`, `claude-auto`, `claude-dangerous`, `codex`, `opencode`, `antigravity`) directly into an embedded terminal tab.
   - Displays live Docker image build status, build date, and relative age (`Built (YYYY-MM-DD · age)`), active containers, and startup loading indicators while the initial background snapshot loads.
 - **Tab 2 — `AI Sessions` (External Session Tracker & Inspector)**:
@@ -42,7 +42,7 @@ Notable changes introduced on the `rust` branch (`cli/` — the cross-platform `
 - **Keyboard Shortcuts Help Modal (`?` / `F1`), Width-Aware Footers & Single-Source-of-Truth Keybindings**:
   - Press **`?`** or **`F1`** from any Manager tab—or **`F1`** directly (or **`F8` / `Ctrl+Q` → `?`**) from Tab 4 (`Terminal`)—to open a scrollable keyboard shortcuts overlay with the active tab's section promoted first (`[current]`) and a pinned close bar.
   - Manager and Tab 4 footer bars dynamically pack prioritized hints to the available terminal width so **`?: Help`**, **`F1: Help`**, **`q: Quit`**, and **`[SSH: ON/OFF]`** remain visible without clipping on 80–120 column terminals.
-  - Consolidated TUI keybindings across all tabs and modals into a single declarative registry (`cli/src/tui/keybindings.rs`) driving input dispatch, Help modal rows, and footer hints from one definition.
+  - Consolidated TUI keybindings across all tabs and modals into a single declarative registry (`src/tui/keybindings.rs`) driving input dispatch, Help modal rows, and footer hints from one definition.
 
 #### 2. Per-Container SSH Isolation & Bottom-Line Indicator (`F8` / `Ctrl+Q` → `s`)
 - Tracks `ai-docker.ssh=true|false` container labels (and inspects `Config/Env` / mounts for legacy containers).
@@ -71,5 +71,13 @@ Notable changes introduced on the `rust` branch (`cli/` — the cross-platform `
   - `ai-docker profiles [name]`
   - `ai-docker build <claude|antigravity|codex|opencode|all> [--no-cache] [--repo-dir]`
 
+### Changed
+- **Repository Layout & Packaging**: Promoted the Rust crate (`Cargo.toml`, `Cargo.lock`, `src/`, `tests/cli_integration.rs`) from `cli/` to the repository root, relocated `src/mock_uid.c` to `docker/mock_uid.c` (updated `Dockerfile.claude`), and added `.dockerignore` to keep `target/` and `.git/` out of Docker build contexts.
+- **Cross-Platform CI & Test Runners**: Replaced Bash/Pester CI with a cross-platform Rust GitHub Actions workflow (`ubuntu-latest`, `macos-latest`, `windows-latest` running `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test --locked`), updated `run-tests.sh` / `run-tests.ps1` for containerized Rust checks + optional `--images` / `-Images` Docker verification, and hardened Windows path/home handling (`AI_DOCKER_HOME`, verbatim `\\?\` stripping, and Windows backslash paste parsing).
+- **Documentation**: Rewrote `README.md` (including installation options, migration & terminal/workflow integration guides, full keybindings/CLI reference, and a notice pointing legacy shell users to the `shell_flavour` tag) and refreshed `WHY.md` and `AGENTS.md`.
+
+### Removed
+- Removed legacy Bash/Zsh and PowerShell wrapper scripts (`activate.sh`, `ai-docker.sh`, `activate.ps1`, `ai-docker.ps1`) and their Python/Pester test suites (`tests/test_bash_*.py`, `tests/PesterTests.Tests.ps1`). The complete legacy shell version remains available on the `shell_flavour` git tag.
+
 ### Compatibility
-- Fully backward-compatible with existing `~/.ai-docker-profiles/` layouts, profile configs, `ai-docker-recents`, `project-profiles`, `project-ssh`, and unlabeled containers started via `activate.sh` / `activate.ps1`.
+- Fully backward-compatible with existing `~/.ai-docker-profiles/` layouts, profile configs, `ai-docker-recents`, `project-profiles`, `project-ssh-settings`, and unlabeled containers started via `shell_flavour`.

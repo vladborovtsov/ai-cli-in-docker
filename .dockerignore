@@ -1,0 +1,7 @@
+# Ignore everything by default and allow-list Docker build inputs only
+*
+!Dockerfile.*
+!scripts/
+!scripts/**
+!docker/
+!docker/**

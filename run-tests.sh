@@ -4,44 +4,99 @@ set -euo pipefail
 # Ensure we are in the repository root
 cd "$(dirname "$0")"
 
+RUN_RUST=true
+RUN_IMAGES=false
+NO_CACHE=false
+
+usage() {
+  cat <<'EOF'
+Usage: ./run-tests.sh [OPTIONS]
+
+Runs containerized Rust lint, format, and unit/integration tests inside
+rust:1-slim (no local Rust toolchain required). Optionally builds and verifies
+all four AI CLI Docker images.
+
+Options:
+  --images, --all   Also build and verify claude, antigravity, codex, opencode images
+  --images-only     Skip Rust tests and only build/verify the Docker images
+  --no-cache        Pass --no-cache when building Docker images
+  -h, --help        Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --images|--all)
+      RUN_IMAGES=true
+      ;;
+    --images-only)
+      RUN_RUST=false
+      RUN_IMAGES=true
+      ;;
+    --no-cache)
+      NO_CACHE=true
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+
 echo "=============================================="
 echo "   Running Local Docker Test Runner (Bash)   "
 echo "=============================================="
 
-echo -e "\n1. Running Bash Helper & TUI Tests..."
-docker run --rm -v "$(pwd):/workspace" -w /workspace python:3.12-slim python3 -m unittest discover -s tests -p "test_bash_*.py"
-
-echo -e "\n2. Running PowerShell Pester Tests..."
-ARCH=$(uname -m)
-if [[ "$ARCH" == "arm64" || "$ARCH" == "aarch64" ]]; then
-  echo "Skipping PowerShell Pester tests on arm64/aarch64 architecture."
-else
-  docker run --rm -v "$(pwd):/workspace" -w /workspace mcr.microsoft.com/powershell:latest pwsh -Command '
-    Install-Module -Name Pester -Force -SkipPublisherCheck -Scope CurrentUser -Repository PSGallery -ErrorAction SilentlyContinue | Out-Null
-    $tmpHome = "/tmp/pester_home"
-    New-Item -ItemType Directory -Path $tmpHome -Force | Out-Null
-    $env:HOME = $tmpHome
-    $env:USERPROFILE = $tmpHome
-    $result = Invoke-Pester -Path tests/PesterTests.Tests.ps1 -Output Detailed -PassThru
-    if ($result.FailedCount -gt 0) {
-      Write-Error "PowerShell Pester tests failed!"
-      exit 1
-    }
-  '
+if [[ "$RUN_RUST" == "true" ]]; then
+  echo -e "\n1. Running Containerized Rust Checks (fmt, clippy, test)..."
+  docker run --rm \
+    -v "$(pwd):/workspace" \
+    -v ai-docker-cargo-cache:/usr/local/cargo/registry \
+    -v ai-docker-cargo-target:/workspace/target \
+    -w /workspace \
+    rust:1-slim \
+    bash -euo pipefail -c '
+      if ! cargo fmt --version >/dev/null 2>&1 || ! cargo clippy --version >/dev/null 2>&1; then
+        echo "   -> installing rustfmt & clippy components"
+        rustup component add rustfmt clippy >/dev/null
+      fi
+      echo "   -> cargo fmt --all -- --check"
+      cargo fmt --all -- --check
+      echo "   -> cargo clippy --all-targets -- -D warnings"
+      cargo clippy --all-targets -- -D warnings
+      echo "   -> cargo test --locked"
+      cargo test --locked
+    '
 fi
 
-echo -e "\n3. Building & Verifying Docker Images..."
-# Source helper functions
-source ./activate.sh
+if [[ "$RUN_IMAGES" == "true" ]]; then
+  echo -e "\n2. Building & Verifying Docker Images..."
+  build_args=(--pull)
+  if [[ "$NO_CACHE" == "true" ]]; then
+    build_args+=(--no-cache)
+  fi
 
-for tool in claude antigravity codex opencode; do
-  echo -e "\n   -> Building image for: $tool..."
-  "${tool}-docker-build"
-  
-  echo "   -> Running container verify script..."
-  docker run --rm -v "$(pwd):/workspace" -w /workspace "my-${tool}-image" /workspace/tests/verify_container.sh "$tool"
-done
+  for tool in claude antigravity codex opencode; do
+    echo -e "\n   -> Building image for: ${tool}..."
+    docker build "${build_args[@]}" -f "Dockerfile.${tool}" -t "my-${tool}-image" .
+
+    echo "   -> Running container verify script..."
+    docker run --rm \
+      -v "$(pwd):/workspace" \
+      -w /workspace \
+      "my-${tool}-image" \
+      /workspace/tests/verify_container.sh "$tool"
+  done
+else
+  echo -e "\n(Skipping Docker image builds; pass --images to also build & verify all 4 AI CLI images.)"
+fi
 
 echo -e "\n=============================================="
-echo "✔ All local tests built and verified successfully!"
+echo "✔ All requested checks passed successfully!"
 echo "=============================================="
