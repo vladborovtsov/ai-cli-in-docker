@@ -76,11 +76,30 @@ sudo install -m 0755 ./ai-docker /usr/local/bin/ai-docker
 rm -f ./ai-docker
 ```
 
-*(Because Linux Docker containers produce Linux ELF binaries, macOS and Windows hosts should use Option A or Option B with a native Rust toolchain installed via [rustup.rs](https://rustup.rs/).)*
+*(Because Linux Docker containers produce Linux ELF binaries, macOS and Windows hosts should use Option A, Option B, or Option D with a native Rust toolchain installed via [rustup.rs](https://rustup.rs/).)*
 
-### Verify `PATH` Setup
+### Option D: Run Directly from a Cloned Repo via Shell Alias
 
-Ensure Cargo's `bin` directory is on your `PATH`:
+If you prefer not to install a binary into `~/.cargo/bin` and want `ai-docker` to rebuild automatically after `git pull` or local edits, add an alias pointing at the repository's `Cargo.toml`:
+
+- **Bash / Zsh (`~/.bashrc` or `~/.zshrc`)**:
+  ```bash
+  alias ai-docker='cargo run --release --quiet --manifest-path /absolute/path/to/ai-cli-in-docker/Cargo.toml --'
+  ```
+- **Windows PowerShell (`$PROFILE`)**:
+  ```powershell
+  function ai-docker { cargo run --release --quiet --manifest-path "C:\absolute\path\to\ai-cli-in-docker\Cargo.toml" -- @args }
+  ```
+
+`--manifest-path` keeps your current shell directory as the active workspace, `--quiet` suppresses Cargo build messages before the TUI or `--json` output, and `--` ensures flags like `--tab sessions` or `--help` are passed to `ai-docker` rather than `cargo`.
+
+To eliminate Cargo's brief startup check while still keeping the binary inside the repo folder, build once (`cargo build --release`) and alias the compiled binary directly:
+- **Bash / Zsh**: `alias ai-docker='/absolute/path/to/ai-cli-in-docker/target/release/ai-docker'`
+- **Windows PowerShell**: `function ai-docker { & "C:\absolute\path\to\ai-cli-in-docker\target\release\ai-docker.exe" @args }`
+
+### Verify Installation & `PATH`
+
+If you installed via `cargo install` (Options A & B), ensure Cargo's `bin` directory is on your `PATH`:
 - **macOS / Linux**: `export PATH="$HOME/.cargo/bin:$PATH"` (in `~/.zshrc` or `~/.bashrc`)
 - **Windows (PowerShell)**: `%USERPROFILE%\.cargo\bin` (added automatically by `rustup`)
 

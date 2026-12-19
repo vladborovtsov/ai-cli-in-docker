@@ -1,10 +1,16 @@
 # Changelog
 
-Notable changes introduced on the `rust` branch (the cross-platform `ai-docker` Rust CLI and 4-tab `ratatui` TUI) since `master`.
+All notable changes to `ai-cli-in-docker` (`ai-docker`) are documented in this file.
 
 ---
 
-## [Unreleased] — `rust` Branch
+## [Unreleased]
+
+---
+
+## [0.1.0] — 2026-12-19
+
+First release of the cross-platform `ai-docker` Rust CLI and 4-tab `ratatui` TUI on `master` (merged from the `rust` branch), replacing the legacy Bash/PowerShell scripts archived on the [`shell_flavour`](https://github.com/vladborovtsov/ai-cli-in-docker/tree/shell_flavour) tag.
 
 ### Added
 
@@ -74,10 +80,15 @@ Notable changes introduced on the `rust` branch (the cross-platform `ai-docker` 
 ### Changed
 - **Repository Layout & Packaging**: Promoted the Rust crate (`Cargo.toml`, `Cargo.lock`, `src/`, `tests/cli_integration.rs`) from `cli/` to the repository root, relocated `src/mock_uid.c` to `docker/mock_uid.c` (updated `Dockerfile.claude`), and added `.dockerignore` to keep `target/` and `.git/` out of Docker build contexts.
 - **Cross-Platform CI & Test Runners**: Replaced Bash/Pester CI with a cross-platform Rust GitHub Actions workflow (`ubuntu-latest`, `macos-latest`, `windows-latest` running `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test --locked`), updated `run-tests.sh` / `run-tests.ps1` for containerized Rust checks + optional `--images` / `-Images` Docker verification, and hardened Windows path/home handling (`AI_DOCKER_HOME`, verbatim `\\?\` stripping, and Windows backslash paste parsing).
-- **Documentation**: Rewrote `README.md` (including installation options, migration & terminal/workflow integration guides, full keybindings/CLI reference, and a notice pointing legacy shell users to the `shell_flavour` tag) and refreshed `WHY.md` and `AGENTS.md`.
+- **Documentation**: Rewrote `README.md` (covering `cargo install`, Linux containerized build, shell alias auto-rebuild, migration & terminal/workflow integration guides, full keybindings/CLI reference, and a notice pointing legacy shell users to the `shell_flavour` tag) and refreshed `WHY.md` and `AGENTS.md`.
 
 ### Removed
 - Removed legacy Bash/Zsh and PowerShell wrapper scripts (`activate.sh`, `ai-docker.sh`, `activate.ps1`, `ai-docker.ps1`) and their Python/Pester test suites (`tests/test_bash_*.py`, `tests/PesterTests.Tests.ps1`). The complete legacy shell version remains available on the `shell_flavour` git tag.
 
 ### Compatibility
 - Fully backward-compatible with existing `~/.ai-docker-profiles/` layouts, profile configs, `ai-docker-recents`, `project-profiles`, `project-ssh-settings`, and unlabeled containers started via `shell_flavour`.
+
+---
+
+## [`shell_flavour`](https://github.com/vladborovtsov/ai-cli-in-docker/tree/shell_flavour) — Legacy Shell Edition
+- Archived final revision of the Bash/Zsh (`activate.sh`, `ai-docker.sh`) and Windows PowerShell (`activate.ps1`, `ai-docker.ps1`) scripts and Dockerfiles (including Git ≥ 2.45 reftable support).
