@@ -1,3 +1,9 @@
+﻿﻿﻿param(
+    [switch]$Images,
+    [switch]$ImagesOnly,
+    [switch]$NoCache
+)
+
 # Local Docker Test Runner for Windows / PowerShell
 $ErrorActionPreference = "Stop"
 
@@ -8,61 +14,69 @@ if ($scriptPath) {
     Set-Location $repoDir
 }
 
+$runRust = -not $ImagesOnly
+$runImages = $Images -or $ImagesOnly
+
 Write-Host "==============================================" -ForegroundColor Cyan
 Write-Host "   Running Local Docker Test Runner (pwsh)   " -ForegroundColor Cyan
 Write-Host "==============================================" -ForegroundColor Cyan
 
-Write-Host "`n1. Running Bash Helper & TUI Tests..." -ForegroundColor Yellow
-docker run --rm -v "${pwd}:/workspace" -w /workspace python:3.12-slim python3 -m unittest discover -s tests -p "test_bash_*.py"
+if ($runRust) {
+    Write-Host "`n1. Running Containerized Rust Checks (fmt, clippy, test)..." -ForegroundColor Yellow
+    $rustCmd = @'
+if ! cargo fmt --version >/dev/null 2>&1 || ! cargo clippy --version >/dev/null 2>&1; then
+  echo "   -> installing rustfmt & clippy components"
+  rustup component add rustfmt clippy >/dev/null
+fi
+echo "   -> cargo fmt --all -- --check"
+cargo fmt --all -- --check
+echo "   -> cargo clippy --all-targets -- -D warnings"
+cargo clippy --all-targets -- -D warnings
+echo "   -> cargo test --locked"
+cargo test --locked
+'@ -replace "`r`n", "`n"
 
-Write-Host "`n2. Running PowerShell Pester Tests..." -ForegroundColor Yellow
-
-$isArm64 = $false
-if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') {
-    $isArm64 = $true
-} elseif ($PSVersionTable.OS -like "*Darwin*" -or $PSVersionTable.OS -like "*Linux*") {
-    try {
-        if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [System.Runtime.InteropServices.Architecture]::Arm64) {
-            $isArm64 = $true
-        }
-    } catch {
-        $arch = (uname -m) 2>$null
-        if ($arch -eq "arm64" -or $arch -eq "aarch64") {
-            $isArm64 = $true
-        }
+    docker run --rm `
+        -v "${pwd}:/workspace" `
+        -v "ai-docker-cargo-cache:/usr/local/cargo/registry" `
+        -v "ai-docker-cargo-target:/workspace/target" `
+        -w /workspace `
+        rust:1-slim `
+        bash -euo pipefail -c $rustCmd
+    if ($LASTEXITCODE -ne 0) {
+        throw "Containerized Rust checks failed with exit code $LASTEXITCODE"
     }
 }
 
-if ($isArm64) {
-    Write-Host "Skipping PowerShell Pester tests on arm64 architecture." -ForegroundColor DarkYellow
+if ($runImages) {
+    Write-Host "`n2. Building & Verifying Docker Images..." -ForegroundColor Yellow
+    $tools = @('claude', 'antigravity', 'codex', 'opencode')
+    foreach ($tool in $tools) {
+        Write-Host "`n   -> Building image for: $tool..." -ForegroundColor Cyan
+        $buildArgs = @('build', '--pull')
+        if ($NoCache) {
+            $buildArgs += '--no-cache'
+        }
+        $buildArgs += @('-f', "Dockerfile.$tool", '-t', "my-$tool-image", '.')
+        & docker @buildArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "Docker build failed for $tool with exit code $LASTEXITCODE"
+        }
+
+        Write-Host "   -> Running container verify script..." -ForegroundColor Cyan
+        docker run --rm `
+            -v "${pwd}:/workspace" `
+            -w /workspace `
+            "my-$tool-image" `
+            /workspace/tests/verify_container.sh $tool
+        if ($LASTEXITCODE -ne 0) {
+            throw "Container verification failed for $tool with exit code $LASTEXITCODE"
+        }
+    }
 } else {
-    docker run --rm -v "${pwd}:/workspace" -w /workspace mcr.microsoft.com/powershell:latest pwsh -Command '
-      Install-Module -Name Pester -Force -SkipPublisherCheck -Scope CurrentUser -Repository PSGallery -ErrorAction SilentlyContinue | Out-Null
-      $tmpHome = "/tmp/pester_home"
-      New-Item -ItemType Directory -Path $tmpHome -Force | Out-Null
-      $env:HOME = $tmpHome
-      $env:USERPROFILE = $tmpHome
-      $result = Invoke-Pester -Path tests/PesterTests.Tests.ps1 -Output Detailed -PassThru
-      if ($result.FailedCount -gt 0) {
-        Write-Error "PowerShell Pester tests failed!"
-        exit 1
-      }
-    '
-}
-
-Write-Host "`n3. Building & Verifying Docker Images..." -ForegroundColor Yellow
-# Dot-source the PowerShell helper functions
-. .\activate.ps1
-
-$tools = @('claude', 'antigravity', 'codex', 'opencode')
-foreach ($tool in $tools) {
-    Write-Host "`n   -> Building image for: $tool..." -ForegroundColor Cyan
-    & "${tool}-docker-build"
-    
-    Write-Host "   -> Running container verify script..." -ForegroundColor Cyan
-    docker run --rm -v "${pwd}:/workspace" -w /workspace "my-${tool}-image" /workspace/tests/verify_container.sh $tool
+    Write-Host "`n(Skipping Docker image builds; pass -Images to also build & verify all 4 AI CLI images.)" -ForegroundColor DarkGray
 }
 
 Write-Host "`n==============================================" -ForegroundColor Green
-Write-Host "✔ All local tests built and verified successfully!" -ForegroundColor Green
+Write-Host "✔ All requested checks passed successfully!" -ForegroundColor Green
 Write-Host "==============================================" -ForegroundColor Green

@@ -13,7 +13,7 @@ RUN apt-install $(cat /usr/local/share/apt-packages-common) \
     libc-dev
 
 # Copy and compile getuid bypass library for root restriction bypass (process-specific)
-COPY src/mock_uid.c /tmp/mock_uid.c
+COPY docker/mock_uid.c /tmp/mock_uid.c
 RUN gcc -shared -fPIC -o /usr/local/lib/libmockuid.so /tmp/mock_uid.c && \
     rm /tmp/mock_uid.c
 
