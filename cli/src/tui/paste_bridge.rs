@@ -1,6 +1,5 @@
 use crate::config::resolve_path;
 use anyhow::{bail, Context, Result};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,25 +10,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const CONTAINER_PASTE_DIR: &str = "/tmp/ai-docker-paste";
 pub const MAX_PASTE_FILE_BYTES: u64 = 50 * 1024 * 1024;
-
-/// Returns `Some(true)` for explicit clipboard-image hotkeys (`F7`, `Ctrl+Alt+V`),
-/// `Some(false)` for `Ctrl+V` (check image first, fallback to raw `0x16`), or `None`.
-pub fn clipboard_image_trigger(key: KeyEvent) -> Option<bool> {
-    if key.code == KeyCode::F(7) {
-        Some(true)
-    } else if key.modifiers.contains(KeyModifiers::CONTROL)
-        && key.modifiers.contains(KeyModifiers::ALT)
-        && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
-    {
-        Some(true)
-    } else if key.modifiers == KeyModifiers::CONTROL
-        && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
-    {
-        Some(false)
-    } else {
-        None
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PasteBridgeAction {

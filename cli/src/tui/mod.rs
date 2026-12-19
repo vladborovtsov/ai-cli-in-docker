@@ -1,6 +1,8 @@
 pub mod build_runner;
 pub mod dir_picker;
 pub mod grouping;
+pub mod help;
+pub mod keybindings;
 pub mod lifecycle;
 pub mod notifications;
 pub mod paste_bridge;
@@ -31,6 +33,17 @@ use grouping::{
     parent_recent_header_index, parent_session_header_index, RecentGroupBy, RecentRow,
     SessionGroupBy, SessionRow,
 };
+pub use help::HelpModal;
+use help::help_modal_max_scroll;
+use keybindings::{
+    is_ctrl_c_key, is_mouse_toggle_key, is_terminal_switcher_key, is_terminal_toggle_key,
+    resolve_binding, BuildPickerAction, DirPickerAction, DirPromptAction, GlobalAction,
+    HelpModalAction, LaunchKeyAction, OptionsModalAction, SessionsKeyAction, TerminalKeyAction,
+    TerminalSwitcherAction, WorkspacesKeyAction, BUILD_PICKER_BINDINGS, DIR_PICKER_BINDINGS,
+    DIR_PROMPT_BINDINGS, GLOBAL_BINDINGS, HELP_MODAL_BINDINGS, LAUNCH_BINDINGS,
+    OPTIONS_MODAL_BINDINGS, SESSIONS_BINDINGS, TERMINAL_BINDINGS, TERMINAL_SWITCHER_BINDINGS,
+    WORKSPACES_BINDINGS,
+};
 use lifecycle::{
     collect_suspended_sessions, container_id_matches, start_restore_job, start_ssh_restart_job,
     start_suspend_job, suspend_targets_from_containers, RestartSshEvent, RestoreEvent, SuspendEvent,
@@ -41,9 +54,8 @@ use notifications::{
     NotificationTracker,
 };
 use paste_bridge::{
-    clipboard_image_trigger, parse_pasted_host_files, start_clipboard_image_job,
-    start_stage_files_job, try_rewrite_all_in_workspace, ActivePasteBridge, PasteBridgeAction,
-    PasteBridgeResult,
+    parse_pasted_host_files, start_clipboard_image_job, start_stage_files_job,
+    try_rewrite_all_in_workspace, ActivePasteBridge, PasteBridgeAction, PasteBridgeResult,
 };
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -438,6 +450,7 @@ pub struct App {
     pub saved_snapshot: Option<SuspendedSnapshot>,
     pub options_modal: Option<OptionsModal>,
     pub notification_modal: Option<NotificationSettingsModal>,
+    pub help_modal: Option<HelpModal>,
     pub notification_tracker: NotificationTracker,
     pub pending_notifications: Vec<NotificationPayload>,
     pub lifecycle_modal: Option<LifecycleModal>,
@@ -504,6 +517,7 @@ impl App {
             saved_snapshot: None,
             options_modal: None,
             notification_modal: None,
+            help_modal: None,
             notification_tracker: NotificationTracker::default(),
             pending_notifications: Vec::new(),
             lifecycle_modal: None,
@@ -551,6 +565,7 @@ impl App {
             || self.terminal_switcher_modal.is_some()
             || self.options_modal.is_some()
             || self.notification_modal.is_some()
+            || self.help_modal.is_some()
             || self.lifecycle_modal.is_some()
     }
 
@@ -1042,68 +1057,75 @@ impl App {
             return None;
         }
 
-        let is_toggle_terminal = is_terminal_toggle_key(key);
-        let is_switcher_key = is_terminal_switcher_key(key);
-
         // Embedded Terminal tab captures nearly all keys directly — EXCEPT when a modal overlay is open,
-        // or when switching back to the Manager with F12 / Ctrl+\, cycling terminals, or closing an ended tab.
+        // or when a Tab 4 shortcut in `TERMINAL_BINDINGS` matches, or when closing an ended tab.
         let modal_open = self.has_modal_open();
 
         if self.tab == Tab::Terminal && !modal_open && !self.terminals.is_empty() {
-            if is_toggle_terminal {
-                self.tab = self.prev_manager_tab;
-                return None;
-            }
-            if is_switcher_key {
-                self.open_terminal_switcher();
-                return None;
-            }
-            if is_terminal_next_key(key) {
-                self.cycle_terminal(true);
-                return None;
-            }
-            if is_terminal_prev_key(key) {
-                self.cycle_terminal(false);
-                return None;
-            }
-            if key.modifiers.contains(KeyModifiers::SHIFT)
-                && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
-            {
-                if let Some(term) = self.terminals.get_mut(self.active_terminal_idx) {
-                    if term.mouse_protocol().0 == vt100::MouseProtocolMode::None {
-                        let half_page = (self.terminal_viewport.0 / 2).max(1) as isize;
-                        let delta = if key.code == KeyCode::PageUp {
-                            half_page
-                        } else {
-                            -half_page
-                        };
-                        term.scroll_scrollback(delta);
+            if let Some(action) = resolve_binding(TERMINAL_BINDINGS, key) {
+                match action {
+                    TerminalKeyAction::ToggleManager => {
+                        self.tab = self.prev_manager_tab;
                         return None;
                     }
-                }
-            }
-            if key.modifiers.contains(KeyModifiers::CONTROL)
-                && key.modifiers.contains(KeyModifiers::ALT)
-                && matches!(key.code, KeyCode::Char('w') | KeyCode::Char('W'))
-            {
-                self.close_active_terminal();
-                return None;
-            }
-            if let Some(explicit_img_paste) = clipboard_image_trigger(key) {
-                if let Some(term) = self.terminals.get(self.active_terminal_idx) {
-                    if !term.is_exited() {
-                        if self.active_paste_bridge.is_none() {
-                            let rx = start_clipboard_image_job(
-                                term.id,
-                                term.container_id.clone(),
-                                explicit_img_paste,
-                            );
-                            self.active_paste_bridge = Some(ActivePasteBridge {
-                                label: "IMAGE".into(),
-                                receiver: rx,
-                            });
-                        }
+                    TerminalKeyAction::OpenHelp => {
+                        self.open_help_modal(Tab::Terminal);
                         return None;
+                    }
+                    TerminalKeyAction::OpenSwitcher => {
+                        self.open_terminal_switcher();
+                        return None;
+                    }
+                    TerminalKeyAction::NextTab => {
+                        self.cycle_terminal(true);
+                        return None;
+                    }
+                    TerminalKeyAction::PrevTab => {
+                        self.cycle_terminal(false);
+                        return None;
+                    }
+                    TerminalKeyAction::CloseTab => {
+                        self.close_active_terminal();
+                        return None;
+                    }
+                    TerminalKeyAction::ToggleMouseCapture => {
+                        self.toggle_mouse_capture();
+                        return None;
+                    }
+                    TerminalKeyAction::ScrollUpHalfPage | TerminalKeyAction::ScrollDownHalfPage => {
+                        if let Some(term) = self.terminals.get_mut(self.active_terminal_idx) {
+                            if term.mouse_protocol().0 == vt100::MouseProtocolMode::None {
+                                let half_page = (self.terminal_viewport.0 / 2).max(1) as isize;
+                                let delta = if action == TerminalKeyAction::ScrollUpHalfPage {
+                                    half_page
+                                } else {
+                                    -half_page
+                                };
+                                term.scroll_scrollback(delta);
+                                return None;
+                            }
+                        }
+                    }
+                    TerminalKeyAction::PasteClipboardImageExplicit
+                    | TerminalKeyAction::PasteClipboardImageAuto => {
+                        let explicit_img_paste =
+                            action == TerminalKeyAction::PasteClipboardImageExplicit;
+                        if let Some(term) = self.terminals.get(self.active_terminal_idx) {
+                            if !term.is_exited() {
+                                if self.active_paste_bridge.is_none() {
+                                    let rx = start_clipboard_image_job(
+                                        term.id,
+                                        term.container_id.clone(),
+                                        explicit_img_paste,
+                                    );
+                                    self.active_paste_bridge = Some(ActivePasteBridge {
+                                        label: "IMAGE".into(),
+                                        receiver: rx,
+                                    });
+                                }
+                                return None;
+                            }
+                        }
                     }
                 }
             }
@@ -1138,7 +1160,7 @@ impl App {
             return None;
         }
 
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        if is_ctrl_c_key(key) {
             if matches!(self.lifecycle_modal, Some(LifecycleModal::Suspending { .. })) {
                 self.should_quit = true;
             } else {
@@ -1150,6 +1172,11 @@ impl App {
         // Handle lifecycle modals (Restore prompt / Stop / Restore progress) first
         if self.lifecycle_modal.is_some() {
             return self.handle_lifecycle_modal_key(key);
+        }
+
+        // Handle Keyboard Shortcuts Help modal ('?' / 'F1') if active
+        if self.help_modal.is_some() {
+            return self.handle_help_modal_key(key);
         }
 
         // Handle Notification Settings modal ('n' inside Options) before Options modal
@@ -1233,13 +1260,13 @@ impl App {
         }
 
         // Open Terminal Quick-Switch modal with F8 / Ctrl+Q from any tab when terminals are open
-        if is_switcher_key {
+        if is_terminal_switcher_key(key) {
             self.open_terminal_switcher();
             return None;
         }
 
         // Toggle back into Tab::Terminal with F12 / Ctrl+\ when terminals are open
-        if is_toggle_terminal {
+        if is_terminal_toggle_key(key) {
             if self.tab == Tab::Terminal {
                 self.tab = self.prev_manager_tab;
             } else if !self.terminals.is_empty() {
@@ -1259,77 +1286,88 @@ impl App {
             return self.handle_active_search_key(key);
         }
 
-        // Global navigation keys
-        match key.code {
-            KeyCode::Esc => {
-                if self.tab == Tab::Sessions {
-                    if !self.session_search_query.is_empty() {
-                        self.session_search_query.clear();
-                        self.sessions_selected = 0;
+        // Global navigation keys (driven by `GLOBAL_BINDINGS`)
+        if let Some(action) = resolve_binding(GLOBAL_BINDINGS, key) {
+            match action {
+                GlobalAction::Escape => {
+                    if self.tab == Tab::Sessions {
+                        if !self.session_search_query.is_empty() {
+                            self.session_search_query.clear();
+                            self.sessions_selected = 0;
+                            self.clamp_selections();
+                            self.status_message = Some("Cleared session search.".into());
+                            return None;
+                        }
+                        if self.session_project_scope.take().is_some() {
+                            self.sessions_selected = 0;
+                            self.clamp_selections();
+                            self.status_message = Some("Cleared project scope filter.".into());
+                            return None;
+                        }
+                    } else if self.tab == Tab::Workspaces && !self.recent_search_query.is_empty() {
+                        self.recent_search_query.clear();
+                        self.recents_selected = 0;
                         self.clamp_selections();
-                        self.status_message = Some("Cleared session search.".into());
+                        self.status_message = Some("Cleared project search.".into());
                         return None;
                     }
-                    if self.session_project_scope.take().is_some() {
-                        self.sessions_selected = 0;
-                        self.clamp_selections();
-                        self.status_message = Some("Cleared project scope filter.".into());
-                        return None;
-                    }
-                } else if self.tab == Tab::Workspaces && !self.recent_search_query.is_empty() {
-                    self.recent_search_query.clear();
-                    self.recents_selected = 0;
-                    self.clamp_selections();
-                    self.status_message = Some("Cleared project search.".into());
+                    self.request_quit();
                     return None;
                 }
-                self.request_quit();
-                return None;
+                GlobalAction::Quit | GlobalAction::ForceQuit => {
+                    self.request_quit();
+                    return None;
+                }
+                GlobalAction::OpenHelp => {
+                    self.open_help_modal(self.tab);
+                    return None;
+                }
+                GlobalAction::OpenOptions => {
+                    self.open_options_modal();
+                    return None;
+                }
+                GlobalAction::SwitchTab(next) => {
+                    self.switch_tab(next);
+                    return None;
+                }
+                GlobalAction::NextTab => {
+                    self.switch_tab(self.tab.next());
+                    return None;
+                }
+                GlobalAction::PrevTab => {
+                    self.switch_tab(self.tab.prev());
+                    return None;
+                }
+                GlobalAction::ForceRefresh => {
+                    self.refresh_local_config();
+                    self.status_message =
+                        Some("Refreshing containers, images, and AI sessions...".into());
+                    return Some(UiEffect::TriggerRefresh {
+                        include_images: true,
+                    });
+                }
+                GlobalAction::OpenBuild => {
+                    self.open_build_or_log();
+                    return None;
+                }
+                GlobalAction::ToggleTerminal => {
+                    if self.tab == Tab::Terminal {
+                        self.tab = self.prev_manager_tab;
+                    } else if !self.terminals.is_empty() {
+                        self.prev_manager_tab = self.tab;
+                        self.tab = Tab::Terminal;
+                    }
+                    return None;
+                }
+                GlobalAction::OpenTerminalSwitcher => {
+                    self.open_terminal_switcher();
+                    return None;
+                }
+                GlobalAction::ToggleMouseCapture => {
+                    self.toggle_mouse_capture();
+                    return None;
+                }
             }
-            KeyCode::Char('q') | KeyCode::Char('Q') => {
-                self.request_quit();
-                return None;
-            }
-            KeyCode::Char('o') | KeyCode::Char('O') => {
-                self.open_options_modal();
-                return None;
-            }
-            KeyCode::Char('1') => {
-                self.switch_tab(Tab::Launch);
-                return None;
-            }
-            KeyCode::Char('2') => {
-                self.switch_tab(Tab::Sessions);
-                return None;
-            }
-            KeyCode::Char('3') => {
-                self.switch_tab(Tab::Workspaces);
-                return None;
-            }
-            KeyCode::Char('4') => {
-                self.switch_tab(Tab::Terminal);
-                return None;
-            }
-            KeyCode::Tab => {
-                self.switch_tab(self.tab.next());
-                return None;
-            }
-            KeyCode::BackTab => {
-                self.switch_tab(self.tab.prev());
-                return None;
-            }
-            KeyCode::Char('r') => {
-                self.refresh_local_config();
-                self.status_message = Some("Refreshing containers, images, and AI sessions...".into());
-                return Some(UiEffect::TriggerRefresh {
-                    include_images: true,
-                });
-            }
-            KeyCode::Char('b') => {
-                self.open_build_or_log();
-                return None;
-            }
-            _ => {}
         }
 
         match self.tab {
@@ -1762,6 +1800,16 @@ impl App {
             return;
         }
 
+        if let Some(help) = self.help_modal.as_mut() {
+            let max_scroll = help_modal_max_scroll(help.focused_tab, frame_height);
+            if up {
+                help.scroll = help.scroll.saturating_sub(3);
+            } else {
+                help.scroll = help.scroll.saturating_add(3).min(max_scroll);
+            }
+            return;
+        }
+
         let nav_key = KeyEvent::new(
             if up { KeyCode::Up } else { KeyCode::Down },
             KeyModifiers::NONE,
@@ -1818,26 +1866,26 @@ impl App {
             return None;
         }
 
-        if is_terminal_toggle_key(key) {
-            self.terminal_switcher_modal = None;
-            if self.tab == Tab::Terminal {
-                self.tab = self.prev_manager_tab;
-            }
+        let Some(action) = resolve_binding(TERMINAL_SWITCHER_BINDINGS, key) else {
             return None;
-        }
+        };
 
-        if is_terminal_switcher_key(key) {
-            if let Some(modal) = &mut self.terminal_switcher_modal {
-                modal.selected = (modal.selected + 1) % len;
+        match action {
+            TerminalSwitcherAction::ToggleManager => {
+                self.terminal_switcher_modal = None;
+                if self.tab == Tab::Terminal {
+                    self.tab = self.prev_manager_tab;
+                }
             }
-            return None;
-        }
-
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => {
+            TerminalSwitcherAction::CycleNext | TerminalSwitcherAction::MoveDown => {
+                if let Some(modal) = &mut self.terminal_switcher_modal {
+                    modal.selected = (modal.selected + 1) % len;
+                }
+            }
+            TerminalSwitcherAction::Close => {
                 self.terminal_switcher_modal = None;
             }
-            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
+            TerminalSwitcherAction::MoveUp => {
                 if let Some(modal) = &mut self.terminal_switcher_modal {
                     modal.selected = if modal.selected == 0 {
                         len - 1
@@ -1846,26 +1894,23 @@ impl App {
                     };
                 }
             }
-            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
-                if let Some(modal) = &mut self.terminal_switcher_modal {
-                    modal.selected = (modal.selected + 1) % len;
-                }
-            }
-            KeyCode::Enter => {
+            TerminalSwitcherAction::Select => {
                 if let Some(modal) = self.terminal_switcher_modal.take() {
                     self.active_terminal_idx = modal.selected.min(len - 1);
                     self.switch_tab(Tab::Terminal);
                 }
             }
-            KeyCode::Char(d @ '1'..='9') => {
-                let idx = (d as u8 - b'1') as usize;
-                if idx < len {
-                    self.terminal_switcher_modal = None;
-                    self.active_terminal_idx = idx;
-                    self.switch_tab(Tab::Terminal);
+            TerminalSwitcherAction::JumpDigit => {
+                if let KeyCode::Char(d @ '1'..='9') = key.code {
+                    let idx = (d as u8 - b'1') as usize;
+                    if idx < len {
+                        self.terminal_switcher_modal = None;
+                        self.active_terminal_idx = idx;
+                        self.switch_tab(Tab::Terminal);
+                    }
                 }
             }
-            KeyCode::Char('s') | KeyCode::Char('S') => {
+            TerminalSwitcherAction::ToggleSsh => {
                 let selected_idx = self
                     .terminal_switcher_modal
                     .as_ref()
@@ -1873,7 +1918,50 @@ impl App {
                     .unwrap_or(0);
                 self.open_restart_ssh_confirm_for_terminal(selected_idx);
             }
-            _ => {}
+            TerminalSwitcherAction::OpenHelp => {
+                self.terminal_switcher_modal = None;
+                self.open_help_modal(Tab::Terminal);
+            }
+        }
+        None
+    }
+
+    pub fn open_help_modal(&mut self, focused_tab: Tab) {
+        self.help_modal = Some(HelpModal::new(focused_tab));
+    }
+
+    fn handle_help_modal_key(&mut self, key: KeyEvent) -> Option<UiEffect> {
+        let Some(modal) = self.help_modal.as_mut() else {
+            return None;
+        };
+        let approx_frame_height = self.terminal_viewport.0.saturating_add(TAB4_CHROME_ROWS);
+        let max_scroll = help_modal_max_scroll(modal.focused_tab, approx_frame_height);
+
+        let Some(action) = resolve_binding(HELP_MODAL_BINDINGS, key) else {
+            return None;
+        };
+        match action {
+            HelpModalAction::Close => {
+                self.help_modal = None;
+            }
+            HelpModalAction::ScrollUp => {
+                modal.scroll = modal.scroll.saturating_sub(1);
+            }
+            HelpModalAction::ScrollDown => {
+                modal.scroll = modal.scroll.saturating_add(1).min(max_scroll);
+            }
+            HelpModalAction::PageUp => {
+                modal.scroll = modal.scroll.saturating_sub(10);
+            }
+            HelpModalAction::PageDown => {
+                modal.scroll = modal.scroll.saturating_add(10).min(max_scroll);
+            }
+            HelpModalAction::JumpTop => {
+                modal.scroll = 0;
+            }
+            HelpModalAction::JumpBottom => {
+                modal.scroll = max_scroll;
+            }
         }
         None
     }
@@ -2010,10 +2098,13 @@ impl App {
     }
 
     fn handle_launch_key(&mut self, key: KeyEvent) -> Option<UiEffect> {
+        let Some(action) = resolve_binding(LAUNCH_BINDINGS, key) else {
+            return None;
+        };
         let items = self.launch_items();
         let len = items.len();
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
+        match action {
+            LaunchKeyAction::MoveUp => {
                 if len > 0 {
                     self.launch_selected = if self.launch_selected == 0 {
                         len - 1
@@ -2022,12 +2113,12 @@ impl App {
                     };
                 }
             }
-            KeyCode::Down | KeyCode::Char('j') => {
+            LaunchKeyAction::MoveDown => {
                 if len > 0 {
                     self.launch_selected = (self.launch_selected + 1) % len;
                 }
             }
-            KeyCode::Char('c') | KeyCode::Char('C') | KeyCode::Left | KeyCode::Right => {
+            LaunchKeyAction::ToggleSessionMode => {
                 self.options.launch_session_mode = self.options.launch_session_mode.toggle();
                 let _ = self.store.save_options(&self.options);
                 self.status_message = Some(format!(
@@ -2035,13 +2126,13 @@ impl App {
                     self.options.launch_session_mode.short_label()
                 ));
             }
-            KeyCode::Char('w') => {
+            LaunchKeyAction::SelectWorkspace => {
                 self.open_select_workspace_modal();
             }
-            KeyCode::Char('p') => {
+            LaunchKeyAction::SelectProfile => {
                 self.open_profile_picker_modal();
             }
-            KeyCode::Char('s') => {
+            LaunchKeyAction::ToggleSsh => {
                 let next = !self.ssh_enabled;
                 if let Err(e) = self.store.set_project_ssh_agent(&self.active_workspace, next) {
                     self.status_message = Some(format!("Failed to update SSH setting: {e}"));
@@ -2053,14 +2144,14 @@ impl App {
                     ));
                 }
             }
-            KeyCode::Char('h') => {
+            LaunchKeyAction::ToggleHooks => {
                 let prof = self.active_profile.clone();
                 self.toggle_hooks_for_profile(&prof);
                 return Some(UiEffect::TriggerRefresh {
                     include_images: false,
                 });
             }
-            KeyCode::Enter => {
+            LaunchKeyAction::Run => {
                 if let Some(item) = items.get(self.launch_selected) {
                     match &item.action {
                         LaunchAction::Launch(tool) => {
@@ -2089,15 +2180,17 @@ impl App {
                     }
                 }
             }
-            _ => {}
         }
         None
     }
 
     fn handle_sessions_key(&mut self, key: KeyEvent) -> Option<UiEffect> {
+        let Some(action) = resolve_binding(SESSIONS_BINDINGS, key) else {
+            return None;
+        };
         let len = self.session_rows().len();
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
+        match action {
+            SessionsKeyAction::MoveUp => {
                 if len > 0 {
                     self.sessions_selected = if self.sessions_selected == 0 {
                         len - 1
@@ -2106,12 +2199,12 @@ impl App {
                     };
                 }
             }
-            KeyCode::Down | KeyCode::Char('j') => {
+            SessionsKeyAction::MoveDown => {
                 if len > 0 {
                     self.sessions_selected = (self.sessions_selected + 1) % len;
                 }
             }
-            KeyCode::Char('g') => {
+            SessionsKeyAction::CycleGrouping => {
                 let prev_session = self
                     .selected_session()
                     .map(|s| SessionSelectionKey::Session(s.tool, s.session_id.clone()));
@@ -2126,7 +2219,7 @@ impl App {
                     self.session_group_by.label()
                 ));
             }
-            KeyCode::Char('z') => {
+            SessionsKeyAction::FoldAll => {
                 if self.session_group_by == SessionGroupBy::Flat {
                     self.status_message =
                         Some("Currently in Flat view — press 'g' to group sessions.".into());
@@ -2182,7 +2275,7 @@ impl App {
                 }
                 self.clamp_selections();
             }
-            KeyCode::Char(' ') => {
+            SessionsKeyAction::ToggleGroup => {
                 let header_key = {
                     let rows = self.session_rows();
                     match rows.get(self.sessions_selected) {
@@ -2195,7 +2288,7 @@ impl App {
                     self.clamp_selections();
                 }
             }
-            KeyCode::Left => {
+            SessionsKeyAction::CollapseOrParent => {
                 let action = {
                     let rows = self.session_rows();
                     match rows.get(self.sessions_selected) {
@@ -2223,7 +2316,7 @@ impl App {
                     None => {}
                 }
             }
-            KeyCode::Right => {
+            SessionsKeyAction::ExpandGroup => {
                 let header_key = {
                     let rows = self.session_rows();
                     match rows.get(self.sessions_selected) {
@@ -2238,13 +2331,13 @@ impl App {
                     self.clamp_selections();
                 }
             }
-            KeyCode::Char('/') => {
+            SessionsKeyAction::StartSearch => {
                 self.session_search_active = true;
                 self.status_message = Some(
                     "Search sessions: type to filter, ↑/↓ navigate, Enter lock, Esc clear.".into(),
                 );
             }
-            KeyCode::Char('p') => {
+            SessionsKeyAction::ToggleProjectScope => {
                 if self.session_project_scope.take().is_some() {
                     self.sessions_selected = 0;
                     self.clamp_selections();
@@ -2290,12 +2383,12 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char('f') => {
+            SessionsKeyAction::CycleStatusFilter => {
                 self.session_filter = self.session_filter.next();
                 self.sessions_selected = 0;
                 self.status_message = Some(format!("Filter: {}", self.session_filter.label()));
             }
-            KeyCode::Char('t') => {
+            SessionsKeyAction::CycleToolFilter => {
                 self.tool_filter = SessionTool::cycle_filter(self.tool_filter);
                 self.sessions_selected = 0;
                 self.status_message = Some(format!(
@@ -2303,7 +2396,7 @@ impl App {
                     SessionTool::filter_label(self.tool_filter)
                 ));
             }
-            KeyCode::Char('h') => {
+            SessionsKeyAction::ToggleHooks => {
                 let target_profile = {
                     let rows = self.session_rows();
                     match rows.get(self.sessions_selected) {
@@ -2321,7 +2414,7 @@ impl App {
                     include_images: false,
                 });
             }
-            KeyCode::Char('a') => {
+            SessionsKeyAction::AttachLive => {
                 let selected = self.selected_session().cloned();
                 if let Some(sess) = selected {
                     if let Some(effect) = self.attach_effect_for_session(&sess) {
@@ -2333,7 +2426,7 @@ impl App {
                     );
                 }
             }
-            KeyCode::Char('x') => {
+            SessionsKeyAction::StopLive => {
                 let selected = self.selected_session().cloned();
                 if let Some(sess) = selected {
                     if let Some(container) = sess.live_container {
@@ -2345,7 +2438,7 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char('w') => {
+            SessionsKeyAction::ResumeInDir => {
                 let selected = self.selected_session().cloned();
                 if let Some(sess) = selected {
                     if sess.state_source == StateSource::Container {
@@ -2363,9 +2456,11 @@ impl App {
                     );
                 }
             }
-            KeyCode::Enter | KeyCode::Char('A') | KeyCode::Char('D') => {
+            SessionsKeyAction::OpenOrToggle
+            | SessionsKeyAction::ResumeAuto
+            | SessionsKeyAction::ResumeDangerous => {
                 // Pressing Enter on a GroupHeader toggles collapse/expand
-                if key.code == KeyCode::Enter {
+                if action == SessionsKeyAction::OpenOrToggle {
                     let header_key = {
                         let rows = self.session_rows();
                         match rows.get(self.sessions_selected) {
@@ -2382,14 +2477,14 @@ impl App {
 
                 let selected = self.selected_session().cloned();
                 if let Some(sess) = selected {
-                    if key.code == KeyCode::Enter {
+                    if action == SessionsKeyAction::OpenOrToggle {
                         if let Some(effect) = self.attach_effect_for_session(&sess) {
                             return Some(effect);
                         }
                     }
 
-                    let tool = match key.code {
-                        KeyCode::Char('A') => {
+                    let tool = match action {
+                        SessionsKeyAction::ResumeAuto => {
                             if sess.tool != SessionTool::Claude {
                                 self.status_message = Some(format!(
                                     "Auto Mode ('A') is Claude-only. Press Enter to resume this {} session.",
@@ -2399,7 +2494,7 @@ impl App {
                             }
                             Tool::ClaudeAuto
                         }
-                        KeyCode::Char('D') => {
+                        SessionsKeyAction::ResumeDangerous => {
                             if sess.tool != SessionTool::Claude {
                                 self.status_message = Some(format!(
                                     "Dangerous Mode ('D') is Claude-only. Press Enter to resume this {} session.",
@@ -2443,7 +2538,6 @@ impl App {
                     }));
                 }
             }
-            _ => {}
         }
         None
     }
@@ -2628,48 +2722,50 @@ impl App {
             return None;
         };
         let total = BUILDABLE_TOOLS.len() + 1; // 4 tools + "Build All Images"
-        match key.code {
-            KeyCode::Esc => {
-                return None;
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                modal.selected = if modal.selected == 0 {
-                    total - 1
-                } else {
-                    modal.selected - 1
-                };
-                modal.error = None;
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                modal.selected = (modal.selected + 1) % total;
-                modal.error = None;
-            }
-            KeyCode::Char('c') | KeyCode::Char(' ') => {
-                modal.no_cache = !modal.no_cache;
-                modal.error = None;
-            }
-            KeyCode::Char('d') => {
-                self.open_select_repo_dir_modal(modal.no_cache, modal.selected);
-                return None;
-            }
-            KeyCode::Enter => {
-                let Some(repo_dir) = modal.repo_dir.clone().filter(|p| is_valid_repo_dir(p)) else {
-                    modal.error = Some(
-                        "Repository directory with Dockerfile.claude not found — press 'd' to select it."
-                            .into(),
-                    );
-                    self.build_modal = Some(modal);
+        if let Some(action) = resolve_binding(BUILD_PICKER_BINDINGS, key) {
+            match action {
+                BuildPickerAction::Close => {
                     return None;
-                };
-                let targets = if modal.selected >= BUILDABLE_TOOLS.len() {
-                    BUILDABLE_TOOLS.to_vec()
-                } else {
-                    vec![BUILDABLE_TOOLS[modal.selected]]
-                };
-                self.start_build(repo_dir, targets, modal.no_cache);
-                return None;
+                }
+                BuildPickerAction::MoveUp => {
+                    modal.selected = if modal.selected == 0 {
+                        total - 1
+                    } else {
+                        modal.selected - 1
+                    };
+                    modal.error = None;
+                }
+                BuildPickerAction::MoveDown => {
+                    modal.selected = (modal.selected + 1) % total;
+                    modal.error = None;
+                }
+                BuildPickerAction::ToggleNoCache => {
+                    modal.no_cache = !modal.no_cache;
+                    modal.error = None;
+                }
+                BuildPickerAction::ChangeRepoDir => {
+                    self.open_select_repo_dir_modal(modal.no_cache, modal.selected);
+                    return None;
+                }
+                BuildPickerAction::StartBuild => {
+                    let Some(repo_dir) = modal.repo_dir.clone().filter(|p| is_valid_repo_dir(p))
+                    else {
+                        modal.error = Some(
+                            "Repository directory with Dockerfile.claude not found — press 'd' to select it."
+                                .into(),
+                        );
+                        self.build_modal = Some(modal);
+                        return None;
+                    };
+                    let targets = if modal.selected >= BUILDABLE_TOOLS.len() {
+                        BUILDABLE_TOOLS.to_vec()
+                    } else {
+                        vec![BUILDABLE_TOOLS[modal.selected]]
+                    };
+                    self.start_build(repo_dir, targets, modal.no_cache);
+                    return None;
+                }
             }
-            _ => {}
         }
         self.build_modal = Some(modal);
         None
@@ -2763,6 +2859,7 @@ impl App {
             .unwrap_or_default();
         let rx = start_suspend_job(targets);
         self.options_modal = None;
+        self.help_modal = None;
         self.lifecycle_modal = Some(LifecycleModal::Suspending {
             total,
             completed: 0,
@@ -3127,112 +3224,27 @@ impl App {
             modal.selected = row_count - 1;
         }
 
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('o') | KeyCode::Char('O') => {
-                return None;
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                modal.selected = if modal.selected == 0 {
-                    row_count - 1
-                } else {
-                    modal.selected - 1
-                };
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                modal.selected = (modal.selected + 1) % row_count;
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') => {
-                self.options_modal = Some(modal);
-                self.notification_modal = Some(NotificationSettingsModal::new());
-                return None;
-            }
-            KeyCode::Char('s') | KeyCode::Char('S') => {
-                let entries = collect_suspended_sessions(
-                    &self.store,
-                    &self.running_containers,
-                    &self.all_sessions,
-                    &self.terminals,
-                    self.active_terminal_idx,
-                );
-                if entries.is_empty() {
-                    self.status_message = Some("No running AI containers to suspend.".into());
-                } else {
-                    self.begin_suspend_and_quit(entries);
+        if let Some(action) = resolve_binding(OPTIONS_MODAL_BINDINGS, key) {
+            match action {
+                OptionsModalAction::Close => {
                     return None;
                 }
-            }
-            KeyCode::Char('r') | KeyCode::Char('R') if has_saved => {
-                if let Some(snap) = self.saved_snapshot.clone() {
-                    self.begin_restore_snapshot(snap);
-                    return None;
+                OptionsModalAction::MoveUp => {
+                    modal.selected = if modal.selected == 0 {
+                        row_count - 1
+                    } else {
+                        modal.selected - 1
+                    };
                 }
-            }
-            KeyCode::Char('x') | KeyCode::Char('X') if has_saved => {
-                let _ = self.store.clear_suspended_snapshot();
-                self.saved_snapshot = None;
-                self.status_message = Some("Discarded saved suspended snapshot.".into());
-                modal.selected = modal.selected.min(7);
-            }
-            KeyCode::Left if modal.selected == 0 => {
-                self.options.quit_behavior = self.options.quit_behavior.prev();
-                let _ = self.store.save_options(&self.options);
-            }
-            KeyCode::Right if modal.selected == 0 => {
-                self.options.quit_behavior = self.options.quit_behavior.next();
-                let _ = self.store.save_options(&self.options);
-            }
-            KeyCode::Left | KeyCode::Right if modal.selected == 1 => {
-                self.options.launch_session_mode = self.options.launch_session_mode.toggle();
-                let _ = self.store.save_options(&self.options);
-            }
-            KeyCode::Left if modal.selected == 4 => {
-                let next = prev_recent_limit(self.options.max_recents);
-                self.apply_max_recents_option(next);
-            }
-            KeyCode::Right if modal.selected == 4 => {
-                let next = next_recent_limit(self.options.max_recents);
-                self.apply_max_recents_option(next);
-            }
-            KeyCode::Left if modal.selected == 5 => {
-                self.options.terminal_refresh_mode = self.options.terminal_refresh_mode.prev();
-                let _ = self.store.save_options(&self.options);
-            }
-            KeyCode::Right if modal.selected == 5 => {
-                self.options.terminal_refresh_mode = self.options.terminal_refresh_mode.next();
-                let _ = self.store.save_options(&self.options);
-            }
-            KeyCode::Enter | KeyCode::Char(' ') => match modal.selected {
-                0 => {
-                    self.options.quit_behavior = self.options.quit_behavior.next();
-                    let _ = self.store.save_options(&self.options);
+                OptionsModalAction::MoveDown => {
+                    modal.selected = (modal.selected + 1) % row_count;
                 }
-                1 => {
-                    self.options.launch_session_mode = self.options.launch_session_mode.toggle();
-                    let _ = self.store.save_options(&self.options);
-                }
-                2 => {
-                    self.options.auto_restore_on_launch = !self.options.auto_restore_on_launch;
-                    let _ = self.store.save_options(&self.options);
-                }
-                3 => {
-                    self.options.reopen_terminals_on_restore =
-                        !self.options.reopen_terminals_on_restore;
-                    let _ = self.store.save_options(&self.options);
-                }
-                4 => {
-                    let next = next_recent_limit(self.options.max_recents);
-                    self.apply_max_recents_option(next);
-                }
-                5 => {
-                    self.options.terminal_refresh_mode = self.options.terminal_refresh_mode.next();
-                    let _ = self.store.save_options(&self.options);
-                }
-                6 => {
+                OptionsModalAction::OpenNotifications => {
                     self.options_modal = Some(modal);
                     self.notification_modal = Some(NotificationSettingsModal::new());
                     return None;
                 }
-                7 => {
+                OptionsModalAction::SuspendNow => {
                     let entries = collect_suspended_sessions(
                         &self.store,
                         &self.running_containers,
@@ -3247,21 +3259,125 @@ impl App {
                         return None;
                     }
                 }
-                8 if has_saved => {
-                    if let Some(snap) = self.saved_snapshot.clone() {
-                        self.begin_restore_snapshot(snap);
-                        return None;
+                OptionsModalAction::RestoreSaved => {
+                    if has_saved {
+                        if let Some(snap) = self.saved_snapshot.clone() {
+                            self.begin_restore_snapshot(snap);
+                            return None;
+                        }
                     }
                 }
-                9 if has_saved => {
-                    let _ = self.store.clear_suspended_snapshot();
-                    self.saved_snapshot = None;
-                    self.status_message = Some("Discarded saved suspended snapshot.".into());
-                    modal.selected = 7;
+                OptionsModalAction::DiscardSaved => {
+                    if has_saved {
+                        let _ = self.store.clear_suspended_snapshot();
+                        self.saved_snapshot = None;
+                        self.status_message = Some("Discarded saved suspended snapshot.".into());
+                        modal.selected = modal.selected.min(7);
+                    }
                 }
-                _ => {}
-            },
-            _ => {}
+                OptionsModalAction::PrevValue => match modal.selected {
+                    0 => {
+                        self.options.quit_behavior = self.options.quit_behavior.prev();
+                        let _ = self.store.save_options(&self.options);
+                    }
+                    1 => {
+                        self.options.launch_session_mode = self.options.launch_session_mode.toggle();
+                        let _ = self.store.save_options(&self.options);
+                    }
+                    4 => {
+                        let next = prev_recent_limit(self.options.max_recents);
+                        self.apply_max_recents_option(next);
+                    }
+                    5 => {
+                        self.options.terminal_refresh_mode =
+                            self.options.terminal_refresh_mode.prev();
+                        let _ = self.store.save_options(&self.options);
+                    }
+                    _ => {}
+                },
+                OptionsModalAction::NextValue => match modal.selected {
+                    0 => {
+                        self.options.quit_behavior = self.options.quit_behavior.next();
+                        let _ = self.store.save_options(&self.options);
+                    }
+                    1 => {
+                        self.options.launch_session_mode = self.options.launch_session_mode.toggle();
+                        let _ = self.store.save_options(&self.options);
+                    }
+                    4 => {
+                        let next = next_recent_limit(self.options.max_recents);
+                        self.apply_max_recents_option(next);
+                    }
+                    5 => {
+                        self.options.terminal_refresh_mode =
+                            self.options.terminal_refresh_mode.next();
+                        let _ = self.store.save_options(&self.options);
+                    }
+                    _ => {}
+                },
+                OptionsModalAction::Activate => match modal.selected {
+                    0 => {
+                        self.options.quit_behavior = self.options.quit_behavior.next();
+                        let _ = self.store.save_options(&self.options);
+                    }
+                    1 => {
+                        self.options.launch_session_mode = self.options.launch_session_mode.toggle();
+                        let _ = self.store.save_options(&self.options);
+                    }
+                    2 => {
+                        self.options.auto_restore_on_launch = !self.options.auto_restore_on_launch;
+                        let _ = self.store.save_options(&self.options);
+                    }
+                    3 => {
+                        self.options.reopen_terminals_on_restore =
+                            !self.options.reopen_terminals_on_restore;
+                        let _ = self.store.save_options(&self.options);
+                    }
+                    4 => {
+                        let next = next_recent_limit(self.options.max_recents);
+                        self.apply_max_recents_option(next);
+                    }
+                    5 => {
+                        self.options.terminal_refresh_mode =
+                            self.options.terminal_refresh_mode.next();
+                        let _ = self.store.save_options(&self.options);
+                    }
+                    6 => {
+                        self.options_modal = Some(modal);
+                        self.notification_modal = Some(NotificationSettingsModal::new());
+                        return None;
+                    }
+                    7 => {
+                        let entries = collect_suspended_sessions(
+                            &self.store,
+                            &self.running_containers,
+                            &self.all_sessions,
+                            &self.terminals,
+                            self.active_terminal_idx,
+                        );
+                        if entries.is_empty() {
+                            self.status_message =
+                                Some("No running AI containers to suspend.".into());
+                        } else {
+                            self.begin_suspend_and_quit(entries);
+                            return None;
+                        }
+                    }
+                    8 if has_saved => {
+                        if let Some(snap) = self.saved_snapshot.clone() {
+                            self.begin_restore_snapshot(snap);
+                            return None;
+                        }
+                    }
+                    9 if has_saved => {
+                        let _ = self.store.clear_suspended_snapshot();
+                        self.saved_snapshot = None;
+                        self.status_message = Some("Discarded saved suspended snapshot.".into());
+                        modal.selected = 7;
+                    }
+                    _ => {}
+                },
+            }
         }
 
         self.options_modal = Some(modal);
@@ -3915,160 +4031,217 @@ impl App {
             }
         };
 
-        // If Directory Browser mode is open inside the modal, route keys to DirPicker
+        // If Directory Browser mode is open inside the modal, route keys via `DIR_PICKER_BINDINGS`
         if let Some(mut picker) = modal.dir_picker.take() {
-            match key.code {
-                KeyCode::Esc => {
-                    modal.hint = None;
-                }
-                KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    modal.hint = None;
-                }
-                KeyCode::Up => {
-                    picker.move_up();
-                    modal.dir_picker = Some(picker);
-                }
-                KeyCode::Down => {
-                    picker.move_down();
-                    modal.dir_picker = Some(picker);
-                }
-                KeyCode::Left => {
-                    picker.go_parent();
-                    modal.dir_picker = Some(picker);
-                }
-                KeyCode::Right => {
-                    let entries = picker.visible_entries();
-                    if matches!(
-                        entries.get(picker.selected),
-                        Some(dir_picker::DirPickerEntry::Subdir { .. })
-                    ) {
-                        picker.activate_selected();
+            if let Some(action) = resolve_binding(DIR_PICKER_BINDINGS, key) {
+                match action {
+                    DirPickerAction::Close => {
+                        modal.hint = None;
                     }
-                    modal.dir_picker = Some(picker);
-                }
-                KeyCode::Enter => {
-                    if let Some(chosen) = picker.activate_selected() {
+                    DirPickerAction::MoveUp => {
+                        picker.move_up();
+                        modal.dir_picker = Some(picker);
+                    }
+                    DirPickerAction::MoveDown => {
+                        picker.move_down();
+                        modal.dir_picker = Some(picker);
+                    }
+                    DirPickerAction::GoParent => {
+                        picker.go_parent();
+                        modal.dir_picker = Some(picker);
+                    }
+                    DirPickerAction::OpenSubdir => {
+                        let entries = picker.visible_entries();
+                        if matches!(
+                            entries.get(picker.selected),
+                            Some(dir_picker::DirPickerEntry::Subdir { .. })
+                        ) {
+                            picker.activate_selected();
+                        }
+                        modal.dir_picker = Some(picker);
+                    }
+                    DirPickerAction::Activate => {
+                        if let Some(chosen) = picker.activate_selected() {
+                            modal.input = self.store.format_display_path(&chosen);
+                            modal.suggestion_idx = None;
+                            modal.confirm_create_path = None;
+                            modal.error = None;
+                            modal.hint = Some(selected_hint.to_string());
+                        } else {
+                            modal.dir_picker = Some(picker);
+                        }
+                    }
+                    DirPickerAction::PickHighlighted => {
+                        let chosen = picker.pick_highlighted();
                         modal.input = self.store.format_display_path(&chosen);
                         modal.suggestion_idx = None;
                         modal.confirm_create_path = None;
                         modal.error = None;
                         modal.hint = Some(selected_hint.to_string());
-                    } else {
+                    }
+                    DirPickerAction::Backspace => {
+                        if !picker.pop_filter_char() {
+                            picker.go_parent();
+                        }
+                        modal.dir_picker = Some(picker);
+                    }
+                    DirPickerAction::ClearFilter => {
+                        picker.clear_filter();
+                        modal.dir_picker = Some(picker);
+                    }
+                    DirPickerAction::ToggleHidden => {
+                        picker.toggle_hidden();
                         modal.dir_picker = Some(picker);
                     }
                 }
-                KeyCode::Char(' ') => {
-                    let chosen = picker.pick_highlighted();
-                    modal.input = self.store.format_display_path(&chosen);
-                    modal.suggestion_idx = None;
-                    modal.confirm_create_path = None;
-                    modal.error = None;
-                    modal.hint = Some(selected_hint.to_string());
-                }
-                KeyCode::Backspace => {
-                    if !picker.pop_filter_char() {
-                        picker.go_parent();
-                    }
-                    modal.dir_picker = Some(picker);
-                }
-                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    picker.clear_filter();
-                    modal.dir_picker = Some(picker);
-                }
-                KeyCode::Char('h') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    picker.toggle_hidden();
-                    modal.dir_picker = Some(picker);
-                }
-                KeyCode::Char(c)
-                    if !key.modifiers.contains(KeyModifiers::CONTROL)
-                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+            } else if let KeyCode::Char(c) = key.code {
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT)
                 {
                     picker.push_filter_char(c);
-                    modal.dir_picker = Some(picker);
                 }
-                _ => {
-                    modal.dir_picker = Some(picker);
-                }
+                modal.dir_picker = Some(picker);
+            } else {
+                modal.dir_picker = Some(picker);
             }
             self.dir_prompt_modal = Some(modal);
             return None;
         }
 
-        match key.code {
-            KeyCode::Esc => {
-                match modal.purpose {
-                    DirPromptPurpose::SelectWorkspace => {
-                        self.status_message = Some("Canceled folder selection.".into());
+        if let Some(action) = resolve_binding(DIR_PROMPT_BINDINGS, key) {
+            match action {
+                DirPromptAction::Close => {
+                    match modal.purpose {
+                        DirPromptPurpose::SelectWorkspace => {
+                            self.status_message = Some("Canceled folder selection.".into());
+                        }
+                        DirPromptPurpose::SelectRepoDir { no_cache, selected } => {
+                            self.open_build_modal(no_cache, selected);
+                        }
+                        DirPromptPurpose::ResumeSession { .. } => {
+                            self.status_message = Some("Canceled resume.".into());
+                        }
                     }
-                    DirPromptPurpose::SelectRepoDir { no_cache, selected } => {
-                        self.open_build_modal(no_cache, selected);
-                    }
-                    DirPromptPurpose::ResumeSession { .. } => {
-                        self.status_message = Some("Canceled resume.".into());
+                    return None;
+                }
+                DirPromptAction::Autocomplete => {
+                    if let Some(comp) = autocomplete_directory_input(
+                        &self.store,
+                        &self.active_workspace,
+                        &modal.input,
+                    ) {
+                        modal.input = comp.completed_input;
+                        modal.hint = comp.hint;
+                        modal.suggestion_idx = None;
+                        modal.confirm_create_path = None;
+                        modal.error = None;
                     }
                 }
-                return None;
-            }
-            KeyCode::Tab => {
-                if let Some(comp) =
-                    autocomplete_directory_input(&self.store, &self.active_workspace, &modal.input)
-                {
-                    modal.input = comp.completed_input;
-                    modal.hint = comp.hint;
+                DirPromptAction::OpenBrowser => {
+                    let start = self.expand_user_path(&modal.input);
+                    modal.dir_picker =
+                        Some(DirPicker::open(start.as_deref(), &self.active_workspace));
+                    modal.hint = None;
+                    modal.error = None;
+                }
+                DirPromptAction::PrevSuggestion => {
+                    if !modal.suggestions.is_empty() {
+                        let next = match modal.suggestion_idx {
+                            Some(0) | None => modal.suggestions.len() - 1,
+                            Some(i) => i - 1,
+                        };
+                        modal.suggestion_idx = Some(next);
+                        modal.input = self.store.format_display_path(&modal.suggestions[next]);
+                        modal.confirm_create_path = None;
+                        modal.hint = None;
+                        modal.error = None;
+                    }
+                }
+                DirPromptAction::NextSuggestion => {
+                    if !modal.suggestions.is_empty() {
+                        let next = match modal.suggestion_idx {
+                            None => 0,
+                            Some(i) => (i + 1) % modal.suggestions.len(),
+                        };
+                        modal.suggestion_idx = Some(next);
+                        modal.input = self.store.format_display_path(&modal.suggestions[next]);
+                        modal.confirm_create_path = None;
+                        modal.hint = None;
+                        modal.error = None;
+                    }
+                }
+                DirPromptAction::Backspace => {
+                    modal.input.pop();
                     modal.suggestion_idx = None;
                     modal.confirm_create_path = None;
+                    modal.hint = None;
                     modal.error = None;
                 }
-            }
-            KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                let start = self.expand_user_path(&modal.input);
-                modal.dir_picker = Some(DirPicker::open(start.as_deref(), &self.active_workspace));
-                modal.hint = None;
-                modal.error = None;
-            }
-            KeyCode::Up => {
-                if !modal.suggestions.is_empty() {
-                    let next = match modal.suggestion_idx {
-                        Some(0) | None => modal.suggestions.len() - 1,
-                        Some(i) => i - 1,
-                    };
-                    modal.suggestion_idx = Some(next);
-                    modal.input = self.store.format_display_path(&modal.suggestions[next]);
+                DirPromptAction::ClearInput => {
+                    modal.input.clear();
+                    modal.suggestion_idx = None;
                     modal.confirm_create_path = None;
                     modal.hint = None;
                     modal.error = None;
                 }
-            }
-            KeyCode::Down => {
-                if !modal.suggestions.is_empty() {
-                    let next = match modal.suggestion_idx {
-                        None => 0,
-                        Some(i) => (i + 1) % modal.suggestions.len(),
+                DirPromptAction::Submit => {
+                    let Some(target) = self.expand_user_path(&modal.input) else {
+                        modal.error = Some("Directory path cannot be empty.".into());
+                        self.dir_prompt_modal = Some(modal);
+                        return None;
                     };
-                    modal.suggestion_idx = Some(next);
-                    modal.input = self.store.format_display_path(&modal.suggestions[next]);
-                    modal.confirm_create_path = None;
-                    modal.hint = None;
-                    modal.error = None;
+
+                    if target.is_dir() {
+                        if matches!(modal.purpose, DirPromptPurpose::SelectRepoDir { .. })
+                            && !is_valid_repo_dir(&target)
+                        {
+                            modal.error = Some(
+                                "Directory does not contain Dockerfile.claude (select the ai-cli-in-docker repo)."
+                                    .into(),
+                            );
+                            self.dir_prompt_modal = Some(modal);
+                            return None;
+                        }
+                        return self.finish_dir_prompt(target, modal.purpose, false);
+                    }
+
+                    if target.exists() {
+                        modal.error = Some("Path exists and is not a directory.".into());
+                        modal.confirm_create_path = None;
+                        self.dir_prompt_modal = Some(modal);
+                        return None;
+                    }
+
+                    if matches!(modal.purpose, DirPromptPurpose::SelectRepoDir { .. }) {
+                        modal.error = Some("Repository directory does not exist.".into());
+                        self.dir_prompt_modal = Some(modal);
+                        return None;
+                    }
+
+                    if modal.confirm_create_path.as_ref() == Some(&target) {
+                        match std::fs::create_dir_all(&target) {
+                            Ok(()) => {
+                                return self.finish_dir_prompt(target, modal.purpose, true);
+                            }
+                            Err(e) => {
+                                modal.error = Some(format!("Failed to create directory: {e}"));
+                                modal.confirm_create_path = None;
+                                self.dir_prompt_modal = Some(modal);
+                                return None;
+                            }
+                        }
+                    } else {
+                        modal.confirm_create_path = Some(target);
+                        modal.hint = None;
+                        modal.error = None;
+                        self.dir_prompt_modal = Some(modal);
+                        return None;
+                    }
                 }
             }
-            KeyCode::Backspace => {
-                modal.input.pop();
-                modal.suggestion_idx = None;
-                modal.confirm_create_path = None;
-                modal.hint = None;
-                modal.error = None;
-            }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                modal.input.clear();
-                modal.suggestion_idx = None;
-                modal.confirm_create_path = None;
-                modal.hint = None;
-                modal.error = None;
-            }
-            KeyCode::Char(c)
-                if !key.modifiers.contains(KeyModifiers::CONTROL)
-                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+        } else if let KeyCode::Char(c) = key.code {
+            if !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT)
             {
                 modal.input.push(c);
                 modal.suggestion_idx = None;
@@ -4076,61 +4249,6 @@ impl App {
                 modal.hint = None;
                 modal.error = None;
             }
-            KeyCode::Enter => {
-                let Some(target) = self.expand_user_path(&modal.input) else {
-                    modal.error = Some("Directory path cannot be empty.".into());
-                    self.dir_prompt_modal = Some(modal);
-                    return None;
-                };
-
-                if target.is_dir() {
-                    if matches!(modal.purpose, DirPromptPurpose::SelectRepoDir { .. })
-                        && !is_valid_repo_dir(&target)
-                    {
-                        modal.error = Some(
-                            "Directory does not contain Dockerfile.claude (select the ai-cli-in-docker repo)."
-                                .into(),
-                        );
-                        self.dir_prompt_modal = Some(modal);
-                        return None;
-                    }
-                    return self.finish_dir_prompt(target, modal.purpose, false);
-                }
-
-                if target.exists() {
-                    modal.error = Some("Path exists and is not a directory.".into());
-                    modal.confirm_create_path = None;
-                    self.dir_prompt_modal = Some(modal);
-                    return None;
-                }
-
-                if matches!(modal.purpose, DirPromptPurpose::SelectRepoDir { .. }) {
-                    modal.error = Some("Repository directory does not exist.".into());
-                    self.dir_prompt_modal = Some(modal);
-                    return None;
-                }
-
-                if modal.confirm_create_path.as_ref() == Some(&target) {
-                    match std::fs::create_dir_all(&target) {
-                        Ok(()) => {
-                            return self.finish_dir_prompt(target, modal.purpose, true);
-                        }
-                        Err(e) => {
-                            modal.error = Some(format!("Failed to create directory: {e}"));
-                            modal.confirm_create_path = None;
-                            self.dir_prompt_modal = Some(modal);
-                            return None;
-                        }
-                    }
-                } else {
-                    modal.confirm_create_path = Some(target);
-                    modal.hint = None;
-                    modal.error = None;
-                    self.dir_prompt_modal = Some(modal);
-                    return None;
-                }
-            }
-            _ => {}
         }
 
         self.dir_prompt_modal = Some(modal);
@@ -4138,8 +4256,11 @@ impl App {
     }
 
     fn handle_workspaces_key(&mut self, key: KeyEvent) -> Option<UiEffect> {
-        match key.code {
-            KeyCode::Char('g') => {
+        let Some(action) = resolve_binding(WORKSPACES_BINDINGS, key) else {
+            return None;
+        };
+        match action {
+            WorkspacesKeyAction::CycleGrouping => {
                 let prev_project = {
                     let rows = self.recent_rows();
                     match rows.get(self.recents_selected) {
@@ -4164,14 +4285,14 @@ impl App {
                     self.recent_group_by.label()
                 ));
             }
-            KeyCode::Char('/') => {
+            WorkspacesKeyAction::StartSearch => {
                 self.workspace_pane = WorkspacePane::Recents;
                 self.recent_search_active = true;
                 self.status_message = Some(
                     "Search projects: type to filter, ↑/↓ navigate, Enter lock, Esc clear.".into(),
                 );
             }
-            KeyCode::Char('s') => {
+            WorkspacesKeyAction::ViewProjectSessions => {
                 let selected_proj = {
                     let rows = self.recent_rows();
                     match rows.get(self.recents_selected) {
@@ -4195,7 +4316,10 @@ impl App {
                     );
                 }
             }
-            KeyCode::Char('z') if self.workspace_pane == WorkspacePane::Recents => {
+            WorkspacesKeyAction::FoldAll => {
+                if self.workspace_pane != WorkspacePane::Recents {
+                    return None;
+                }
                 if self.recent_group_by == RecentGroupBy::Flat {
                     self.status_message =
                         Some("Currently in Flat view — press 'g' to group recent projects.".into());
@@ -4256,7 +4380,7 @@ impl App {
                 }
                 self.clamp_selections();
             }
-            KeyCode::Left => match self.workspace_pane {
+            WorkspacesKeyAction::LeftOrCollapse => match self.workspace_pane {
                 WorkspacePane::Profiles => {
                     self.workspace_pane = WorkspacePane::Recents;
                 }
@@ -4289,10 +4413,10 @@ impl App {
                     }
                 }
             },
-            KeyCode::Char('h') => {
+            WorkspacesKeyAction::FocusRecents => {
                 self.workspace_pane = WorkspacePane::Recents;
             }
-            KeyCode::Right => match self.workspace_pane {
+            WorkspacesKeyAction::RightOrExpand => match self.workspace_pane {
                 WorkspacePane::Profiles => {}
                 WorkspacePane::Recents => {
                     let collapsed_key = {
@@ -4312,10 +4436,10 @@ impl App {
                     }
                 }
             },
-            KeyCode::Char('l') => {
+            WorkspacesKeyAction::FocusProfiles => {
                 self.workspace_pane = WorkspacePane::Profiles;
             }
-            KeyCode::Char(' ') => match self.workspace_pane {
+            WorkspacesKeyAction::SpaceToggleOrSwitch => match self.workspace_pane {
                 WorkspacePane::Profiles => {
                     self.workspace_pane = WorkspacePane::Recents;
                 }
@@ -4335,7 +4459,7 @@ impl App {
                     }
                 }
             },
-            KeyCode::Up | KeyCode::Char('k') => match self.workspace_pane {
+            WorkspacesKeyAction::MoveUp => match self.workspace_pane {
                 WorkspacePane::Recents => {
                     let len = self.recent_rows().len();
                     if len > 0 {
@@ -4356,7 +4480,7 @@ impl App {
                     }
                 }
             },
-            KeyCode::Down | KeyCode::Char('j') => match self.workspace_pane {
+            WorkspacesKeyAction::MoveDown => match self.workspace_pane {
                 WorkspacePane::Recents => {
                     let len = self.recent_rows().len();
                     if len > 0 {
@@ -4369,10 +4493,10 @@ impl App {
                     }
                 }
             },
-            KeyCode::Char('n') => {
+            WorkspacesKeyAction::NewProfile => {
                 self.creating_profile_input = Some(String::new());
             }
-            KeyCode::Char('H') => {
+            WorkspacesKeyAction::ToggleHooks => {
                 let target_profile = match self.workspace_pane {
                     WorkspacePane::Profiles => self
                         .profiles
@@ -4397,7 +4521,7 @@ impl App {
                     include_images: false,
                 });
             }
-            KeyCode::Enter => match self.workspace_pane {
+            WorkspacesKeyAction::Activate => match self.workspace_pane {
                 WorkspacePane::Recents => {
                     enum RecentAction {
                         ToggleGroup(String),
@@ -4453,7 +4577,6 @@ impl App {
                     }
                 }
             },
-            _ => {}
         }
         None
     }
@@ -4492,49 +4615,6 @@ pub fn run_tui(store: ProfileStore, workspace: PathBuf, initial_tab: Tab) -> Res
     terminal.show_cursor()?;
 
     result
-}
-
-fn is_mouse_toggle_key(key: KeyEvent) -> bool {
-    // Note: on Unix terminals without Kitty/CSI-u, crossterm decodes raw 0x1f (Ctrl+_ / Ctrl+-) as Ctrl+'7'.
-    key.code == KeyCode::F(9)
-        || (key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('_') | KeyCode::Char('-') | KeyCode::Char('7')))
-}
-
-fn is_terminal_toggle_key(key: KeyEvent) -> bool {
-    // Note: on Unix terminals without Kitty/CSI-u, crossterm decodes raw 0x1c (Ctrl+\) as Ctrl+'4'.
-    key.code == KeyCode::F(12)
-        || (key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('\\') | KeyCode::Char('4')))
-}
-
-fn is_terminal_switcher_key(key: KeyEvent) -> bool {
-    key.code == KeyCode::F(8)
-        || (key.modifiers.contains(KeyModifiers::CONTROL)
-            && !key.modifiers.contains(KeyModifiers::ALT)
-            && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q')))
-}
-
-fn is_terminal_next_key(key: KeyEvent) -> bool {
-    // Note: crossterm decodes raw 0x1e (Ctrl+^ / Ctrl+6) as Ctrl+'6'.
-    key.code == KeyCode::F(11)
-        || (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::PageDown)
-        || (key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('^') | KeyCode::Char('6')))
-        || (key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Right)
-}
-
-fn is_terminal_prev_key(key: KeyEvent) -> bool {
-    // Note: on Unix terminals without Kitty/CSI-u, crossterm decodes raw 0x00
-    // (Ctrl+2 / Ctrl+@ / Ctrl+Space) as Ctrl+' ' (or Null / '@' / '2' under CSI-u/Windows).
-    key.code == KeyCode::F(10)
-        || (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::PageUp)
-        || (key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(
-                key.code,
-                KeyCode::Char('@') | KeyCode::Char(' ') | KeyCode::Char('2') | KeyCode::Null
-            ))
-        || (key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Left)
 }
 
 fn run_loop(
@@ -6552,5 +6632,109 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.notification_modal.is_none());
         assert!(app.options_modal.is_some());
+    }
+
+    #[test]
+    fn help_modal_opens_scrolls_and_closes_on_manager_tabs_and_respects_search() {
+        let tmp = TempDir::new().unwrap();
+        let store = ProfileStore::with_home(tmp.path().to_path_buf());
+        let mut app = App::new(store, tmp.path().to_path_buf(), Tab::Launch);
+
+        // '?' opens Help focused on Tab::Launch
+        app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+        let modal = app.help_modal.as_ref().expect("help modal should open");
+        assert_eq!(modal.focused_tab, Tab::Launch);
+        assert_eq!(modal.scroll, 0);
+        assert!(app.has_modal_open());
+
+        // Scroll down/up/page/end/home + mouse wheel
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.help_modal.as_ref().unwrap().scroll, 1);
+        app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert_eq!(app.help_modal.as_ref().unwrap().scroll, 11);
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.help_modal.as_ref().unwrap().scroll, 10);
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 10,
+                row: 10,
+                modifiers: KeyModifiers::NONE,
+            },
+            100,
+            24,
+        );
+        assert_eq!(app.help_modal.as_ref().unwrap().scroll, 13);
+        app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        let end_scroll = app.help_modal.as_ref().unwrap().scroll;
+        assert!(end_scroll > 0);
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.help_modal.as_ref().unwrap().scroll, end_scroll - 1);
+        app.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        assert_eq!(app.help_modal.as_ref().unwrap().scroll, 0);
+
+        // '?' closes Help cleanly
+        app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+        assert!(app.help_modal.is_none());
+
+        // Switch to Tab 2 (Sessions) and verify F1 opens Help focused on Sessions
+        app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE));
+        assert_eq!(app.help_modal.as_ref().unwrap().focused_tab, Tab::Sessions);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.help_modal.is_none());
+
+        // While '/' search is active on Tab 2, '?' types into search instead of opening Help
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        assert!(app.session_search_active);
+        app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+        assert!(app.help_modal.is_none());
+        assert_eq!(app.session_search_query, "?");
+    }
+
+    #[test]
+    fn help_modal_tab4_f1_and_switcher_question_mark_leave_bare_question_mark_for_pty() {
+        let tmp = TempDir::new().unwrap();
+        let store = ProfileStore::with_home(tmp.path().to_path_buf());
+        let mut app = App::new(store, tmp.path().to_path_buf(), Tab::Terminal);
+
+        let mut cmd = portable_pty::CommandBuilder::new("cat");
+        cmd.arg("-");
+        let term = EmbeddedTerminal::spawn_command(
+            1,
+            "ctr-help-test".into(),
+            "claude:repo".into(),
+            "~/repo".into(),
+            "default".into(),
+            None,
+            cmd,
+            24,
+            80,
+        )
+        .unwrap();
+        app.terminals.push(term);
+
+        // Bare '?' on active Tab 4 passes to PTY and does NOT open Help
+        app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+        assert!(app.help_modal.is_none());
+        assert_eq!(app.tab, Tab::Terminal);
+
+        // F1 directly opens Help focused on Tab::Terminal
+        app.handle_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE));
+        assert_eq!(app.help_modal.as_ref().unwrap().focused_tab, Tab::Terminal);
+        // Pressing F1 again closes Help and stays on Tab::Terminal
+        app.handle_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE));
+        assert!(app.help_modal.is_none());
+        assert_eq!(app.tab, Tab::Terminal);
+
+        // F8 -> '?' opens Help focused on Tab::Terminal and closes switcher
+        app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
+        assert!(app.terminal_switcher_modal.is_some());
+        app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+        assert!(app.terminal_switcher_modal.is_none());
+        assert_eq!(app.help_modal.as_ref().unwrap().focused_tab, Tab::Terminal);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.help_modal.is_none());
+        assert_eq!(app.tab, Tab::Terminal);
     }
 }

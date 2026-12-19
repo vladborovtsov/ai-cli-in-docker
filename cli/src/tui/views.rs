@@ -8,11 +8,19 @@ use crate::tui::dir_picker::{DirPicker, DirPickerEntry};
 use crate::tui::grouping::{
     format_tokens_compact, RecentGroupBy, RecentRow, SessionGroupBy, SessionRow,
 };
+use crate::tui::help::{
+    fit_footer_segments, help_content_line_count, help_modal_outer_height, ordered_help_sections,
+};
+use crate::tui::keybindings::{
+    format_specs_joined, help_modal_footer_hints, manager_footer_hints, terminal_footer_hints,
+    terminal_manager_pill_label, terminal_switcher_footer_text, HELP_OPEN_KEYS,
+    TERMINAL_SWITCHER_KEYS,
+};
 use crate::tui::terminal::EmbeddedTerminal;
 use crate::tui::{
-    ActiveBuild, App, BuildModal, DirPromptModal, DirPromptPurpose, LaunchAction, LifecycleModal,
-    NotificationSettingsModal, OptionsModal, ProfilePickerModal, SessionFilter, Tab,
-    TerminalSwitcherModal, WorkspacePane, TAB4_TOP_BAR_HEIGHT,
+    ActiveBuild, App, BuildModal, DirPromptModal, DirPromptPurpose, HelpModal, LaunchAction,
+    LifecycleModal, NotificationSettingsModal, OptionsModal, ProfilePickerModal, SessionFilter,
+    Tab, TerminalSwitcherModal, WorkspacePane, TAB4_TOP_BAR_HEIGHT,
 };
 use chrono::{DateTime, Local, Utc};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -52,6 +60,8 @@ pub fn render(frame: &mut Frame, app: &App) {
 
     if let Some(modal) = &app.lifecycle_modal {
         render_lifecycle_modal(frame, app, modal);
+    } else if let Some(modal) = &app.help_modal {
+        render_help_modal(frame, modal);
     } else if let Some(modal) = &app.notification_modal {
         render_notification_settings_modal(frame, app, modal);
     } else if let Some(modal) = &app.options_modal {
@@ -1304,43 +1314,51 @@ fn render_project_sessions_preview(
 }
 
 fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
-    let base_help = match app.tab {
-        Tab::Launch => {
-            "↑/↓: Move | Enter: Run | c: New/Recent | w: Folder | p: Profile | b: Build | o: Options | s: SSH | h: Hooks | Tab/1-4: Tabs | r: Refresh | q: Quit"
-        }
+    let footer_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Length(1)])
+        .split(area);
+    let help_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(10), Constraint::Length(12)])
+        .split(footer_rows[1]);
+    let avail_w = help_cols[0].width as usize;
+
+    let search_active = app.is_search_input_active();
+    let has_active_filter = match app.tab {
         Tab::Sessions => {
-            if app.session_search_active {
-                "Type to filter | ↑/↓: Select | Backspace/Ctrl+U: Edit | Enter: Lock filter | Esc: Clear search"
-            } else if app.session_project_scope.is_some() || !app.session_search_query.is_empty() {
-                "↑/↓: Select | Enter: Attach/Resume | /: Search | p: Clear Project | g: Group | f: Filter | t: Tool | Esc: Clear | q: Quit"
-            } else {
-                "↑/↓: Select | Enter: Attach/Resume | /: Search | p: Project Scope | g: Group | f: Filter | t: Tool | w: Dir | a/x: Live | q: Quit"
-            }
+            app.session_project_scope.is_some() || !app.session_search_query.is_empty()
         }
-        Tab::Workspaces => {
-            if app.recent_search_active {
-                "Type to filter projects | ↑/↓: Select | Backspace/Ctrl+U: Edit | Enter: Lock filter | Esc: Clear search"
-            } else if !app.recent_search_query.is_empty() {
-                "←/→/Space: Pane/Fold | ↑/↓: Move | s: Sessions | /: Search | Enter: Activate | Esc: Clear | q: Quit"
-            } else {
-                "←/→/Space: Pane/Fold | ↑/↓: Move | Enter: Activate | s: Sessions | /: Search | g: Group | n: New Profile | H: Hooks | q: Quit"
-            }
-        }
-        Tab::Terminal => {
-            "Tab/1-3: Manager Tabs | b: Build | o: Options | q: Quit"
-        }
+        Tab::Workspaces => !app.recent_search_query.is_empty(),
+        _ => false,
     };
-    let mouse_hint = if app.mouse_capture_enabled {
-        "F9/Ctrl+_: Select"
-    } else {
-        "[SEL MODE] F9/Ctrl+_: Mouse"
-    };
-    let mut help = format!("{base_help} | {mouse_hint}");
-    if !app.terminals.is_empty() && app.tab != Tab::Terminal {
-        help.push_str(&format!(
-            " | Ctrl+\\/F12: Terminal ({}) | F8/Ctrl+Q: Tabs",
-            app.terminals.len()
-        ));
+    let (pinned_left, optional, pinned_right) = manager_footer_hints(
+        app.tab,
+        search_active,
+        has_active_filter,
+        app.terminals.len(),
+        app.mouse_capture_enabled,
+    );
+
+    let fitted = fit_footer_segments(&pinned_left, &optional, &pinned_right, " | ", avail_w);
+    let mut help_spans: Vec<Span<'static>> = Vec::with_capacity(fitted.len() * 2);
+    for (idx, seg) in fitted.into_iter().enumerate() {
+        if idx > 0 {
+            help_spans.push(Span::styled(" | ", Style::default().fg(Color::DarkGray)));
+        }
+        let style = if seg == "[SEL MODE]" {
+            Style::default()
+                .fg(Color::White)
+                .bg(Color::Magenta)
+                .add_modifier(Modifier::BOLD)
+        } else if seg.ends_with(": Help") {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Cyan)
+        };
+        help_spans.push(Span::styled(seg, style));
     }
 
     let bg_build_span: Option<Span<'static>> = app
@@ -1422,20 +1440,8 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         Span::styled("[SSH: OFF] ", Style::default().fg(Color::DarkGray))
     };
 
-    let footer_rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Length(1)])
-        .split(area);
     frame.render_widget(Paragraph::new(status_line), footer_rows[0]);
-
-    let help_cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(10), Constraint::Length(12)])
-        .split(footer_rows[1]);
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(help, Style::default().fg(Color::Cyan)))),
-        help_cols[0],
-    );
+    frame.render_widget(Paragraph::new(Line::from(help_spans)), help_cols[0]);
     frame.render_widget(
         Paragraph::new(Line::from(ssh_span)).alignment(ratatui::layout::Alignment::Right),
         help_cols[1],
@@ -2005,37 +2011,52 @@ fn render_embedded_terminal_workspace(frame: &mut Frame, app: &App, modal_open: 
             ),
         ])
     } else {
-        let mut spans = vec![
-            Span::styled(
-                " F12 / Ctrl+\\: Manager Tabs ",
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                " | F8/Ctrl+Q: Switch/SSH | Ctrl+2/6 or F10/F11: Prev/Next | Ctrl+Alt+W: Close | ",
-                Style::default().fg(Color::DarkGray),
-            ),
-        ];
-        if app.mouse_capture_enabled {
-            spans.push(Span::styled(
-                "F9/Ctrl+_: Select",
-                Style::default().fg(Color::DarkGray),
-            ));
-        } else {
-            spans.push(Span::styled(
-                " [SEL MODE] F9/Ctrl+_: Mouse ",
-                Style::default()
-                    .fg(Color::White)
-                    .bg(Color::Magenta)
-                    .add_modifier(Modifier::BOLD),
-            ));
+        let avail_w = bottom_cols[0].width as usize;
+        let manager_pill = terminal_manager_pill_label();
+        let mut used_w = manager_pill.chars().count();
+        let mut spans = vec![Span::styled(
+            manager_pill,
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )];
+
+        if !app.mouse_capture_enabled {
+            let sel_pill = " [SEL MODE] ";
+            if used_w + 1 + sel_pill.chars().count() <= avail_w {
+                spans.push(Span::raw(" "));
+                spans.push(Span::styled(
+                    sel_pill,
+                    Style::default()
+                        .fg(Color::White)
+                        .bg(Color::Magenta)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                used_w += 1 + sel_pill.chars().count();
+            }
         }
-        spans.push(Span::styled(
-            " | Ctrl+V/F7: Img | Ctrl+B d: Detach",
-            Style::default().fg(Color::DarkGray),
-        ));
+
+        let (optional, pinned_right) = terminal_footer_hints(app.mouse_capture_enabled);
+        let rem_w = avail_w.saturating_sub(used_w + 1);
+        let fitted =
+            fit_footer_segments::<&str, _, _>(&[], &optional, &pinned_right, " | ", rem_w);
+        if !fitted.is_empty() {
+            spans.push(Span::raw(" "));
+            for (idx, seg) in fitted.into_iter().enumerate() {
+                if idx > 0 {
+                    spans.push(Span::styled(" | ", Style::default().fg(Color::DarkGray)));
+                }
+                let style = if seg.ends_with(": Help") {
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                };
+                spans.push(Span::styled(seg, style));
+            }
+        }
         Line::from(spans)
     };
     frame.render_widget(
@@ -2387,16 +2408,17 @@ fn render_terminal_switcher_modal(
 
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "Enter / 1-9: Switch | s: SSH (restart) | Tab / F8: Next | Esc: Close",
+        terminal_switcher_footer_text(),
         Style::default().fg(Color::DarkGray),
     )));
 
+    let switcher_keys = format_specs_joined(TERMINAL_SWITCHER_KEYS, " / ", 2);
     let widget = Paragraph::new(lines)
         .block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Cyan))
-                .title(" Attached Terminals (F8 / Ctrl+Q) "),
+                .title(format!(" Attached Terminals ({switcher_keys}) ")),
         )
         .wrap(Wrap { trim: false });
     frame.render_widget(widget, area);
@@ -3095,6 +3117,115 @@ fn render_build_log_modal(frame: &mut Frame, app: &App, build: &ActiveBuild) {
             .title(title),
     );
     frame.render_widget(widget, area);
+}
+
+fn render_help_modal(frame: &mut Frame, modal: &HelpModal) {
+    let sections = ordered_help_sections(modal.focused_tab);
+    let total_lines = help_content_line_count(modal.focused_tab);
+    let height = help_modal_outer_height(total_lines, frame.area().height);
+    let width_pct = if frame.area().width < 95 { 94 } else { 82 };
+    let area = centered_rect(width_pct, height, frame.area());
+    frame.render_widget(Clear, area);
+
+    let inner_height = area.height.saturating_sub(2);
+    let body_rows = inner_height.saturating_sub(1).max(1) as usize;
+    let max_scroll = total_lines.saturating_sub(body_rows);
+    let scroll_y = modal.scroll.min(max_scroll);
+
+    let pos_label = if total_lines <= body_rows {
+        "All".to_string()
+    } else {
+        format!(
+            "{}-{} / {}",
+            scroll_y + 1,
+            (scroll_y + body_rows).min(total_lines),
+            total_lines
+        )
+    };
+
+    let help_keys = format_specs_joined(HELP_OPEN_KEYS, " / ", 2);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(format!(" Keyboard Shortcuts ({help_keys})  [{pos_label}] "));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .split(inner);
+
+    let key_col = if chunks[0].width < 66 { 18 } else { 22 };
+    let mut lines: Vec<Line> = Vec::with_capacity(total_lines);
+    for (idx, section) in sections.iter().enumerate() {
+        if idx > 0 {
+            lines.push(Line::from(""));
+        }
+        let mut header_spans = vec![Span::styled(
+            section.title,
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )];
+        if section.tab == Some(modal.focused_tab) {
+            header_spans.push(Span::styled(
+                "  [current]",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        lines.push(Line::from(header_spans));
+
+        for entry in &section.entries {
+            let key_padded = format!("{:<width$}", entry.keys, width = key_col);
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(
+                    key_padded,
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled(entry.description, Style::default().fg(Color::White)),
+            ]));
+        }
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines).scroll((scroll_y as u16, 0)),
+        chunks[0],
+    );
+
+    let (help_opt, help_right) = help_modal_footer_hints();
+    let footer_segs = fit_footer_segments::<&str, _, _>(
+        &[],
+        &help_opt,
+        &help_right,
+        " | ",
+        chunks[1].width as usize,
+    );
+    let mut footer_spans: Vec<Span<'static>> = Vec::with_capacity(footer_segs.len() * 2);
+    for (idx, seg) in footer_segs.into_iter().enumerate() {
+        if idx > 0 {
+            footer_spans.push(Span::styled(" | ", Style::default().fg(Color::DarkGray)));
+        }
+        let style = if seg.ends_with(": Close") {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        footer_spans.push(Span::styled(seg, style));
+    }
+    frame.render_widget(Paragraph::new(Line::from(footer_spans)), chunks[1]);
 }
 
 fn centered_rect(percent_x: u16, height: u16, r: Rect) -> Rect {
@@ -4418,5 +4549,131 @@ mod tests {
         assert!(windowed
             .iter()
             .any(|c| c.is_active && c.line3_raw.contains("opencode")));
+    }
+
+    fn buffer_text(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn buffer_row_text(
+        terminal: &ratatui::Terminal<ratatui::backend::TestBackend>,
+        row: u16,
+    ) -> String {
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for x in 0..buf.area.width {
+            out.push_str(buf[(x, row)].symbol());
+        }
+        out
+    }
+
+    #[test]
+    fn help_modal_renders_cleanly_at_wide_standard_and_tiny_sizes() {
+        use crate::config::ProfileStore;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let store = ProfileStore::with_home(tmp.path().to_path_buf());
+        let mut app = App::new(store, tmp.path().to_path_buf(), Tab::Sessions);
+        app.open_help_modal(Tab::Sessions);
+
+        for (w, h) in [(120u16, 40u16), (80, 24), (50, 14)] {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| render(f, &app)).unwrap();
+            let text = buffer_text(&terminal);
+            assert!(
+                text.contains("Keyboard Shortcuts"),
+                "{w}x{h} missing modal title:\n{text}"
+            );
+            assert!(
+                text.contains("Tab 2 · AI Sessions") && text.contains("[current]"),
+                "{w}x{h} missing focused tab section:\n{text}"
+            );
+            assert!(
+                text.contains("?/Esc/q: Close"),
+                "{w}x{h} missing pinned close hint:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn manager_and_terminal_footers_never_clip_help_or_quit_at_80_and_100_cols() {
+        use crate::config::ProfileStore;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let store = ProfileStore::with_home(tmp.path().to_path_buf());
+
+        for tab in [Tab::Launch, Tab::Sessions, Tab::Workspaces] {
+            let app = App::new(store.clone(), tmp.path().to_path_buf(), tab);
+            for w in [80u16, 100u16] {
+                let backend = TestBackend::new(w, 24);
+                let mut terminal = Terminal::new(backend).unwrap();
+                terminal.draw(|f| render(f, &app)).unwrap();
+                let last_row = buffer_row_text(&terminal, 23);
+                assert!(
+                    last_row.contains("?: Help"),
+                    "tab={tab:?} w={w} clipped ?: Help: '{last_row}'"
+                );
+                assert!(
+                    last_row.contains("q: Quit"),
+                    "tab={tab:?} w={w} clipped q: Quit: '{last_row}'"
+                );
+                assert!(
+                    last_row.contains("[SSH:"),
+                    "tab={tab:?} w={w} clipped SSH badge: '{last_row}'"
+                );
+            }
+        }
+
+        // Active Tab 4 footer keeps Manager pill, F1: Help, and SSH badge at 80 & 100 cols
+        let mut app = App::new(store, tmp.path().to_path_buf(), Tab::Terminal);
+        let mut cmd = portable_pty::CommandBuilder::new("cat");
+        cmd.arg("-");
+        let term = EmbeddedTerminal::spawn_command(
+            1,
+            "ctr-footer".into(),
+            "claude:repo".into(),
+            "~/repo".into(),
+            "default".into(),
+            None,
+            cmd,
+            20,
+            80,
+        )
+        .unwrap();
+        app.terminals.push(term);
+
+        for w in [80u16, 100u16] {
+            let backend = TestBackend::new(w, 24);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| render(f, &app)).unwrap();
+            let last_row = buffer_row_text(&terminal, 23);
+            assert!(
+                last_row.contains("F12/Ctrl+\\: Manager"),
+                "tab4 w={w} missing Manager pill: '{last_row}'"
+            );
+            assert!(
+                last_row.contains("F1: Help"),
+                "tab4 w={w} clipped F1: Help: '{last_row}'"
+            );
+            assert!(
+                last_row.contains("[SSH:"),
+                "tab4 w={w} clipped SSH badge: '{last_row}'"
+            );
+        }
     }
 }

@@ -39,6 +39,10 @@ Notable changes introduced on the `rust` branch (`cli/` — the cross-platform `
   - **Low-CPU Idle & Adaptive Tab 4 Background Sync**:
     - While working on Tab 4 (`Terminal`), `RefreshWorker` switches to two-tier adaptive sync: lightweight `stat`-gated hook badge polling (`[PERM!]`, `[TOOL]`, `[THINK]`, `[READY]`, `[LIVE]`) without running `docker ps` or transcript/SQLite scans, paired with throttled full Docker snapshots (auto-refreshing immediately when returning to Manager tabs `1–3`).
     - Added dirty-gated Tab 4 rendering (`EmbeddedTerminal::take_dirty()`) so idle terminal views skip redundant 60 Hz redraws until new PTY output, user input, resize, scroll, or badge changes occur.
+- **Keyboard Shortcuts Help Modal (`?` / `F1`), Width-Aware Footers & Single-Source-of-Truth Keybindings**:
+  - Press **`?`** or **`F1`** from any Manager tab—or **`F1`** directly (or **`F8` / `Ctrl+Q` → `?`**) from Tab 4 (`Terminal`)—to open a scrollable keyboard shortcuts overlay with the active tab's section promoted first (`[current]`) and a pinned close bar.
+  - Manager and Tab 4 footer bars dynamically pack prioritized hints to the available terminal width so **`?: Help`**, **`F1: Help`**, **`q: Quit`**, and **`[SSH: ON/OFF]`** remain visible without clipping on 80–120 column terminals.
+  - Consolidated TUI keybindings across all tabs and modals into a single declarative registry (`cli/src/tui/keybindings.rs`) driving input dispatch, Help modal rows, and footer hints from one definition.
 
 #### 2. Per-Container SSH Isolation & Bottom-Line Indicator (`F8` / `Ctrl+Q` → `s`)
 - Tracks `ai-docker.ssh=true|false` container labels (and inspects `Config/Env` / mounts for legacy containers).
