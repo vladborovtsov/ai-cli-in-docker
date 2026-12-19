@@ -5420,9 +5420,19 @@ mod tests {
         let store = ProfileStore::with_home(home);
         let mut app = App::new(store, ws.clone(), Tab::Sessions);
 
-        // Spawn two lightweight interactive PTYs
-        let mut cmd1 = portable_pty::CommandBuilder::new("sh");
-        cmd1.args(["-c", "head -n 1 >/dev/null"]);
+        // Spawn two lightweight interactive PTYs (with an explicit READY signal so ConPTY/sh is reading stdin before input)
+        #[cfg(windows)]
+        let cmd1 = {
+            let mut c = portable_pty::CommandBuilder::new("cmd");
+            c.args(["/C", "echo READY& set /p _=& exit 0"]);
+            c
+        };
+        #[cfg(not(windows))]
+        let cmd1 = {
+            let mut c = portable_pty::CommandBuilder::new("sh");
+            c.args(["-c", "printf 'READY\\r\\n'; IFS= read -r _; exit 0"]);
+            c
+        };
         let term1 = EmbeddedTerminal::spawn_command(
             1,
             "ctr-1".into(),
@@ -5456,6 +5466,28 @@ mod tests {
         app.active_terminal_idx = 0;
         app.switch_tab(Tab::Terminal);
 
+        // Wait until term1 prints READY so Windows ConPTY/MSYS startup never drops early keystrokes
+        let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < ready_deadline {
+            let ready = app.terminals[0]
+                .parser
+                .lock()
+                .map(|p| p.screen().contents().contains("READY"))
+                .unwrap_or(false);
+            if ready {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            app.terminals[0]
+                .parser
+                .lock()
+                .map(|p| p.screen().contents().contains("READY"))
+                .unwrap_or(false),
+            "expected term1 to print READY before sending input"
+        );
+
         // Pressing Esc or '1' inside active Terminal tab must NOT leave Tab::Terminal (forwarded to PTY)
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
@@ -5479,15 +5511,22 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE));
         assert_eq!(app.tab, Tab::Terminal);
 
-        // Send Enter to `head -n 1` in term1 -> exits cleanly (exit code 0) -> poll_terminals removes tab 0
+        // Send Enter to term1 -> exits cleanly (exit code 0) -> poll_terminals removes tab 0
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        for _ in 0..80 {
+        let exit_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < exit_deadline {
             if app.poll_terminals() && app.terminals.len() == 1 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        assert_eq!(app.terminals.len(), 1);
+        assert_eq!(
+            app.terminals.len(),
+            1,
+            "expected term1 to exit cleanly; exited={:?}, exit_code={:?}",
+            app.terminals.first().map(|t| t.is_exited()),
+            app.terminals.first().and_then(|t| t.exit_code),
+        );
         assert_eq!(app.terminals[0].container_id, "ctr-2");
 
         // Ctrl+Alt+W closes remaining terminal tab & returns to prev_manager_tab (Sessions)
