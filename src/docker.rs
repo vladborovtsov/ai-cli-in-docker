@@ -1,10 +1,12 @@
-use crate::config::{resolve_path, ProfilePaths, ProfileStore, SessionStartMode};
+use crate::config::{
+    normalize_extra_mounts, resolve_path, ExtraMount, ProfilePaths, ProfileStore, SessionStartMode,
+};
 use anyhow::{bail, Context, Result};
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -22,6 +24,7 @@ pub const LABEL_WORKSPACE: &str = "ai-docker.workspace";
 pub const LABEL_WORKSPACE_NAME: &str = "ai-docker.workspace-name";
 pub const LABEL_SESSION_ID: &str = "ai-docker.session-id";
 pub const LABEL_SSH: &str = "ai-docker.ssh";
+pub const LABEL_EXTRA_MOUNTS: &str = "ai-docker.extra-mounts";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -96,18 +99,47 @@ impl Tool {
         }
     }
 
+    #[cfg(test)]
     pub fn default_ai_command(
         self,
         resume_session_id: Option<&str>,
         start_mode: SessionStartMode,
     ) -> String {
+        self.default_ai_command_with_extra_dirs(resume_session_id, start_mode, &[])
+    }
+
+    pub fn default_ai_command_with_extra_dirs(
+        self,
+        resume_session_id: Option<&str>,
+        start_mode: SessionStartMode,
+        extra_container_dirs: &[&str],
+    ) -> String {
+        let claude_add_dirs = match self {
+            Self::Claude | Self::ClaudeAuto | Self::ClaudeDangerous => {
+                let mut flags = String::new();
+                for dir in extra_container_dirs {
+                    let trimmed = dir.trim();
+                    if !trimmed.is_empty() {
+                        flags.push_str(" --add-dir ");
+                        flags.push_str(&shell_quote_single(trimmed));
+                    }
+                }
+                flags
+            }
+            Self::Antigravity | Self::Codex | Self::OpenCode => String::new(),
+        };
+
         if let Some(sid) = resume_session_id.filter(|s| !s.trim().is_empty()) {
             let safe_sid = shell_quote_single(sid.trim());
             return match self {
-                Self::Claude => format!("claude --resume {safe_sid}"),
-                Self::ClaudeAuto => format!("claude --permission-mode auto --resume {safe_sid}"),
+                Self::Claude => format!("claude --resume {safe_sid}{claude_add_dirs}"),
+                Self::ClaudeAuto => {
+                    format!("claude --permission-mode auto --resume {safe_sid}{claude_add_dirs}")
+                }
                 Self::ClaudeDangerous => {
-                    format!("claude --dangerously-skip-permissions --resume {safe_sid}")
+                    format!(
+                        "claude --dangerously-skip-permissions --resume {safe_sid}{claude_add_dirs}"
+                    )
                 }
                 Self::Antigravity => format!("agy --conversation {safe_sid}"),
                 Self::Codex => format!("codex resume {safe_sid}"),
@@ -116,27 +148,29 @@ impl Tool {
         }
 
         match (self, start_mode) {
-            (Self::Claude, SessionStartMode::New) => "claude".to_string(),
+            (Self::Claude, SessionStartMode::New) => format!("claude{claude_add_dirs}"),
             (Self::ClaudeAuto, SessionStartMode::New) => {
-                "claude --permission-mode auto".to_string()
+                format!("claude --permission-mode auto{claude_add_dirs}")
             }
             (Self::ClaudeDangerous, SessionStartMode::New) => {
-                "claude --dangerously-skip-permissions".to_string()
+                format!("claude --dangerously-skip-permissions{claude_add_dirs}")
             }
             (Self::Antigravity, SessionStartMode::New) => "agy".to_string(),
             (Self::Codex, SessionStartMode::New) => "codex".to_string(),
             (Self::OpenCode, SessionStartMode::New) => "opencode".to_string(),
 
             (Self::Claude, SessionStartMode::ContinueRecent) => {
-                "claude --continue || claude".to_string()
+                format!("claude --continue{claude_add_dirs} || claude{claude_add_dirs}")
             }
             (Self::ClaudeAuto, SessionStartMode::ContinueRecent) => {
-                "claude --permission-mode auto --continue || claude --permission-mode auto"
-                    .to_string()
+                format!(
+                    "claude --permission-mode auto --continue{claude_add_dirs} || claude --permission-mode auto{claude_add_dirs}"
+                )
             }
             (Self::ClaudeDangerous, SessionStartMode::ContinueRecent) => {
-                "claude --dangerously-skip-permissions --continue || claude --dangerously-skip-permissions"
-                    .to_string()
+                format!(
+                    "claude --dangerously-skip-permissions --continue{claude_add_dirs} || claude --dangerously-skip-permissions{claude_add_dirs}"
+                )
             }
             (Self::Antigravity, SessionStartMode::ContinueRecent) => "agy".to_string(),
             (Self::Codex, SessionStartMode::ContinueRecent) => {
@@ -188,6 +222,129 @@ impl ImageStatuses {
     }
 }
 
+/// An extra host directory paired with its resolved container mount path (e.g. `/workspace/shared-lib`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerExtraMount {
+    pub host_path: PathBuf,
+    pub container_path: String,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+impl ContainerExtraMount {
+    pub fn to_extra_mount(&self) -> ExtraMount {
+        ExtraMount {
+            host_path: self.host_path.clone(),
+            read_only: self.read_only,
+        }
+    }
+}
+
+fn sanitize_mount_segment(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c == '/' || c == '\\' || c == '\0' {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+/// Resolves extra host directories into deterministic sibling container paths under `/workspace/<name>`.
+/// Uses `<basename>` when unique and non-colliding with `primary_workspace_name`; falls back to
+/// `unique_workspace_name` (and numeric suffixes if needed) on collisions.
+pub fn resolve_extra_mounts(
+    store: &ProfileStore,
+    primary_workspace: &Path,
+    primary_workspace_name: &str,
+    mounts: &[ExtraMount],
+) -> Vec<ContainerExtraMount> {
+    let normalized = normalize_extra_mounts(primary_workspace, mounts);
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+
+    let mut basename_counts: HashMap<String, usize> = HashMap::new();
+    let basenames: Vec<Option<String>> = normalized
+        .iter()
+        .map(|m| {
+            let b = m
+                .host_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(sanitize_mount_segment);
+            if let Some(ref name) = b {
+                *basename_counts.entry(name.clone()).or_insert(0) += 1;
+            }
+            b
+        })
+        .collect();
+
+    let mut used: HashSet<String> = HashSet::new();
+    if !primary_workspace_name.is_empty() {
+        used.insert(primary_workspace_name.to_string());
+    }
+
+    let mut out = Vec::with_capacity(normalized.len());
+    for (m, base_opt) in normalized.into_iter().zip(basenames) {
+        let preferred = match base_opt {
+            Some(ref base)
+                if basename_counts.get(base).copied().unwrap_or(0) == 1 && !used.contains(base) =>
+            {
+                base.clone()
+            }
+            _ => sanitize_mount_segment(&store.unique_workspace_name(&m.host_path))
+                .unwrap_or_else(|| "extra".to_string()),
+        };
+
+        let mut candidate = preferred.clone();
+        let mut suffix = 2usize;
+        while used.contains(&candidate) {
+            candidate = format!("{preferred}-{suffix}");
+            suffix += 1;
+        }
+        used.insert(candidate.clone());
+
+        out.push(ContainerExtraMount {
+            host_path: m.host_path,
+            container_path: format!("/workspace/{candidate}"),
+            read_only: m.read_only,
+        });
+    }
+    out
+}
+
+/// Encodes resolved extra mounts as URL-safe unpadded base64 JSON so Docker `ps` label parsing
+/// (which splits on `,` and `=`) never breaks even if host paths contain commas, spaces, or colons.
+pub fn encode_extra_mounts_label(mounts: &[ContainerExtraMount]) -> Option<String> {
+    if mounts.is_empty() {
+        return None;
+    }
+    let json = serde_json::to_vec(mounts).ok()?;
+    Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json))
+}
+
+/// Decodes `LABEL_EXTRA_MOUNTS` back into `Vec<ContainerExtraMount>`.
+pub fn parse_extra_mounts_label(raw: &str) -> Vec<ContainerExtraMount> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed) else {
+        return Vec::new();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunningContainer {
     pub id: String,
@@ -200,6 +357,8 @@ pub struct RunningContainer {
     pub workspace_name: Option<String>,
     pub session_id: Option<String>,
     pub ssh_enabled: Option<bool>,
+    #[serde(default)]
+    pub extra_mounts: Vec<ContainerExtraMount>,
 }
 
 #[derive(Debug, Clone)]
@@ -211,6 +370,7 @@ pub struct LaunchOptions {
     pub start_mode: SessionStartMode,
     pub ssh_agent_enabled: bool,
     pub container_workspace_name: Option<String>,
+    pub extra_mounts: Vec<ExtraMount>,
 }
 
 pub fn docker_available() -> bool {
@@ -383,6 +543,10 @@ pub fn list_running_containers() -> Vec<RunningContainer> {
             "false" => Some(false),
             _ => None,
         });
+        let extra_mounts = labels
+            .get(LABEL_EXTRA_MOUNTS)
+            .map(|raw| parse_extra_mounts_label(raw))
+            .unwrap_or_default();
 
         if workspace.is_none() || profile.is_none() || ssh_enabled.is_none() {
             unlabeled_ids.push(id.clone());
@@ -399,6 +563,7 @@ pub fn list_running_containers() -> Vec<RunningContainer> {
             workspace_name,
             session_id,
             ssh_enabled,
+            extra_mounts,
         });
     }
 
@@ -461,26 +626,67 @@ fn enrich_legacy_containers(containers: &mut [RunningContainer], ids: &[String])
             }
         }
 
-        // Inspect mounts for /workspace/<name> and host SSH agent socket
+        // Inspect mounts for /workspace/<name>, extra mounts, and host SSH agent socket
+        let working_dir = item
+            .pointer("/Config/WorkingDir")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let expected_primary_dst = target
+            .workspace_name
+            .as_deref()
+            .filter(|w| !w.is_empty())
+            .map(|w| format!("/workspace/{w}"))
+            .or_else(|| {
+                working_dir
+                    .starts_with("/workspace/")
+                    .then(|| working_dir.trim_end_matches('/').to_string())
+            });
+
         let mut has_ssh_mount = false;
+        let mut discovered_primary_dst: Option<String> = expected_primary_dst.clone();
+        let mut workspace_mounts: Vec<(String, String, bool)> = Vec::new();
         if let Some(mounts) = item.get("Mounts").and_then(Value::as_array) {
             for m in mounts {
                 let dst = m
                     .get("Destination")
                     .and_then(Value::as_str)
-                    .unwrap_or_default();
+                    .unwrap_or_default()
+                    .trim_end_matches('/');
                 let src = m.get("Source").and_then(Value::as_str).unwrap_or_default();
+                let read_only = m.get("RW").and_then(Value::as_bool) == Some(false);
                 if dst == "/run/host-services/ssh-auth.sock" {
                     has_ssh_mount = true;
                 }
                 if let Some(ws_name) = dst.strip_prefix("/workspace/") {
-                    if target.workspace.is_none() && !src.is_empty() {
-                        target.workspace = Some(src.to_string());
-                    }
-                    if !ws_name.is_empty() {
-                        target.workspace_name = Some(ws_name.to_string());
+                    if !ws_name.is_empty() && !src.is_empty() {
+                        workspace_mounts.push((dst.to_string(), src.to_string(), read_only));
+                        let is_primary = match &discovered_primary_dst {
+                            Some(exp) => exp == dst,
+                            None => true,
+                        };
+                        if is_primary {
+                            discovered_primary_dst = Some(dst.to_string());
+                            if target.workspace.is_none() {
+                                target.workspace = Some(src.to_string());
+                            }
+                            if target.workspace_name.is_none() {
+                                target.workspace_name = Some(ws_name.to_string());
+                            }
+                        }
                     }
                 }
+            }
+        }
+        if target.extra_mounts.is_empty() {
+            for (dst, src, read_only) in workspace_mounts {
+                if discovered_primary_dst.as_deref() == Some(dst.as_str()) {
+                    continue;
+                }
+                target.extra_mounts.push(ContainerExtraMount {
+                    host_path: PathBuf::from(src),
+                    container_path: dst,
+                    read_only,
+                });
             }
         }
         if target.ssh_enabled.is_none() {
@@ -496,6 +702,7 @@ pub fn build_docker_run_args(
     tz_value: &str,
     ssh_sock: Option<&str>,
     mount_localtime: bool,
+    resolved_extra_mounts: &[ContainerExtraMount],
 ) -> Vec<String> {
     let mut args: Vec<String> = vec!["run".into(), "--rm".into(), "-it".into()];
 
@@ -519,6 +726,10 @@ pub fn build_docker_run_args(
     }
     args.push("--label".into());
     args.push(format!("{LABEL_SSH}={}", opts.ssh_agent_enabled));
+    if let Some(encoded_mounts) = encode_extra_mounts_label(resolved_extra_mounts) {
+        args.push("--label".into());
+        args.push(format!("{LABEL_EXTRA_MOUNTS}={encoded_mounts}"));
+    }
 
     let env_file = match opts.tool {
         Tool::Claude | Tool::ClaudeAuto | Tool::ClaudeDangerous => {
@@ -597,10 +808,34 @@ pub fn build_docker_run_args(
     args.push("-w".into());
     args.push(container_workspace);
 
+    // Extra sibling directory mounts under /workspace/<name>
+    for mount in resolved_extra_mounts {
+        args.push("-v".into());
+        if mount.read_only {
+            args.push(format!(
+                "{}:{}:ro",
+                mount.host_path.display(),
+                mount.container_path
+            ));
+        } else {
+            args.push(format!(
+                "{}:{}",
+                mount.host_path.display(),
+                mount.container_path
+            ));
+        }
+    }
+
     let term = env::var("TERM").unwrap_or_else(|_| "xterm-256color".to_string());
-    let ai_cmd = opts
-        .tool
-        .default_ai_command(opts.resume_session_id.as_deref(), opts.start_mode);
+    let extra_container_dirs: Vec<&str> = resolved_extra_mounts
+        .iter()
+        .map(|m| m.container_path.as_str())
+        .collect();
+    let ai_cmd = opts.tool.default_ai_command_with_extra_dirs(
+        opts.resume_session_id.as_deref(),
+        opts.start_mode,
+        &extra_container_dirs,
+    );
 
     args.push("-e".into());
     args.push(format!("TZ={tz_value}"));
@@ -614,6 +849,13 @@ pub fn build_docker_run_args(
     args.push(format!("AI_NAME={}", opts.tool.ai_name()));
     args.push("-e".into());
     args.push(format!("AI_COMMAND={ai_cmd}"));
+    if !extra_container_dirs.is_empty() {
+        args.push("-e".into());
+        args.push(format!(
+            "AI_DOCKER_EXTRA_MOUNTS={}",
+            extra_container_dirs.join(":")
+        ));
+    }
 
     if opts.tool == Tool::OpenCode {
         args.push("-e".into());
@@ -673,8 +915,18 @@ fn prepare_launch_args(
     };
     let mount_localtime = cfg!(target_os = "linux") && Path::new("/etc/localtime").exists();
 
+    let existing_extra_mounts: Vec<ExtraMount> = opts
+        .extra_mounts
+        .iter()
+        .filter(|m| resolve_path(&m.host_path).is_dir())
+        .cloned()
+        .collect();
+    let resolved_extra_mounts =
+        resolve_extra_mounts(store, &resolved_ws, &workspace_name, &existing_extra_mounts);
+
     let resolved_opts = LaunchOptions {
         workspace: resolved_ws.clone(),
+        extra_mounts: existing_extra_mounts,
         ..opts.clone()
     };
 
@@ -685,6 +937,7 @@ fn prepare_launch_args(
         &tz_value,
         ssh_sock.as_deref(),
         mount_localtime,
+        &resolved_extra_mounts,
     );
     if let Some((rows, cols)) = detached_size {
         // Insert "-d" right after "run" so the container stays alive in the background
@@ -1043,6 +1296,7 @@ mod tests {
             start_mode: SessionStartMode::New,
             ssh_agent_enabled: true,
             container_workspace_name: None,
+            extra_mounts: Vec::new(),
         };
 
         let args = build_docker_run_args(
@@ -1052,6 +1306,7 @@ mod tests {
             "UTC",
             Some("/run/host-services/ssh-auth.sock"),
             false,
+            &[],
         );
 
         assert!(args.contains(&format!("{LABEL_MANAGED}=true")));
@@ -1074,6 +1329,7 @@ mod tests {
             "UTC",
             Some("/run/host-services/ssh-auth.sock"),
             false,
+            &[],
         );
         assert!(args_off.contains(&format!("{LABEL_SSH}=false")));
         assert!(!args_off.iter().any(|a| a.starts_with("SSH_AUTH_SOCK=")));
@@ -1209,6 +1465,7 @@ mod tests {
             start_mode: SessionStartMode::New,
             ssh_agent_enabled: false,
             container_workspace_name: None,
+            extra_mounts: Vec::new(),
         };
 
         let (_, detached_args) = prepare_launch_args(&store, &opts, Some((42, 132))).unwrap();
@@ -1271,5 +1528,161 @@ other-repo\tlatest\t2026-12-14 12:00:00 +0100 CET
             statuses.opencode.created_at.unwrap().to_rfc3339(),
             "2026-12-14T10:00:00+00:00"
         );
+    }
+
+    #[test]
+    fn resolve_extra_mounts_disambiguates_collisions_and_roundtrips_labels() {
+        let tmp = TempDir::new().unwrap();
+        let home = resolve_path(tmp.path());
+        let store = ProfileStore::with_home(home.clone());
+        let primary = home.join("my-app");
+        let shared = home.join("libs").join("shared-lib");
+        let front_api = home.join("frontend").join("api");
+        let back_api = home.join("backend").join("api");
+        let other_same_as_primary = home.join("other").join("my-app");
+        for d in [
+            &primary,
+            &shared,
+            &front_api,
+            &back_api,
+            &other_same_as_primary,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let resolved = resolve_extra_mounts(
+            &store,
+            &primary,
+            "my-app",
+            &[
+                ExtraMount {
+                    host_path: primary.clone(),
+                    read_only: false,
+                },
+                ExtraMount {
+                    host_path: shared.clone(),
+                    read_only: false,
+                },
+                ExtraMount {
+                    host_path: front_api.clone(),
+                    read_only: true,
+                },
+                ExtraMount {
+                    host_path: back_api.clone(),
+                    read_only: false,
+                },
+                ExtraMount {
+                    host_path: other_same_as_primary.clone(),
+                    read_only: true,
+                },
+            ],
+        );
+
+        assert_eq!(resolved.len(), 4);
+        assert_eq!(resolved[0].container_path, "/workspace/shared-lib");
+        assert!(!resolved[0].read_only);
+        assert_eq!(resolved[1].container_path, "/workspace/frontend-api");
+        assert!(resolved[1].read_only);
+        assert_eq!(resolved[2].container_path, "/workspace/backend-api");
+        assert!(!resolved[2].read_only);
+        assert_eq!(resolved[3].container_path, "/workspace/other-my-app");
+        assert!(resolved[3].read_only);
+
+        // Label round-trip through parse_docker_labels (must contain no commas or '=')
+        let with_special = vec![ContainerExtraMount {
+            host_path: PathBuf::from("/Users/alice/dir,with=special chars"),
+            container_path: "/workspace/dir,with=special chars".into(),
+            read_only: true,
+        }];
+        let encoded = encode_extra_mounts_label(&with_special).unwrap();
+        assert!(!encoded.contains(','));
+        assert!(!encoded.contains('='));
+        let raw_labels =
+            format!("ai-docker.managed=true,{LABEL_EXTRA_MOUNTS}={encoded},ai-docker.ssh=true");
+        let parsed = parse_docker_labels(&raw_labels);
+        assert_eq!(
+            parsed.get(LABEL_SSH).map(String::as_str),
+            Some("true"),
+            "subsequent labels must not be corrupted"
+        );
+        let decoded = parse_extra_mounts_label(parsed.get(LABEL_EXTRA_MOUNTS).unwrap());
+        assert_eq!(decoded, with_special);
+    }
+
+    #[test]
+    fn build_docker_run_args_adds_extra_mounts_env_and_claude_add_dir() {
+        let tmp = TempDir::new().unwrap();
+        let home = resolve_path(tmp.path());
+        let store = ProfileStore::with_home(home.clone());
+        let _ = store.ensure_profile_dirs("work").unwrap();
+        let ws = home.join("app");
+        let shared = home.join("shared-lib");
+        let docs = home.join("docs");
+        let missing = home.join("does-not-exist");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir_all(&docs).unwrap();
+
+        let opts = LaunchOptions {
+            tool: Tool::ClaudeAuto,
+            workspace: ws.clone(),
+            profile: "work".into(),
+            resume_session_id: Some("sess-1".into()),
+            start_mode: SessionStartMode::New,
+            ssh_agent_enabled: false,
+            container_workspace_name: None,
+            extra_mounts: vec![
+                ExtraMount {
+                    host_path: shared.clone(),
+                    read_only: false,
+                },
+                ExtraMount {
+                    host_path: docs.clone(),
+                    read_only: true,
+                },
+                ExtraMount {
+                    host_path: missing,
+                    read_only: false,
+                },
+            ],
+        };
+
+        let (_, args) = prepare_launch_args(&store, &opts, None).unwrap();
+        assert!(args.contains(&format!("{}:/workspace/shared-lib", shared.display())));
+        assert!(args.contains(&format!("{}:/workspace/docs:ro", docs.display())));
+        assert!(!args.iter().any(|a| a.contains("does-not-exist")));
+        assert!(
+            args.contains(&"AI_DOCKER_EXTRA_MOUNTS=/workspace/shared-lib:/workspace/docs".into())
+        );
+        assert!(args
+            .iter()
+            .any(|a| a.starts_with(&format!("{LABEL_EXTRA_MOUNTS}="))));
+        assert!(args.contains(
+            &"AI_COMMAND=claude --permission-mode auto --resume 'sess-1' --add-dir '/workspace/shared-lib' --add-dir '/workspace/docs'"
+                .to_string()
+        ));
+
+        // ContinueRecent appends --add-dir to both primary and fallback commands
+        let cont_cmd = Tool::Claude.default_ai_command_with_extra_dirs(
+            None,
+            SessionStartMode::ContinueRecent,
+            &["/workspace/shared-lib"],
+        );
+        assert_eq!(
+            cont_cmd,
+            "claude --continue --add-dir '/workspace/shared-lib' || claude --add-dir '/workspace/shared-lib'"
+        );
+
+        // Non-Claude tools receive bind mounts + AI_DOCKER_EXTRA_MOUNTS without --add-dir
+        let codex_opts = LaunchOptions {
+            tool: Tool::Codex,
+            resume_session_id: None,
+            ..opts
+        };
+        let (_, codex_args) = prepare_launch_args(&store, &codex_opts, None).unwrap();
+        assert!(codex_args.contains(&format!("{}:/workspace/shared-lib", shared.display())));
+        assert!(codex_args
+            .contains(&"AI_DOCKER_EXTRA_MOUNTS=/workspace/shared-lib:/workspace/docs".into()));
+        assert!(codex_args.contains(&"AI_COMMAND=codex".to_string()));
     }
 }

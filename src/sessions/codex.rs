@@ -596,6 +596,7 @@ mod tests {
             workspace_name: Some("IdeaProjects-api".to_string()),
             session_id: None,
             ssh_enabled: None,
+            extra_mounts: Vec::new(),
         }];
 
         let sessions = scan_all_sessions(&store, None, Some(SessionTool::Codex), &running);

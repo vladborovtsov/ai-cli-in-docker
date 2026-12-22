@@ -1,4 +1,5 @@
 use crate::config::resolve_path;
+use crate::docker::ContainerExtraMount;
 use anyhow::{bail, Context, Result};
 use std::env;
 use std::fs;
@@ -175,31 +176,59 @@ pub fn rewrite_workspace_path(
     host_file: &Path,
     host_workspace: Option<&Path>,
     container_workspace_name: Option<&str>,
+    extra_mounts: &[ContainerExtraMount],
 ) -> Option<String> {
-    let ws = host_workspace?;
-    let ws_name = container_workspace_name.filter(|s| !s.is_empty())?;
     let resolved_file = resolve_path(host_file);
-    let resolved_ws = resolve_path(ws);
-    let rel = resolved_file.strip_prefix(&resolved_ws).ok()?;
-    let rel_str = rel.to_string_lossy().replace('\\', "/");
-    if rel_str.is_empty() {
-        None
-    } else {
-        Some(format!("/workspace/{ws_name}/{rel_str}"))
+    let mut best: Option<(usize, String)> = None;
+
+    let mut try_root = |host_root: &Path, container_root: &str| {
+        let resolved_root = resolve_path(host_root);
+        let Ok(rel) = resolved_file.strip_prefix(&resolved_root) else {
+            return;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if rel_str.is_empty() {
+            return;
+        }
+        let depth = resolved_root.components().count();
+        let trimmed_root = container_root.trim_end_matches('/');
+        let mapped = format!("{trimmed_root}/{rel_str}");
+        if best
+            .as_ref()
+            .is_none_or(|(best_depth, _)| depth > *best_depth)
+        {
+            best = Some((depth, mapped));
+        }
+    };
+
+    if let (Some(ws), Some(ws_name)) = (
+        host_workspace,
+        container_workspace_name.filter(|s| !s.is_empty()),
+    ) {
+        try_root(ws, &format!("/workspace/{ws_name}"));
     }
+    for mount in extra_mounts {
+        if !mount.container_path.is_empty() {
+            try_root(&mount.host_path, &mount.container_path);
+        }
+    }
+
+    best.map(|(_, path)| path)
 }
 
 pub fn try_rewrite_all_in_workspace(
     files: &[PathBuf],
     host_workspace: Option<&Path>,
     container_workspace_name: Option<&str>,
+    extra_mounts: &[ContainerExtraMount],
 ) -> Option<String> {
     if files.is_empty() {
         return None;
     }
     let mut mapped = Vec::with_capacity(files.len());
     for f in files {
-        let container_path = rewrite_workspace_path(f, host_workspace, container_workspace_name)?;
+        let container_path =
+            rewrite_workspace_path(f, host_workspace, container_workspace_name, extra_mounts)?;
         mapped.push(format_container_path_arg(&container_path));
     }
     Some(mapped.join(" "))
@@ -290,6 +319,7 @@ fn stage_host_files(
     container_id: &str,
     host_workspace: Option<&Path>,
     container_workspace_name: Option<&str>,
+    extra_mounts: &[ContainerExtraMount],
 ) -> Result<String> {
     let stamp_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -299,7 +329,7 @@ fn stage_host_files(
 
     for (idx, file) in files.iter().enumerate() {
         if let Some(ws_path) =
-            rewrite_workspace_path(file, host_workspace, container_workspace_name)
+            rewrite_workspace_path(file, host_workspace, container_workspace_name, extra_mounts)
         {
             container_args.push(format_container_path_arg(&ws_path));
             continue;
@@ -320,6 +350,7 @@ pub fn start_stage_files_job(
     container_id: String,
     host_workspace: Option<PathBuf>,
     container_workspace_name: Option<String>,
+    extra_mounts: Vec<ContainerExtraMount>,
     files: Vec<PathBuf>,
 ) -> Receiver<PasteBridgeResult> {
     let (tx, rx) = mpsc::channel();
@@ -331,6 +362,7 @@ pub fn start_stage_files_job(
                 &container_id,
                 host_workspace.as_deref(),
                 container_workspace_name.as_deref(),
+                &extra_mounts,
             ) {
                 Ok(joined) => PasteBridgeAction::InjectPaths(joined),
                 Err(e) => PasteBridgeAction::Error(format!("{e}")),
@@ -569,16 +601,43 @@ mod tests {
         fs::write(&external, b"456").unwrap();
 
         // In-workspace path rewrites directly without staging
-        let rewritten =
-            try_rewrite_all_in_workspace(std::slice::from_ref(&in_ws), Some(&ws), Some("my-repo"))
-                .unwrap();
+        let rewritten = try_rewrite_all_in_workspace(
+            std::slice::from_ref(&in_ws),
+            Some(&ws),
+            Some("my-repo"),
+            &[],
+        )
+        .unwrap();
         assert_eq!(rewritten, "'/workspace/my-repo/docs/my screen.png'");
+
+        // Extra mounted directory files also rewrite directly without staging
+        let shared = root.join("shared-lib");
+        fs::create_dir_all(&shared).unwrap();
+        let in_extra = shared.join("spec.md");
+        fs::write(&in_extra, b"spec").unwrap();
+        let extra = vec![ContainerExtraMount {
+            host_path: shared,
+            container_path: "/workspace/shared-lib".into(),
+            read_only: true,
+        }];
+        let rewritten_both = try_rewrite_all_in_workspace(
+            &[in_ws.clone(), in_extra],
+            Some(&ws),
+            Some("my-repo"),
+            &extra,
+        )
+        .unwrap();
+        assert_eq!(
+            rewritten_both,
+            "'/workspace/my-repo/docs/my screen.png' /workspace/shared-lib/spec.md"
+        );
 
         // Mixed external + in-workspace is NOT purely in-workspace
         assert!(try_rewrite_all_in_workspace(
             &[in_ws, external.clone()],
             Some(&ws),
-            Some("my-repo")
+            Some("my-repo"),
+            &extra,
         )
         .is_none());
 

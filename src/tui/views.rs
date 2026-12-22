@@ -1,8 +1,8 @@
 use crate::config::{
-    NotifyFocusPolicy, QuitBehavior, SessionStartMode, TerminalRefreshMode,
+    resolve_path, NotifyFocusPolicy, QuitBehavior, SessionStartMode, TerminalRefreshMode,
     NOTIFY_COOLDOWN_PRESETS, RECENT_PROJECT_LIMIT_PRESETS,
 };
-use crate::docker::{is_valid_repo_dir, ImageStatus, Tool, BUILDABLE_TOOLS};
+use crate::docker::{is_valid_repo_dir, resolve_extra_mounts, ImageStatus, Tool, BUILDABLE_TOOLS};
 use crate::sessions::{format_relative_time, SessionState, SessionTool, StateSource};
 use crate::tui::dir_picker::{DirPicker, DirPickerEntry};
 use crate::tui::grouping::{
@@ -12,15 +12,16 @@ use crate::tui::help::{
     fit_footer_segments, help_content_line_count, help_modal_outer_height, ordered_help_sections,
 };
 use crate::tui::keybindings::{
-    format_specs_joined, help_modal_footer_hints, manager_footer_hints, terminal_footer_hints,
-    terminal_manager_pill_label, terminal_switcher_footer_text, HELP_OPEN_KEYS,
-    TERMINAL_SWITCHER_KEYS,
+    format_specs_joined, help_modal_footer_hints, manager_footer_hints, mounts_modal_footer_hints,
+    terminal_footer_hints, terminal_manager_pill_label, terminal_switcher_footer_text,
+    HELP_OPEN_KEYS, TERMINAL_SWITCHER_KEYS,
 };
 use crate::tui::terminal::EmbeddedTerminal;
 use crate::tui::{
     ActiveBuild, App, BuildModal, DirPromptModal, DirPromptPurpose, HelpModal, LaunchAction,
-    LifecycleModal, NotificationSettingsModal, OptionsModal, ProfilePickerModal, SessionFilter,
-    Tab, TerminalSwitcherModal, WorkspacePane, TAB4_TOP_BAR_HEIGHT,
+    LifecycleModal, MountsModal, MountsModalTarget, NotificationSettingsModal, OptionsModal,
+    ProfilePickerModal, SessionFilter, Tab, TerminalSwitcherModal, WorkspacePane,
+    TAB4_TOP_BAR_HEIGHT,
 };
 use chrono::{DateTime, Local, Utc};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -74,6 +75,8 @@ pub fn render(frame: &mut Frame, app: &App) {
         render_profile_picker_modal(frame, app, modal);
     } else if let Some(modal) = &app.dir_prompt_modal {
         render_dir_prompt_modal(frame, app, modal);
+    } else if let Some(modal) = &app.mounts_modal {
+        render_mounts_modal(frame, app, modal);
     } else if let Some(modal) = &app.terminal_switcher_modal {
         render_terminal_switcher_modal(frame, app, modal);
     }
@@ -134,12 +137,14 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_launch_tab(frame: &mut Frame, app: &App, area: Rect) {
+    let show_mounts_row = area.height >= 15;
+    let setup_height = if show_mounts_row { 7 } else { 6 };
     let sections = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(6), Constraint::Min(8)])
+        .constraints([Constraint::Length(setup_height), Constraint::Min(8)])
         .split(area);
 
-    // Top: IDE-style Project Setup card (Workspace + Profile + SSH + Hooks + Workspace History)
+    // Top: IDE-style Project Setup card (Workspace + Mounts + Profile + SSH + Hooks + Workspace History)
     let ws_display = app.store.format_display_path(&app.active_workspace);
     let (ws_sess_total, ws_sess_live) = app.active_workspace_session_counts();
     let ws_sess_text = if !app.initial_load_done {
@@ -152,20 +157,80 @@ fn render_launch_tab(frame: &mut Frame, app: &App, area: Rect) {
         format!("{ws_sess_total} sessions")
     };
 
-    let setup_lines = vec![
-        Line::from(vec![
-            Span::styled("  Workspace : ", Style::default().fg(Color::Cyan)),
+    let primary_name = app.store.unique_workspace_name(&app.active_workspace);
+    let resolved_mounts = resolve_extra_mounts(
+        &app.store,
+        &app.active_workspace,
+        &primary_name,
+        &app.active_extra_mounts,
+    );
+    let mounts_summary = if resolved_mounts.is_empty() {
+        "None".to_string()
+    } else {
+        let names: Vec<String> = resolved_mounts
+            .iter()
+            .take(3)
+            .map(|m| {
+                let seg = m
+                    .container_path
+                    .strip_prefix("/workspace/")
+                    .unwrap_or(&m.container_path);
+                if m.read_only {
+                    format!("{seg} [ro]")
+                } else {
+                    seg.to_string()
+                }
+            })
+            .collect();
+        let more = if resolved_mounts.len() > 3 {
+            format!(" +{} more", resolved_mounts.len() - 3)
+        } else {
+            String::new()
+        };
+        format!(
+            "+{} extra ({}{more})",
+            resolved_mounts.len(),
+            names.join(", ")
+        )
+    };
+
+    let mut setup_lines = vec![Line::from(vec![
+        Span::styled("  Workspace : ", Style::default().fg(Color::Cyan)),
+        Span::styled(
+            ws_display,
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "   [w] Open / Create Folder",
+            Style::default().fg(Color::DarkGray),
+        ),
+    ])];
+    if show_mounts_row {
+        setup_lines.push(Line::from(vec![
+            Span::styled("  Mounts    : ", Style::default().fg(Color::Cyan)),
             Span::styled(
-                ws_display,
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
+                mounts_summary,
+                if resolved_mounts.is_empty() {
+                    Style::default().fg(Color::DarkGray)
+                } else {
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD)
+                },
             ),
             Span::styled(
-                "   [w] Open / Create Folder",
+                if resolved_mounts.is_empty() {
+                    "   [m] Add Extra Dirs"
+                } else {
+                    "   [m] Manage Mounts"
+                },
                 Style::default().fg(Color::DarkGray),
             ),
-        ]),
+        ]));
+    }
+    setup_lines.extend([
         Line::from(vec![
             Span::styled("  Profile   : ", Style::default().fg(Color::Cyan)),
             Span::styled(
@@ -217,41 +282,58 @@ fn render_launch_tab(frame: &mut Frame, app: &App, area: Rect) {
             ));
             Line::from(session_spans)
         },
-        Line::from(vec![
-            Span::styled("  Options   : ", Style::default().fg(Color::Cyan)),
-            Span::raw("SSH Agent: "),
-            if app.ssh_enabled {
-                Span::styled("[On]", Style::default().fg(Color::Green))
-            } else {
-                Span::styled("[Off]", Style::default().fg(Color::DarkGray))
-            },
-            Span::styled(" (s)  ·  ", Style::default().fg(Color::DarkGray)),
-            Span::raw("AI Hooks: "),
-            if app.active_profile_hooks_installed {
-                Span::styled(
-                    format!(
-                        "[Active {}/{}]",
-                        app.hooks_enabled_count(),
-                        app.profiles.len().max(1)
-                    ),
-                    Style::default().fg(Color::Green),
-                )
-            } else {
-                Span::styled(
-                    format!(
-                        "[Off {}/{}]",
-                        app.hooks_enabled_count(),
-                        app.profiles.len().max(1)
-                    ),
-                    Style::default().fg(Color::Yellow),
-                )
-            },
-            Span::styled(
-                format!(" (h)  ·  {ws_sess_text}"),
+        {
+            let mut opt_spans = vec![
+                Span::styled("  Options   : ", Style::default().fg(Color::Cyan)),
+                Span::raw("SSH Agent: "),
+                if app.ssh_enabled {
+                    Span::styled("[On]", Style::default().fg(Color::Green))
+                } else {
+                    Span::styled("[Off]", Style::default().fg(Color::DarkGray))
+                },
+                Span::styled(" (s)  ·  ", Style::default().fg(Color::DarkGray)),
+                Span::raw("AI Hooks: "),
+                if app.active_profile_hooks_installed {
+                    Span::styled(
+                        format!(
+                            "[Active {}/{}]",
+                            app.hooks_enabled_count(),
+                            app.profiles.len().max(1)
+                        ),
+                        Style::default().fg(Color::Green),
+                    )
+                } else {
+                    Span::styled(
+                        format!(
+                            "[Off {}/{}]",
+                            app.hooks_enabled_count(),
+                            app.profiles.len().max(1)
+                        ),
+                        Style::default().fg(Color::Yellow),
+                    )
+                },
+                Span::styled(" (h)", Style::default().fg(Color::DarkGray)),
+            ];
+            if !show_mounts_row {
+                opt_spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+                opt_spans.push(Span::raw("Mounts: "));
+                opt_spans.push(Span::styled(
+                    format!("[+{}]", resolved_mounts.len()),
+                    if resolved_mounts.is_empty() {
+                        Style::default().fg(Color::DarkGray)
+                    } else {
+                        Style::default().fg(Color::Green)
+                    },
+                ));
+                opt_spans.push(Span::styled(" (m)", Style::default().fg(Color::DarkGray)));
+            }
+            opt_spans.push(Span::styled(
+                format!("  ·  {ws_sess_text}"),
                 Style::default().fg(Color::DarkGray),
-            ),
-        ]),
-    ];
+            ));
+            Line::from(opt_spans)
+        },
+    ]);
 
     let setup_panel = Paragraph::new(setup_lines).block(
         Block::default()
@@ -287,6 +369,7 @@ fn render_launch_tab(frame: &mut Frame, app: &App, area: Rect) {
                 ]))
             }
             LaunchAction::SelectWorkspace
+            | LaunchAction::ManageMounts
             | LaunchAction::SelectProfile
             | LaunchAction::BuildImages => ListItem::new(Line::from(Span::styled(
                 format!("  {}", it.label),
@@ -736,6 +819,60 @@ fn render_sessions_tab(frame: &mut Frame, app: &App, area: Rect) {
                     Span::raw(sess.session_id.clone()),
                 ]),
                 Line::from(workspace_spans),
+                {
+                    let extra_list: Vec<String> = if let Some(ctr) = &sess.live_container {
+                        ctr.extra_mounts
+                            .iter()
+                            .map(|m| {
+                                let name = m
+                                    .container_path
+                                    .strip_prefix("/workspace/")
+                                    .unwrap_or(&m.container_path);
+                                if m.read_only {
+                                    format!("{name} (ro)")
+                                } else {
+                                    format!("{name} (rw)")
+                                }
+                            })
+                            .collect()
+                    } else if let Some(ws) = &sess.host_workspace {
+                        let primary_name = sess
+                            .container_workspace_mount_name()
+                            .unwrap_or_else(|| app.store.unique_workspace_name(ws));
+                        let saved = app.store.get_project_extra_mounts(ws);
+                        resolve_extra_mounts(&app.store, ws, &primary_name, &saved)
+                            .into_iter()
+                            .map(|m| {
+                                let name = m
+                                    .container_path
+                                    .strip_prefix("/workspace/")
+                                    .unwrap_or(&m.container_path);
+                                if m.read_only {
+                                    format!("{name} (ro)")
+                                } else {
+                                    format!("{name} (rw)")
+                                }
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    if extra_list.is_empty() {
+                        Line::from(vec![
+                            Span::styled("Extra Dirs : ", Style::default().fg(Color::Cyan)),
+                            Span::styled(
+                                "None  (press 'm' to add)",
+                                Style::default().fg(Color::DarkGray),
+                            ),
+                        ])
+                    } else {
+                        Line::from(vec![
+                            Span::styled("Extra Dirs : ", Style::default().fg(Color::Cyan)),
+                            Span::styled(extra_list.join(", "), Style::default().fg(Color::Green)),
+                            Span::styled("  ('m' manage)", Style::default().fg(Color::DarkGray)),
+                        ])
+                    }
+                },
                 Line::from(vec![
                     Span::styled("Container  : ", Style::default().fg(Color::Cyan)),
                     Span::raw(container_line),
@@ -1072,6 +1209,13 @@ fn render_workspaces_tab(frame: &mut Frame, app: &App, area: Rect) {
                         ""
                     };
                     let ssh = if p.ssh_agent_enabled { " [SSH]" } else { "" };
+                    let mounts_badge = if p.extra_mounts.is_empty() {
+                        String::new()
+                    } else if p.extra_mounts.len() == 1 {
+                        " [+1 dir]".to_string()
+                    } else {
+                        format!(" [+{} dirs]", p.extra_mounts.len())
+                    };
                     let tool = p
                         .last_tool
                         .as_deref()
@@ -1093,7 +1237,7 @@ fn render_workspaces_tab(frame: &mut Frame, app: &App, area: Rect) {
                     };
                     let (sess_total, sess_live) = app.project_session_counts(&p.path);
                     let mut spans = vec![Span::raw(format!(
-                        "{indent}{display}{profile_part}{tool}{ssh}{active}"
+                        "{indent}{display}{profile_part}{tool}{ssh}{mounts_badge}{active}"
                     ))];
                     if sess_total > 0 {
                         let sess_text = if sess_live > 0 {
@@ -1321,9 +1465,18 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Length(1)])
         .split(area);
+    let extra_count = app.manager_extra_mounts_count();
+    let mounts_badge_text = if extra_count == 0 {
+        String::new()
+    } else if extra_count == 1 {
+        " [+1 DIR]".to_string()
+    } else {
+        format!(" [+{extra_count} DIRS]")
+    };
+    let right_badge_w = (12 + mounts_badge_text.chars().count()) as u16;
     let help_cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(10), Constraint::Length(12)])
+        .constraints([Constraint::Min(10), Constraint::Length(right_badge_w)])
         .split(footer_rows[1]);
     let avail_w = help_cols[0].width as usize;
 
@@ -1432,7 +1585,16 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     }
     let status_line = Line::from(status_spans);
     let ssh_on = app.manager_ssh_enabled();
-    let ssh_span = if ssh_on {
+    let mut right_spans: Vec<Span<'static>> = Vec::new();
+    if !mounts_badge_text.is_empty() {
+        right_spans.push(Span::styled(
+            mounts_badge_text,
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    right_spans.push(if ssh_on {
         Span::styled(
             " [SSH: ON] ",
             Style::default()
@@ -1440,13 +1602,13 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         )
     } else {
-        Span::styled("[SSH: OFF] ", Style::default().fg(Color::DarkGray))
-    };
+        Span::styled(" [SSH: OFF] ", Style::default().fg(Color::DarkGray))
+    });
 
     frame.render_widget(Paragraph::new(status_line), footer_rows[0]);
     frame.render_widget(Paragraph::new(Line::from(help_spans)), help_cols[0]);
     frame.render_widget(
-        Paragraph::new(Line::from(ssh_span)).alignment(ratatui::layout::Alignment::Right),
+        Paragraph::new(Line::from(right_spans)).alignment(ratatui::layout::Alignment::Right),
         help_cols[1],
     );
 }
@@ -1979,7 +2141,28 @@ fn render_embedded_terminal_workspace(frame: &mut Frame, app: &App, modal_open: 
         .terminals
         .get(active_idx)
         .is_some_and(|t| app.terminal_ssh_enabled(t));
-    let ssh_badge = if ssh_on {
+    let extra_count = app
+        .terminals
+        .get(active_idx)
+        .map(|t| app.terminal_extra_mounts(t).len())
+        .unwrap_or(0);
+    let mounts_badge_text = if extra_count == 0 {
+        String::new()
+    } else if extra_count == 1 {
+        " [+1 DIR]".to_string()
+    } else {
+        format!(" [+{extra_count} DIRS]")
+    };
+    let mut right_badges: Vec<Span<'static>> = Vec::new();
+    if !mounts_badge_text.is_empty() {
+        right_badges.push(Span::styled(
+            mounts_badge_text.clone(),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    right_badges.push(if ssh_on {
         Span::styled(
             " [SSH: ON] ",
             Style::default()
@@ -1989,11 +2172,12 @@ fn render_embedded_terminal_workspace(frame: &mut Frame, app: &App, modal_open: 
         )
     } else {
         Span::styled(" [SSH: OFF] ", Style::default().fg(Color::DarkGray))
-    };
+    });
 
+    let right_badge_w = (12 + mounts_badge_text.chars().count()) as u16;
     let bottom_cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(10), Constraint::Length(12)])
+        .constraints([Constraint::Min(10), Constraint::Length(right_badge_w)])
         .split(chunks[2]);
 
     let bottom_line = if app
@@ -2073,7 +2257,7 @@ fn render_embedded_terminal_workspace(frame: &mut Frame, app: &App, modal_open: 
         bottom_cols[0],
     );
     frame.render_widget(
-        Paragraph::new(Line::from(ssh_badge))
+        Paragraph::new(Line::from(right_badges))
             .style(Style::default().bg(Color::Black))
             .alignment(ratatui::layout::Alignment::Right),
         bottom_cols[1],
@@ -2327,6 +2511,14 @@ fn render_terminal_switcher_modal(frame: &mut Frame, app: &App, modal: &Terminal
             .unwrap_or_default();
         let ssh_on = app.terminal_ssh_enabled(term);
         let ssh_tag = if ssh_on { "[SSH: ON]" } else { "[SSH: OFF]" };
+        let extra_count = app.terminal_extra_mounts(term).len();
+        let mounts_tag = if extra_count == 0 {
+            String::new()
+        } else if extra_count == 1 {
+            "  [+1 dir]".to_string()
+        } else {
+            format!("  [+{extra_count} dirs]")
+        };
 
         if is_selected {
             let row_style = Style::default()
@@ -2335,7 +2527,7 @@ fn render_terminal_switcher_modal(frame: &mut Frame, app: &App, modal: &Terminal
                 .add_modifier(Modifier::BOLD);
             lines.push(Line::from(Span::styled(
                 format!(
-                    "{marker}{active_mark}[{}] {}  [{}]  {} ({}{})  {ssh_tag}",
+                    "{marker}{active_mark}[{}] {}  [{}]  {} ({}{})  {ssh_tag}{mounts_tag}",
                     idx + 1,
                     term.label,
                     badge.detail_label,
@@ -2385,6 +2577,14 @@ fn render_terminal_switcher_modal(frame: &mut Frame, app: &App, modal: &Terminal
                     },
                 ),
             ];
+            if !mounts_tag.is_empty() {
+                spans.push(Span::styled(
+                    mounts_tag,
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
             if is_active {
                 spans.push(Span::styled("  [active]", Style::default().fg(Color::Cyan)));
             }
@@ -2424,6 +2624,255 @@ fn render_terminal_switcher_modal(frame: &mut Frame, app: &App, modal: &Terminal
         )
         .wrap(Wrap { trim: false });
     frame.render_widget(widget, area);
+}
+
+fn render_mounts_modal(frame: &mut Frame, app: &App, modal: &MountsModal) {
+    let total_rows = modal.total_rows();
+    let max_visible_rows = frame.area().height.saturating_sub(11).clamp(3, 12) as usize;
+    let visible_rows = total_rows.clamp(3, max_visible_rows);
+    let desired_height = (visible_rows + 8) as u16;
+    let max_h = frame.area().height.saturating_sub(2).max(9);
+    let height = desired_height.min(max_h).max(9u16.min(max_h));
+    let width_pct = if frame.area().width < 95 { 94 } else { 80 };
+    let area = centered_rect(width_pct, height, frame.area());
+    frame.render_widget(Clear, area);
+
+    let is_live = modal.is_live();
+    let has_changes = modal.has_changes();
+    let title = match &modal.target {
+        MountsModalTarget::Workspace => format!(
+            " Mounted Directories — {} ",
+            app.store.format_display_path(&modal.primary_workspace)
+        ),
+        MountsModalTarget::LiveContainer { entry, .. } => format!(
+            " Container Mounts (Restart to Apply) — {}:{} ",
+            entry.tool_id, entry.workspace_name
+        ),
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(if is_live && has_changes {
+            Color::Yellow
+        } else {
+            Color::Cyan
+        }))
+        .title(title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .split(inner);
+
+    let resolved = resolve_extra_mounts(
+        &app.store,
+        &modal.primary_workspace,
+        &modal.primary_workspace_name,
+        &modal.mounts,
+    );
+    let orig_mounts = modal.original_mounts();
+
+    let mut body_lines: Vec<Line> = Vec::new();
+    let subtitle = if is_live {
+        if has_changes {
+            Span::styled(
+                "Pending mount changes — press 's' or select Apply to save & restart container.",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled(
+                "Primary dir is locked; add/remove extra dirs or toggle ro/rw, then Apply to restart.",
+                Style::default().fg(Color::DarkGray),
+            )
+        }
+    } else {
+        Span::styled(
+            "Saved per workspace for all future launches & restarts (primary dir is always locked).",
+            Style::default().fg(Color::DarkGray),
+        )
+    };
+    body_lines.push(Line::from(subtitle));
+    body_lines.push(Line::from(""));
+
+    let selected = modal.selected.min(total_rows.saturating_sub(1));
+    let avail_list_rows = chunks[0].height.saturating_sub(4).max(2) as usize;
+    let start = selected.saturating_sub(avail_list_rows.saturating_sub(1));
+
+    let primary_host_disp = app.store.format_display_path(&modal.primary_workspace);
+    let primary_dst = format!("/workspace/{}", modal.primary_workspace_name);
+
+    for row_idx in start..(start + avail_list_rows).min(total_rows) {
+        let is_sel = row_idx == selected;
+        let marker = if is_sel { "▸ " } else { "  " };
+
+        if row_idx == 0 {
+            let text =
+                format!("{marker}[LOCKED]  {primary_host_disp}  ->  {primary_dst}  [rw] (primary)");
+            let style = if is_sel {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            };
+            body_lines.push(Line::from(Span::styled(text, style)));
+        } else if row_idx <= modal.mounts.len() {
+            let m_idx = row_idx - 1;
+            let mount = &modal.mounts[m_idx];
+            let resolved_host = resolve_path(&mount.host_path);
+            let host_disp = app.store.format_display_path(&resolved_host);
+            let dst = resolved
+                .iter()
+                .find(|r| r.host_path == resolved_host)
+                .map(|r| r.container_path.as_str())
+                .unwrap_or("/workspace/extra");
+            let mode_tag = if mount.read_only { "[ro]" } else { "[rw]" };
+            let missing = !resolved_host.is_dir();
+
+            let diff_tag = match orig_mounts {
+                Some(orig) => {
+                    match orig
+                        .iter()
+                        .find(|o| resolve_path(&o.host_path) == resolved_host)
+                    {
+                        None => " [+NEW]",
+                        Some(o) if o.read_only != mount.read_only => " [~MODE]",
+                        Some(_) => "",
+                    }
+                }
+                None => "",
+            };
+            let missing_tag = if missing { " [MISSING]" } else { "" };
+
+            if is_sel {
+                let text = format!(
+                    "{marker}[EXTRA ]  {host_disp}  ->  {dst}  {mode_tag}{diff_tag}{missing_tag}"
+                );
+                body_lines.push(Line::from(Span::styled(
+                    text,
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )));
+            } else {
+                let mut spans = vec![
+                    Span::styled(
+                        format!("{marker}[EXTRA ]  "),
+                        Style::default().fg(Color::Cyan),
+                    ),
+                    Span::styled(host_disp, Style::default().fg(Color::White)),
+                    Span::styled("  ->  ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(dst.to_string(), Style::default().fg(Color::Green)),
+                    Span::raw("  "),
+                    Span::styled(
+                        mode_tag,
+                        if mount.read_only {
+                            Style::default()
+                                .fg(Color::Yellow)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(Color::Green)
+                        },
+                    ),
+                ];
+                if !diff_tag.is_empty() {
+                    spans.push(Span::styled(
+                        diff_tag,
+                        Style::default()
+                            .fg(Color::Magenta)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
+                if missing {
+                    spans.push(Span::styled(
+                        missing_tag,
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                    ));
+                }
+                body_lines.push(Line::from(spans));
+            }
+        } else if row_idx == modal.add_row_index() {
+            let text = format!("{marker}+ Add extra directory...  [a]");
+            let style = if is_sel {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Cyan)
+            };
+            body_lines.push(Line::from(Span::styled(text, style)));
+        } else if modal.apply_row_index() == Some(row_idx) {
+            let text = format!("{marker}⟳ Apply & Restart Container...  [s / Enter]");
+            let style = if is_sel {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Green)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD)
+            };
+            body_lines.push(Line::from(Span::styled(text, style)));
+        }
+    }
+
+    if let Some(err) = &modal.error {
+        body_lines.push(Line::from(""));
+        body_lines.push(Line::from(Span::styled(
+            format!("! {err}"),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )));
+    } else if let Some(note) = &modal.notice {
+        body_lines.push(Line::from(""));
+        body_lines.push(Line::from(Span::styled(
+            note.clone(),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+
+    frame.render_widget(Paragraph::new(body_lines), chunks[0]);
+
+    let (opt_hints, right_hints) = mounts_modal_footer_hints(is_live, has_changes);
+    let fitted = fit_footer_segments::<&str, _, _>(
+        &[],
+        &opt_hints,
+        &right_hints,
+        " | ",
+        chunks[1].width as usize,
+    );
+    let mut footer_spans: Vec<Span<'static>> = Vec::with_capacity(fitted.len() * 2);
+    for (idx, seg) in fitted.into_iter().enumerate() {
+        if idx > 0 {
+            footer_spans.push(Span::styled(" | ", Style::default().fg(Color::DarkGray)));
+        }
+        let style = if seg.contains("Apply & Restart") {
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD)
+        } else if seg.ends_with(": Close") || seg.ends_with(": Cancel") {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Cyan)
+        };
+        footer_spans.push(Span::styled(seg, style));
+    }
+    frame.render_widget(Paragraph::new(Line::from(footer_spans)), chunks[1]);
 }
 
 fn render_dir_prompt_modal(frame: &mut Frame, app: &App, modal: &DirPromptModal) {
@@ -2544,6 +2993,60 @@ fn render_dir_prompt_modal(frame: &mut Frame, app: &App, modal: &DirPromptModal)
                 Span::styled(status_text, Style::default().fg(status_color)),
             ]));
         }
+        DirPromptPurpose::AddExtraMount => {
+            let (status_text, status_color) = match app.expand_user_path(&modal.input) {
+                Some(target) if target.is_dir() => {
+                    let preview_dst = if let Some(mm) = &app.mounts_modal {
+                        let mut preview_list = mm.mounts.clone();
+                        preview_list.push(crate::config::ExtraMount {
+                            host_path: target.clone(),
+                            read_only: false,
+                        });
+                        let resolved_target = resolve_path(&target);
+                        if resolved_target == resolve_path(&mm.primary_workspace) {
+                            "Primary workspace (already mounted & locked)".to_string()
+                        } else {
+                            let resolved_all = resolve_extra_mounts(
+                                &app.store,
+                                &mm.primary_workspace,
+                                &mm.primary_workspace_name,
+                                &preview_list,
+                            );
+                            let dst = resolved_all
+                                .iter()
+                                .find(|r| r.host_path == resolved_target)
+                                .map(|r| r.container_path.as_str())
+                                .unwrap_or("/workspace/extra");
+                            format!(
+                                "{}  ->  {dst}  [rw]",
+                                app.store.format_display_path(&resolved_target)
+                            )
+                        }
+                    } else {
+                        app.store.format_display_path(&target)
+                    };
+                    (preview_dst, Color::Green)
+                }
+                Some(target) if target.exists() => {
+                    ("Path exists and is not a directory".to_string(), Color::Red)
+                }
+                Some(target) => (
+                    format!(
+                        "New folder: {} (press Enter twice to create & mount)",
+                        app.store.format_display_path(&target)
+                    ),
+                    Color::Yellow,
+                ),
+                None => (
+                    "(type a folder path, or press Ctrl+B to browse)".to_string(),
+                    Color::DarkGray,
+                ),
+            };
+            lines.push(Line::from(vec![
+                Span::styled("Mount   : ", Style::default().fg(Color::Cyan)),
+                Span::styled(status_text, Style::default().fg(status_color)),
+            ]));
+        }
         DirPromptPurpose::SelectWorkspace => {
             let (status_text, status_color) = match app.expand_user_path(&modal.input) {
                 Some(target) if target.is_dir() => {
@@ -2582,7 +3085,11 @@ fn render_dir_prompt_modal(frame: &mut Frame, app: &App, modal: &DirPromptModal)
         }
     }
 
-    let confirm_verb = if is_resume { "resume" } else { "open it" };
+    let confirm_verb = match &modal.purpose {
+        DirPromptPurpose::ResumeSession { .. } => "resume",
+        DirPromptPurpose::AddExtraMount => "mount it",
+        _ => "open it",
+    };
     if let Some(err) = &modal.error {
         lines.push(Line::from(Span::styled(
             format!("Error: {err}"),
@@ -2649,11 +3156,13 @@ fn render_dir_prompt_modal(frame: &mut Frame, app: &App, modal: &DirPromptModal)
 
     let action_label = match &modal.purpose {
         DirPromptPurpose::ResumeSession { .. } => "Resume",
+        DirPromptPurpose::AddExtraMount => "Add Mount",
         DirPromptPurpose::SelectRepoDir { .. } => "Use Repo",
         DirPromptPurpose::SelectWorkspace => "Open",
     };
     let modal_title = match &modal.purpose {
         DirPromptPurpose::SelectWorkspace => " Open / Create Workspace Folder ".to_string(),
+        DirPromptPurpose::AddExtraMount => " Add Extra Mounted Directory ".to_string(),
         DirPromptPurpose::SelectRepoDir { .. } => {
             " Select Dockerfiles Repository Directory ".to_string()
         }
@@ -2762,6 +3271,10 @@ fn render_dir_picker_modal(
                 ),
             ])
         }
+        DirPromptPurpose::AddExtraMount => Line::from(vec![
+            Span::styled("Mount   : ", Style::default().fg(Color::Cyan)),
+            Span::styled(highlighted_disp, Style::default().fg(Color::Green)),
+        ]),
         DirPromptPurpose::SelectWorkspace => Line::from(vec![
             Span::styled("Select  : ", Style::default().fg(Color::Cyan)),
             Span::styled(highlighted_disp, Style::default().fg(Color::Green)),
@@ -2827,6 +3340,7 @@ fn render_dir_picker_modal(
 
     let browse_title = match &modal.purpose {
         DirPromptPurpose::SelectWorkspace => " Browse Workspace Folder ".to_string(),
+        DirPromptPurpose::AddExtraMount => " Browse Extra Mounted Directory ".to_string(),
         DirPromptPurpose::SelectRepoDir { .. } => " Browse for Repository Folder ".to_string(),
         DirPromptPurpose::ResumeSession { tool, .. } => {
             format!(" Browse Host Directory — {} ", tool.display_name())
@@ -4411,6 +4925,206 @@ fn render_lifecycle_modal(frame: &mut Frame, app: &App, modal: &LifecycleModal) 
                 .wrap(Wrap { trim: false });
             frame.render_widget(widget, area);
         }
+        LifecycleModal::RestartMountsConfirm {
+            entry,
+            original_mounts,
+            next_mounts,
+            ..
+        } => {
+            let ws_disp = app.store.format_display_path(&entry.workspace);
+            let primary_name = entry
+                .container_workspace_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&entry.workspace_name);
+            let next_resolved =
+                resolve_extra_mounts(&app.store, &entry.workspace, primary_name, next_mounts);
+
+            let mut diff_lines: Vec<Line> = Vec::new();
+            for m in next_mounts {
+                let rp = resolve_path(&m.host_path);
+                let disp = app.store.format_display_path(&rp);
+                let dst = next_resolved
+                    .iter()
+                    .find(|r| r.host_path == rp)
+                    .map(|r| r.container_path.as_str())
+                    .unwrap_or("/workspace/extra");
+                let mode = if m.read_only { "ro" } else { "rw" };
+                match original_mounts
+                    .iter()
+                    .find(|o| resolve_path(&o.host_path) == rp)
+                {
+                    None => diff_lines.push(Line::from(Span::styled(
+                        format!("  + {disp} -> {dst} [{mode}]"),
+                        Style::default().fg(Color::Green),
+                    ))),
+                    Some(o) if o.read_only != m.read_only => {
+                        diff_lines.push(Line::from(Span::styled(
+                            format!(
+                                "  ~ {disp} -> {dst} [{} -> {mode}]",
+                                if o.read_only { "ro" } else { "rw" }
+                            ),
+                            Style::default().fg(Color::Yellow),
+                        )))
+                    }
+                    Some(_) => {}
+                }
+            }
+            for o in original_mounts {
+                let rp = resolve_path(&o.host_path);
+                if !next_mounts.iter().any(|m| resolve_path(&m.host_path) == rp) {
+                    let disp = app.store.format_display_path(&rp);
+                    diff_lines.push(Line::from(Span::styled(
+                        format!("  - {disp} (unmount)"),
+                        Style::default().fg(Color::Red),
+                    )));
+                }
+            }
+
+            let shown_diffs = diff_lines.len().min(5);
+            let extra_overflow = diff_lines.len().saturating_sub(shown_diffs);
+            let desired_h = (11 + shown_diffs + usize::from(extra_overflow > 0)) as u16;
+            let max_h = frame.area().height.saturating_sub(2).max(9);
+            let height = desired_h.min(max_h).max(9u16.min(max_h));
+            let width_pct = if frame.area().width < 95 { 92 } else { 76 };
+            let area = centered_rect(width_pct, height, frame.area());
+            frame.render_widget(Clear, area);
+
+            let sess_line = match (&entry.session_name, &entry.session_id) {
+                (Some(name), Some(sid)) => Line::from(vec![
+                    Span::styled("Session  : ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        format!("{name} ({sid}) — will resume automatically"),
+                        Style::default().fg(Color::Green),
+                    ),
+                ]),
+                (None, Some(sid)) => Line::from(vec![
+                    Span::styled("Session  : ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        format!("{sid} — will resume automatically"),
+                        Style::default().fg(Color::Green),
+                    ),
+                ]),
+                _ => Line::from(vec![
+                    Span::styled("Session  : ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        "No tracked session ID — container will launch a new tool session",
+                        Style::default().fg(Color::Yellow),
+                    ),
+                ]),
+            };
+
+            let mut lines = vec![
+                Line::from(Span::styled(
+                    format!(
+                        "Restart {}:{} with {} extra mount(s)?",
+                        entry.tool_id,
+                        entry.workspace_name,
+                        next_mounts.len()
+                    ),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+                Line::from(format!(
+                    "Primary  : {ws_disp} [locked]  (profile: {})",
+                    entry.profile
+                )),
+                sess_line,
+            ];
+            lines.extend(diff_lines.into_iter().take(shown_diffs));
+            if extra_overflow > 0 {
+                lines.push(Line::from(Span::styled(
+                    format!("  ... and {extra_overflow} more change(s)"),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "Enter / y: Save & Restart Container   |   Esc / n: Back",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+
+            let widget = Paragraph::new(lines)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(Color::Yellow))
+                        .title(" Apply Extra Mounts (Restart Container) "),
+                )
+                .wrap(Wrap { trim: false });
+            frame.render_widget(widget, area);
+        }
+        LifecycleModal::RestartingMounts {
+            label,
+            next_mounts,
+            step,
+            error,
+            finished,
+            ..
+        } => {
+            let width_pct = if frame.area().width < 95 { 90 } else { 70 };
+            let area = centered_rect(width_pct, 8, frame.area());
+            frame.render_widget(Clear, area);
+
+            let count_text = match next_mounts.len() {
+                0 => "primary workspace only".to_string(),
+                1 => "1 extra mount".to_string(),
+                n => format!("{n} extra mounts"),
+            };
+            let header = if let Some(err) = error {
+                Span::styled(
+                    format!("Failed to restart {label} ({count_text}): {err}"),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )
+            } else if *finished {
+                Span::styled(
+                    format!("Restarted {label} with {count_text}."),
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::styled(
+                    format!("{spinner} Restarting {label} with {count_text}..."),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                )
+            };
+
+            let mut lines = vec![
+                Line::from(header),
+                Line::from(Span::styled(
+                    format!("  {step}"),
+                    Style::default().fg(Color::DarkGray),
+                )),
+            ];
+            if *finished {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    "Enter / Esc: Dismiss",
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+
+            let widget = Paragraph::new(lines)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(if error.is_some() {
+                            Color::Red
+                        } else {
+                            Color::Cyan
+                        }))
+                        .title(" Restarting Container for Mounts "),
+                )
+                .wrap(Wrap { trim: false });
+            frame.render_widget(widget, area);
+        }
     }
 }
 
@@ -4527,6 +5241,7 @@ mod tests {
                 workspace_name: Some("ai-cli-in-docker".into()),
                 session_id: Some(format!("sid-{cid}")),
                 ssh_enabled: Some(false),
+                extra_mounts: Vec::new(),
             }),
             recent_turns: Vec::new(),
             transcript_path: None,
@@ -4720,6 +5435,140 @@ mod tests {
             assert!(
                 last_row.contains("[SSH:"),
                 "tab4 w={w} clipped SSH badge: '{last_row}'"
+            );
+        }
+
+        // Also verify Manager & Tab 4 footers never clip Help/Quit/SSH when [+2 DIRS] badge is active
+        let ws = tmp.path().join("ws-extra");
+        let e1 = tmp.path().join("extra-a");
+        let e2 = tmp.path().join("extra-b");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&e1).unwrap();
+        std::fs::create_dir_all(&e2).unwrap();
+        let store2 = ProfileStore::with_home(tmp.path().to_path_buf());
+        store2
+            .set_project_extra_mounts(
+                &ws,
+                &[
+                    crate::config::ExtraMount {
+                        host_path: e1.clone(),
+                        read_only: false,
+                    },
+                    crate::config::ExtraMount {
+                        host_path: e2.clone(),
+                        read_only: true,
+                    },
+                ],
+            )
+            .unwrap();
+        let app_mgr = App::new(store2.clone(), ws.clone(), Tab::Launch);
+        for w in [80u16, 100u16] {
+            let backend = TestBackend::new(w, 24);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| render(f, &app_mgr)).unwrap();
+            let last_row = buffer_row_text(&terminal, 23);
+            assert!(
+                last_row.contains("?: Help")
+                    && last_row.contains("q: Quit")
+                    && last_row.contains("[+2 DIRS]")
+                    && last_row.contains("[SSH:"),
+                "manager w={w} clipped badges/hints: '{last_row}'"
+            );
+        }
+    }
+
+    #[test]
+    fn mounts_modal_and_confirm_render_cleanly_at_wide_standard_and_tiny_sizes() {
+        use crate::config::{ExtraMount, ProfileStore, SuspendedSession};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let home = resolve_path(tmp.path());
+        let ws = home.join("my-app");
+        let shared = home.join("shared-lib");
+        let missing = home.join("deleted-dir");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+
+        let store = ProfileStore::with_home(home);
+        store
+            .set_project_extra_mounts(
+                &ws,
+                &[
+                    ExtraMount {
+                        host_path: shared.clone(),
+                        read_only: true,
+                    },
+                    ExtraMount {
+                        host_path: missing.clone(),
+                        read_only: false,
+                    },
+                ],
+            )
+            .unwrap();
+
+        let mut app = App::new(store, ws.clone(), Tab::Launch);
+        app.open_mounts_modal_for_workspace(ws.clone());
+
+        for (w, h) in [(120u16, 40u16), (80, 24), (50, 14)] {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| render(f, &app)).unwrap();
+            let text = buffer_text(&terminal);
+            assert!(
+                text.contains("Mounted Directories"),
+                "{w}x{h} missing modal title:\n{text}"
+            );
+            assert!(
+                text.contains("[LOCKED]"),
+                "{w}x{h} missing locked primary row:\n{text}"
+            );
+            assert!(
+                text.contains("Esc: Close"),
+                "{w}x{h} missing pinned footer close hint:\n{text}"
+            );
+        }
+
+        // Render RestartMountsConfirm cleanly across all 3 sizes
+        app.mounts_modal = None;
+        app.lifecycle_modal = Some(LifecycleModal::RestartMountsConfirm {
+            terminal_idx: Some(0),
+            entry: SuspendedSession {
+                container_id: "ctr-1".into(),
+                container_name: "ai-claude-my-app".into(),
+                tool_id: "claude-auto".into(),
+                profile: "default".into(),
+                workspace: ws,
+                workspace_name: "my-app".into(),
+                container_workspace_name: Some("my-app".into()),
+                session_id: Some("sess-42".into()),
+                session_name: Some("feat-mounts".into()),
+                ssh_agent_enabled: false,
+                extra_mounts: Vec::new(),
+                was_attached_in_terminal: true,
+                was_active_terminal: true,
+            },
+            original_mounts: Vec::new(),
+            next_mounts: vec![ExtraMount {
+                host_path: shared,
+                read_only: true,
+            }],
+        });
+
+        for (w, h) in [(120u16, 40u16), (80, 24), (50, 14)] {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| render(f, &app)).unwrap();
+            let text = buffer_text(&terminal);
+            assert!(
+                text.contains("Apply Extra Mounts"),
+                "{w}x{h} missing confirm title:\n{text}"
+            );
+            assert!(
+                text.contains("sess-42"),
+                "{w}x{h} missing resumed session info:\n{text}"
             );
         }
     }

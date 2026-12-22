@@ -1,8 +1,8 @@
 use crate::tui::keybindings::{
     help_entries_from_bindings, keys_for_action, FooterKeyMode, GeneratedHelpRow, GlobalAction,
     BUILD_PICKER_BINDINGS, DIR_PICKER_BINDINGS, DIR_PROMPT_BINDINGS, GLOBAL_BINDINGS,
-    LAUNCH_BINDINGS, OPTIONS_MODAL_BINDINGS, SESSIONS_BINDINGS, TERMINAL_BINDINGS,
-    TERMINAL_EXTERNAL_TIPS, TERMINAL_SWITCHER_BINDINGS, WORKSPACES_BINDINGS,
+    LAUNCH_BINDINGS, MOUNTS_MODAL_BINDINGS, OPTIONS_MODAL_BINDINGS, SESSIONS_BINDINGS,
+    TERMINAL_BINDINGS, TERMINAL_EXTERNAL_TIPS, TERMINAL_SWITCHER_BINDINGS, WORKSPACES_BINDINGS,
 };
 use crate::tui::Tab;
 
@@ -114,6 +114,10 @@ fn build_modals_section() -> HelpSection {
     entries.extend(help_entries_from_bindings(
         BUILD_PICKER_BINDINGS,
         Some("Build Picker"),
+    ));
+    entries.extend(help_entries_from_bindings(
+        MOUNTS_MODAL_BINDINGS,
+        Some("Mounts"),
     ));
     HelpSection {
         title: "Modals & Quick Actions",

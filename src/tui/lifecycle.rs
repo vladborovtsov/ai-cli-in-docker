@@ -1,6 +1,7 @@
 use crate::config::{resolve_path, ProfileStore, SessionStartMode, SuspendedSession};
 use crate::docker::{
-    docker_available, launch_tool_detached, stop_container, LaunchOptions, RunningContainer, Tool,
+    docker_available, launch_tool_detached, stop_container, ContainerExtraMount, LaunchOptions,
+    RunningContainer, Tool,
 };
 use crate::sessions::{AiSession, SessionTool, StateSource};
 use crate::tui::terminal::EmbeddedTerminal;
@@ -135,6 +136,11 @@ pub fn collect_suspended_sessions(
         let ssh_agent_enabled = c
             .ssh_enabled
             .unwrap_or_else(|| store.should_mount_ssh_agent(&resolved_ws));
+        let extra_mounts = c
+            .extra_mounts
+            .iter()
+            .map(ContainerExtraMount::to_extra_mount)
+            .collect();
 
         let term_pos = terminals
             .iter()
@@ -157,6 +163,7 @@ pub fn collect_suspended_sessions(
                 session_id,
                 session_name,
                 ssh_agent_enabled,
+                extra_mounts,
                 was_attached_in_terminal,
                 was_active_terminal,
             },
@@ -274,19 +281,22 @@ fn restore_one_session(
         start_mode: SessionStartMode::New,
         ssh_agent_enabled: entry.ssh_agent_enabled,
         container_workspace_name: entry.container_workspace_name.clone(),
+        extra_mounts: entry.extra_mounts.clone(),
     };
     launch_tool_detached(store, &opts, pty_rows, pty_cols).map_err(|e| format!("{e}"))
 }
 
-pub fn start_ssh_restart_job(
+fn start_container_restart_job(
     store: ProfileStore,
     entry: SuspendedSession,
     pty_rows: u16,
     pty_cols: u16,
+    thread_name: &str,
+    launch_detail: String,
 ) -> Receiver<RestartSshEvent> {
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
-        .name("ai-docker-ssh-restart".into())
+        .name(thread_name.into())
         .spawn(move || {
             if !docker_available() {
                 let _ = tx.send(RestartSshEvent::Done {
@@ -309,9 +319,8 @@ pub fn start_ssh_restart_job(
                 return;
             }
 
-            let target_state = if entry.ssh_agent_enabled { "ON" } else { "OFF" };
             let _ = tx.send(RestartSshEvent::Step(format!(
-                "Launching {label} with SSH {target_state}..."
+                "Launching {label} {launch_detail}..."
             )));
             let result = restore_one_session(&store, &entry, pty_rows, pty_cols);
             let _ = tx.send(RestartSshEvent::Done {
@@ -321,6 +330,45 @@ pub fn start_ssh_restart_job(
         })
         .ok();
     rx
+}
+
+pub fn start_ssh_restart_job(
+    store: ProfileStore,
+    entry: SuspendedSession,
+    pty_rows: u16,
+    pty_cols: u16,
+) -> Receiver<RestartSshEvent> {
+    let target_state = if entry.ssh_agent_enabled { "ON" } else { "OFF" };
+    start_container_restart_job(
+        store,
+        entry,
+        pty_rows,
+        pty_cols,
+        "ai-docker-ssh-restart",
+        format!("with SSH {target_state}"),
+    )
+}
+
+pub fn start_mounts_restart_job(
+    store: ProfileStore,
+    entry: SuspendedSession,
+    pty_rows: u16,
+    pty_cols: u16,
+) -> Receiver<RestartSshEvent> {
+    let count = entry.extra_mounts.len();
+    let detail = match count {
+        0 => "with primary workspace only".to_string(),
+        1 => "with 1 extra mount".to_string(),
+        n => format!("with {n} extra mounts"),
+    };
+    start_container_restart_job(
+        store,
+        entry,
+        pty_rows,
+        pty_cols,
+        "ai-docker-mounts-restart",
+        detail,
+    )
 }
 
 #[cfg(test)]
@@ -338,7 +386,7 @@ mod tests {
         std::fs::create_dir_all(&ws1).unwrap();
         std::fs::create_dir_all(&ws2).unwrap();
 
-        let store = ProfileStore::with_home(home);
+        let store = ProfileStore::with_home(home.clone());
 
         // Build two embedded terminals in order: ws2 active tab, then ws1
         let mut cmd1 = portable_pty::CommandBuilder::new("cat");
@@ -371,6 +419,8 @@ mod tests {
         )
         .unwrap();
 
+        let shared = home.join("shared-lib");
+        std::fs::create_dir_all(&shared).unwrap();
         let c1 = RunningContainer {
             id: "ctr-1111".into(),
             name: "ai-claude-ws1".into(),
@@ -382,6 +432,11 @@ mod tests {
             workspace_name: Some("ws1".into()),
             session_id: None,
             ssh_enabled: None,
+            extra_mounts: vec![ContainerExtraMount {
+                host_path: shared.clone(),
+                container_path: "/workspace/shared-lib".into(),
+                read_only: true,
+            }],
         };
         let c2 = RunningContainer {
             id: "ctr-2222".into(),
@@ -394,6 +449,7 @@ mod tests {
             workspace_name: Some("ws2".into()),
             session_id: Some("codex-sess-2".into()),
             ssh_enabled: None,
+            extra_mounts: Vec::new(),
         };
         let c3 = RunningContainer {
             id: "ctr-3333".into(),
@@ -406,6 +462,7 @@ mod tests {
             workspace_name: Some("ws1".into()),
             session_id: None,
             ssh_enabled: None,
+            extra_mounts: Vec::new(),
         };
 
         let sess1 = AiSession {
@@ -459,6 +516,9 @@ mod tests {
             result[1].container_workspace_name.as_deref(),
             Some("legacy-ws1")
         );
+        assert_eq!(result[1].extra_mounts.len(), 1);
+        assert_eq!(result[1].extra_mounts[0].host_path, shared);
+        assert!(result[1].extra_mounts[0].read_only);
 
         assert_eq!(result[2].container_id, "ctr-3333");
         assert!(!result[2].was_attached_in_terminal);

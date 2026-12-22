@@ -678,6 +678,7 @@ mod tests {
                 workspace_name: Some("api".into()),
                 session_id: Some(format!("sess-{cid}")),
                 ssh_enabled: Some(false),
+                extra_mounts: Vec::new(),
             }),
             recent_turns: vec![],
             transcript_path: None,

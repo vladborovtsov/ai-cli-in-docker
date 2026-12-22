@@ -418,6 +418,14 @@ impl Default for AppOptions {
     }
 }
 
+/// An extra host directory bind-mounted alongside a primary workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtraMount {
+    pub host_path: PathBuf,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SuspendedSession {
     pub container_id: String,
@@ -430,6 +438,8 @@ pub struct SuspendedSession {
     pub session_id: Option<String>,
     pub session_name: Option<String>,
     pub ssh_agent_enabled: bool,
+    #[serde(default)]
+    pub extra_mounts: Vec<ExtraMount>,
     pub was_attached_in_terminal: bool,
     pub was_active_terminal: bool,
 }
@@ -459,6 +469,7 @@ pub struct RecentProject {
     pub last_used: u64,
     pub last_tool: Option<String>,
     pub ssh_agent_enabled: bool,
+    pub extra_mounts: Vec<ExtraMount>,
 }
 
 #[derive(Debug, Clone)]
@@ -556,6 +567,10 @@ impl ProfileStore {
 
     pub fn project_ssh_settings_file(&self) -> PathBuf {
         self.profiles_root().join("project-ssh-settings")
+    }
+
+    pub fn project_extra_mounts_file(&self) -> PathBuf {
+        self.profiles_root().join("project-extra-mounts.json")
     }
 
     pub fn repo_dir_file(&self) -> PathBuf {
@@ -830,6 +845,37 @@ impl ProfileStore {
         self.get_project_ssh_agent(workspace)
     }
 
+    pub fn all_project_extra_mounts(&self) -> HashMap<String, Vec<ExtraMount>> {
+        let Ok(content) = fs::read_to_string(self.project_extra_mounts_file()) else {
+            return HashMap::new();
+        };
+        serde_json::from_str::<HashMap<String, Vec<ExtraMount>>>(&content).unwrap_or_default()
+    }
+
+    pub fn get_project_extra_mounts(&self, workspace: &Path) -> Vec<ExtraMount> {
+        let resolved_ws = resolve_path(workspace);
+        let key = path_to_key(&resolved_ws);
+        let map = self.all_project_extra_mounts();
+        let Some(raw) = map.get(&key) else {
+            return Vec::new();
+        };
+        normalize_extra_mounts(&resolved_ws, raw)
+    }
+
+    pub fn set_project_extra_mounts(&self, workspace: &Path, mounts: &[ExtraMount]) -> Result<()> {
+        let resolved_ws = resolve_path(workspace);
+        let key = path_to_key(&resolved_ws);
+        let cleaned = normalize_extra_mounts(&resolved_ws, mounts);
+        let mut map = self.all_project_extra_mounts();
+        if cleaned.is_empty() {
+            map.remove(&key);
+        } else {
+            map.insert(key, cleaned);
+        }
+        let json = serde_json::to_string_pretty(&map)?;
+        write_str_atomic(&self.project_extra_mounts_file(), &format!("{json}\n"))
+    }
+
     pub fn known_workspace_map(&self) -> HashMap<String, PathBuf> {
         let mut raw_paths: Vec<PathBuf> = Vec::new();
         for profile in self.list_profiles() {
@@ -861,6 +907,9 @@ impl ProfileStore {
             raw_paths.push(PathBuf::from(key));
         }
         for key in read_ssh_setting_keys(&self.project_ssh_settings_file()) {
+            raw_paths.push(PathBuf::from(key));
+        }
+        for key in self.all_project_extra_mounts().into_keys() {
             raw_paths.push(PathBuf::from(key));
         }
 
@@ -935,6 +984,7 @@ impl ProfileStore {
         let profile_map = read_kv_map(&self.project_profiles_file());
         let last_used_map = read_kv_map(&self.project_last_used_file());
         let last_tool_map = read_kv_map(&self.project_last_tool_file());
+        let extra_mounts_map = self.all_project_extra_mounts();
 
         for key in profile_map.keys() {
             let p = PathBuf::from(key);
@@ -958,12 +1008,17 @@ impl ProfileStore {
                     .unwrap_or(0);
                 let last_tool = last_tool_map.get(&key).cloned();
                 let ssh_agent_enabled = self.get_project_ssh_agent(&p);
+                let extra_mounts = extra_mounts_map
+                    .get(&key)
+                    .map(|raw| normalize_extra_mounts(&p, raw))
+                    .unwrap_or_default();
                 projects.push(RecentProject {
                     path: p,
                     profile: mapped_profile,
                     last_used,
                     last_tool,
                     ssh_agent_enabled,
+                    extra_mounts,
                 });
             }
         }
@@ -994,6 +1049,7 @@ impl ProfileStore {
                     last_used: u64::MAX,
                     last_tool: None,
                     ssh_agent_enabled: false,
+                    extra_mounts: Vec::new(),
                 },
             );
             ordered.truncate(self.max_recents);
@@ -1106,6 +1162,30 @@ fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
 
 pub fn path_to_key(path: &Path) -> String {
     path.to_string_lossy().into_owned()
+}
+
+/// Normalizes and deduplicates extra mounts relative to `primary_workspace`,
+/// enforcing the invariant that the primary workspace itself is never stored as an extra mount.
+pub fn normalize_extra_mounts(primary_workspace: &Path, mounts: &[ExtraMount]) -> Vec<ExtraMount> {
+    let resolved_primary = resolve_path(primary_workspace);
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut out = Vec::with_capacity(mounts.len());
+    for m in mounts {
+        if m.host_path.as_os_str().is_empty() {
+            continue;
+        }
+        let resolved = resolve_path(&m.host_path);
+        if resolved == resolved_primary {
+            continue;
+        }
+        if seen.insert(resolved.clone()) {
+            out.push(ExtraMount {
+                host_path: resolved,
+                read_only: m.read_only,
+            });
+        }
+    }
+    out
 }
 
 fn read_ssh_setting_keys(path: &Path) -> Vec<String> {
@@ -1404,6 +1484,10 @@ mod tests {
                 session_id: Some("sess-123".into()),
                 session_name: Some("fix-bug".into()),
                 ssh_agent_enabled: true,
+                extra_mounts: vec![ExtraMount {
+                    host_path: home.join("shared"),
+                    read_only: true,
+                }],
                 was_attached_in_terminal: true,
                 was_active_terminal: true,
             }],
@@ -1413,5 +1497,92 @@ mod tests {
 
         store.clear_suspended_snapshot().unwrap();
         assert!(store.load_suspended_snapshot().is_none());
+    }
+
+    #[test]
+    fn extra_mounts_roundtrip_strips_primary_dedups_and_keeps_backward_compat() {
+        let tmp = TempDir::new().unwrap();
+        let home = resolve_path(tmp.path());
+        let store = ProfileStore::with_home(home.clone());
+        let primary = home.join("IdeaProjects").join("app");
+        let shared = home.join("IdeaProjects").join("shared-lib");
+        let docs = home.join("docs");
+        fs::create_dir_all(&primary).unwrap();
+        fs::create_dir_all(&shared).unwrap();
+        fs::create_dir_all(&docs).unwrap();
+
+        assert!(store.get_project_extra_mounts(&primary).is_empty());
+
+        // Primary workspace and duplicates are automatically stripped
+        store
+            .set_project_extra_mounts(
+                &primary,
+                &[
+                    ExtraMount {
+                        host_path: primary.clone(),
+                        read_only: false,
+                    },
+                    ExtraMount {
+                        host_path: shared.clone(),
+                        read_only: false,
+                    },
+                    ExtraMount {
+                        host_path: shared.clone(),
+                        read_only: true,
+                    },
+                    ExtraMount {
+                        host_path: docs.clone(),
+                        read_only: true,
+                    },
+                ],
+            )
+            .unwrap();
+
+        let loaded = store.get_project_extra_mounts(&primary);
+        assert_eq!(
+            loaded,
+            vec![
+                ExtraMount {
+                    host_path: resolve_path(&shared),
+                    read_only: false,
+                },
+                ExtraMount {
+                    host_path: resolve_path(&docs),
+                    read_only: true,
+                },
+            ]
+        );
+
+        // Workspace key also feeds known_workspace_map
+        let map = store.known_workspace_map();
+        assert_eq!(
+            map.get("IdeaProjects-app").map(PathBuf::as_path),
+            Some(primary.as_path())
+        );
+
+        // Clearing removes the workspace entry cleanly
+        store.set_project_extra_mounts(&primary, &[]).unwrap();
+        assert!(store.get_project_extra_mounts(&primary).is_empty());
+        assert!(!store
+            .all_project_extra_mounts()
+            .contains_key(&path_to_key(&primary)));
+
+        // Legacy SuspendedSession JSON without extra_mounts field deserializes cleanly
+        let legacy_json = r#"{
+            "container_id": "abc123",
+            "container_name": "ai-claude-app",
+            "tool_id": "claude",
+            "profile": "default",
+            "workspace": "/tmp/app",
+            "workspace_name": "app",
+            "container_workspace_name": "app",
+            "session_id": "s1",
+            "session_name": null,
+            "ssh_agent_enabled": false,
+            "was_attached_in_terminal": true,
+            "was_active_terminal": true
+        }"#;
+        let decoded: SuspendedSession = serde_json::from_str(legacy_json).unwrap();
+        assert!(decoded.extra_mounts.is_empty());
     }
 }

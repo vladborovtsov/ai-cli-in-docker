@@ -398,6 +398,7 @@ mod tests {
                 workspace_name: Some("repo".to_string()),
                 session_id: Some(id.to_string()),
                 ssh_enabled: None,
+                extra_mounts: Vec::new(),
             })
         } else {
             None
@@ -548,6 +549,7 @@ mod tests {
                 last_used: 300,
                 last_tool: Some("claude".to_string()),
                 ssh_agent_enabled: false,
+                extra_mounts: Vec::new(),
             },
             RecentProject {
                 path: home.join("IdeaProjects").join("app-b"),
@@ -555,6 +557,7 @@ mod tests {
                 last_used: 100,
                 last_tool: None,
                 ssh_agent_enabled: true,
+                extra_mounts: Vec::new(),
             },
             RecentProject {
                 path: home.join("Lab").join("exp-1"),
@@ -562,6 +565,7 @@ mod tests {
                 last_used: 200,
                 last_tool: None,
                 ssh_agent_enabled: false,
+                extra_mounts: Vec::new(),
             },
         ];
 

@@ -11,13 +11,14 @@ pub mod views;
 pub mod worker;
 
 use crate::config::{
-    next_notify_cooldown, next_recent_limit, prev_notify_cooldown, prev_recent_limit, resolve_path,
-    AppOptions, ProfileStore, QuitBehavior, RecentProject, SessionStartMode, SuspendedSession,
-    SuspendedSnapshot, TerminalRefreshMode,
+    next_notify_cooldown, next_recent_limit, normalize_extra_mounts, prev_notify_cooldown,
+    prev_recent_limit, resolve_path, AppOptions, ExtraMount, ProfileStore, QuitBehavior,
+    RecentProject, SessionStartMode, SuspendedSession, SuspendedSnapshot, TerminalRefreshMode,
 };
 use crate::docker::{
-    is_valid_repo_dir, launch_tool_detached, list_running_containers, resolve_repo_dir,
-    ImageStatus, ImageStatuses, LaunchOptions, RunningContainer, Tool, BUILDABLE_TOOLS,
+    is_valid_repo_dir, launch_tool_detached, list_running_containers, resolve_extra_mounts,
+    resolve_repo_dir, ContainerExtraMount, ImageStatus, ImageStatuses, LaunchOptions,
+    RunningContainer, Tool, BUILDABLE_TOOLS,
 };
 use crate::hooks::{
     agy_hooks_installed, codex_hooks_installed, hooks_installed, install_agy_hooks,
@@ -47,16 +48,16 @@ pub use help::HelpModal;
 use keybindings::{
     is_ctrl_c_key, is_mouse_toggle_key, is_terminal_switcher_key, is_terminal_toggle_key,
     resolve_binding, BuildPickerAction, DirPickerAction, DirPromptAction, GlobalAction,
-    HelpModalAction, LaunchKeyAction, OptionsModalAction, SessionsKeyAction, TerminalKeyAction,
-    TerminalSwitcherAction, WorkspacesKeyAction, BUILD_PICKER_BINDINGS, DIR_PICKER_BINDINGS,
-    DIR_PROMPT_BINDINGS, GLOBAL_BINDINGS, HELP_MODAL_BINDINGS, LAUNCH_BINDINGS,
-    OPTIONS_MODAL_BINDINGS, SESSIONS_BINDINGS, TERMINAL_BINDINGS, TERMINAL_SWITCHER_BINDINGS,
-    WORKSPACES_BINDINGS,
+    HelpModalAction, LaunchKeyAction, MountsModalAction, OptionsModalAction, SessionsKeyAction,
+    TerminalKeyAction, TerminalSwitcherAction, WorkspacesKeyAction, BUILD_PICKER_BINDINGS,
+    DIR_PICKER_BINDINGS, DIR_PROMPT_BINDINGS, GLOBAL_BINDINGS, HELP_MODAL_BINDINGS,
+    LAUNCH_BINDINGS, MOUNTS_MODAL_BINDINGS, OPTIONS_MODAL_BINDINGS, SESSIONS_BINDINGS,
+    TERMINAL_BINDINGS, TERMINAL_SWITCHER_BINDINGS, WORKSPACES_BINDINGS,
 };
 use lifecycle::{
-    collect_suspended_sessions, container_id_matches, start_restore_job, start_ssh_restart_job,
-    start_suspend_job, suspend_targets_from_containers, RestartSshEvent, RestoreEvent,
-    SuspendEvent, SuspendTarget,
+    collect_suspended_sessions, container_id_matches, start_mounts_restart_job, start_restore_job,
+    start_ssh_restart_job, start_suspend_job, suspend_targets_from_containers, RestartSshEvent,
+    RestoreEvent, SuspendEvent, SuspendTarget,
 };
 use notifications::{
     build_pending_terminal_notify, build_test_payload, NotificationDispatcher, NotificationPayload,
@@ -161,6 +162,7 @@ pub struct ProjectScope {
 pub enum LaunchAction {
     Launch(Tool),
     SelectWorkspace,
+    ManageMounts,
     SelectProfile,
     BuildImages,
     OpenSessions,
@@ -175,6 +177,7 @@ pub struct LaunchItem {
 #[derive(Debug, Clone)]
 pub enum DirPromptPurpose {
     SelectWorkspace,
+    AddExtraMount,
     SelectRepoDir {
         no_cache: bool,
         selected: usize,
@@ -187,6 +190,83 @@ pub enum DirPromptPurpose {
         profile: String,
         container_workspace_name: Option<String>,
     },
+}
+
+#[derive(Debug, Clone)]
+pub enum MountsModalTarget {
+    /// Editing persisted workspace mounts (saves immediately without restarting containers).
+    Workspace,
+    /// Editing mounts for a live running container (stages changes and restarts container on Apply).
+    LiveContainer {
+        terminal_idx: Option<usize>,
+        entry: Box<SuspendedSession>,
+        original_mounts: Vec<ExtraMount>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct MountsModal {
+    pub primary_workspace: PathBuf,
+    pub primary_workspace_name: String,
+    pub target: MountsModalTarget,
+    pub mounts: Vec<ExtraMount>,
+    /// Row 0 = Primary (locked), 1..=mounts.len() = extra mounts,
+    /// mounts.len()+1 = "+ Add extra directory...",
+    /// mounts.len()+2 (LiveContainer with changes) = "Apply & Restart Container"
+    pub selected: usize,
+    pub notice: Option<String>,
+    pub error: Option<String>,
+}
+
+impl MountsModal {
+    pub fn is_live(&self) -> bool {
+        matches!(self.target, MountsModalTarget::LiveContainer { .. })
+    }
+
+    pub fn original_mounts(&self) -> Option<&[ExtraMount]> {
+        match &self.target {
+            MountsModalTarget::LiveContainer {
+                original_mounts, ..
+            } => Some(original_mounts),
+            MountsModalTarget::Workspace => None,
+        }
+    }
+
+    pub fn has_changes(&self) -> bool {
+        match &self.target {
+            MountsModalTarget::LiveContainer {
+                original_mounts, ..
+            } => {
+                let orig = normalize_extra_mounts(&self.primary_workspace, original_mounts);
+                let curr = normalize_extra_mounts(&self.primary_workspace, &self.mounts);
+                orig != curr
+            }
+            MountsModalTarget::Workspace => false,
+        }
+    }
+
+    pub fn add_row_index(&self) -> usize {
+        1 + self.mounts.len()
+    }
+
+    pub fn apply_row_index(&self) -> Option<usize> {
+        if self.is_live() && self.has_changes() {
+            Some(2 + self.mounts.len())
+        } else {
+            None
+        }
+    }
+
+    pub fn total_rows(&self) -> usize {
+        2 + self.mounts.len() + usize::from(self.is_live() && self.has_changes())
+    }
+
+    pub fn clamp_selection(&mut self) {
+        let max_idx = self.total_rows().saturating_sub(1);
+        if self.selected > max_idx {
+            self.selected = max_idx;
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -361,6 +441,21 @@ pub enum LifecycleModal {
         finished: bool,
         receiver: Option<Receiver<RestartSshEvent>>,
     },
+    RestartMountsConfirm {
+        terminal_idx: Option<usize>,
+        entry: SuspendedSession,
+        original_mounts: Vec<ExtraMount>,
+        next_mounts: Vec<ExtraMount>,
+    },
+    RestartingMounts {
+        terminal_idx: Option<usize>,
+        label: String,
+        next_mounts: Vec<ExtraMount>,
+        step: String,
+        error: Option<String>,
+        finished: bool,
+        receiver: Option<Receiver<RestartSshEvent>>,
+    },
 }
 
 impl LifecycleModal {
@@ -371,6 +466,8 @@ impl LifecycleModal {
             Self::Restoring { finished, .. } => !finished,
             Self::RestartSshConfirm { .. } => false,
             Self::RestartingSsh { finished, .. } => !finished,
+            Self::RestartMountsConfirm { .. } => false,
+            Self::RestartingMounts { finished, .. } => !finished,
         }
     }
 }
@@ -425,6 +522,7 @@ pub struct App {
     pub recents: Vec<RecentProject>,
     pub profiles: Vec<String>,
     pub ssh_enabled: bool,
+    pub active_extra_mounts: Vec<ExtraMount>,
     pub active_profile_hooks_installed: bool,
     pub profile_hooks_status: HashMap<String, bool>,
     pub last_tool: Option<Tool>,
@@ -440,6 +538,7 @@ pub struct App {
     pub status_message: Option<String>,
     pub creating_profile_input: Option<String>,
     pub dir_prompt_modal: Option<DirPromptModal>,
+    pub mounts_modal: Option<MountsModal>,
     pub profile_picker_modal: Option<ProfilePickerModal>,
     pub build_modal: Option<BuildModal>,
     pub active_build: Option<ActiveBuild>,
@@ -494,6 +593,7 @@ impl App {
             recents: Vec::new(),
             profiles: Vec::new(),
             ssh_enabled: false,
+            active_extra_mounts: Vec::new(),
             active_profile_hooks_installed: false,
             profile_hooks_status: HashMap::new(),
             last_tool: None,
@@ -507,6 +607,7 @@ impl App {
             status_message: None,
             creating_profile_input: None,
             dir_prompt_modal: None,
+            mounts_modal: None,
             profile_picker_modal: None,
             build_modal: None,
             active_build: None,
@@ -534,6 +635,7 @@ impl App {
         self.profiles = self.store.list_profiles();
         self.recents = self.store.list_recents(&self.active_profile);
         self.ssh_enabled = self.store.should_mount_ssh_agent(&self.active_workspace);
+        self.active_extra_mounts = self.store.get_project_extra_mounts(&self.active_workspace);
         self.last_tool = self
             .store
             .get_project_last_tool(&self.active_workspace)
@@ -558,6 +660,7 @@ impl App {
         self.active_build.as_ref().is_some_and(|b| b.visible)
             || self.build_modal.is_some()
             || self.dir_prompt_modal.is_some()
+            || self.mounts_modal.is_some()
             || self.profile_picker_modal.is_some()
             || self.creating_profile_input.is_some()
             || self.terminal_switcher_modal.is_some()
@@ -968,6 +1071,17 @@ impl App {
             action: LaunchAction::SelectWorkspace,
         });
         items.push(LaunchItem {
+            label: if self.active_extra_mounts.is_empty() {
+                "Manage Extra Mounted Directories...  [m]".into()
+            } else {
+                format!(
+                    "Manage Extra Mounted Directories (+{})...  [m]",
+                    self.active_extra_mounts.len()
+                )
+            },
+            action: LaunchAction::ManageMounts,
+        });
+        items.push(LaunchItem {
             label: "Choose / Create Profile...  [p]".into(),
             action: LaunchAction::SelectProfile,
         });
@@ -1207,9 +1321,14 @@ impl App {
             return self.handle_build_modal_key(key);
         }
 
-        // Handle inline Directory Prompt modal (Open/Create Folder, Repo Dir, or Resume in Dir) if active
+        // Handle inline Directory Prompt modal (Open/Create Folder, Extra Mount, Repo Dir, or Resume in Dir) if active
         if self.dir_prompt_modal.is_some() {
             return self.handle_dir_prompt_key(key);
+        }
+
+        // Handle Mounted Directories modal ('m') if active
+        if self.mounts_modal.is_some() {
+            return self.handle_mounts_modal_key(key);
         }
 
         // Handle inline Profile Picker modal if active
@@ -1629,6 +1748,54 @@ impl App {
         self.ssh_enabled
     }
 
+    pub fn terminal_extra_mounts(&self, term: &EmbeddedTerminal) -> Vec<ContainerExtraMount> {
+        if let Some(ctr) = self.container_for_terminal(term) {
+            return ctr.extra_mounts.clone();
+        }
+        if let Some(sess) = self.session_for_terminal(term) {
+            if let Some(ws) = sess.host_workspace.as_deref() {
+                let ws_name = sess
+                    .container_workspace_mount_name()
+                    .unwrap_or_else(|| self.store.unique_workspace_name(ws));
+                let saved = self.store.get_project_extra_mounts(ws);
+                return resolve_extra_mounts(&self.store, ws, &ws_name, &saved);
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn manager_extra_mounts_count(&self) -> usize {
+        if self.tab == Tab::Sessions {
+            if let Some(sess) = self.selected_session() {
+                if let Some(ctr) = &sess.live_container {
+                    return ctr.extra_mounts.len();
+                }
+                if let Some(ws) = &sess.host_workspace {
+                    return self.store.get_project_extra_mounts(ws).len();
+                }
+            }
+        } else if self.tab == Tab::Workspaces && self.workspace_pane == WorkspacePane::Recents {
+            let rows = self.recent_rows();
+            if let Some(RecentRow::Project(proj)) = rows.get(self.recents_selected) {
+                return proj.extra_mounts.len();
+            }
+        }
+        self.active_extra_mounts.len()
+    }
+
+    pub fn running_containers_for_workspace(&self, workspace: &std::path::Path) -> usize {
+        let resolved_ws = resolve_path(workspace);
+        self.running_containers
+            .iter()
+            .filter(|c| {
+                c.workspace
+                    .as_deref()
+                    .filter(|w| !w.is_empty())
+                    .is_some_and(|w| resolve_path(std::path::Path::new(w)) == resolved_ws)
+            })
+            .count()
+    }
+
     pub fn toggle_mouse_capture(&mut self) {
         self.mouse_capture_enabled = !self.mouse_capture_enabled;
         self.status_message = Some(if self.mouse_capture_enabled {
@@ -1695,10 +1862,11 @@ impl App {
             return;
         }
         if self.tab == Tab::Terminal && !self.has_modal_open() {
-            let Some((term_id, cid, exited, host_ws, container_ws_name)) =
+            let Some((term_id, cid, exited, host_ws, container_ws_name, extra_mounts)) =
                 self.terminals.get(self.active_terminal_idx).map(|t| {
                     let (hws, cws) = self.terminal_workspace_target(t);
-                    (t.id, t.container_id.clone(), t.is_exited(), hws, cws)
+                    let extra = self.terminal_extra_mounts(t);
+                    (t.id, t.container_id.clone(), t.is_exited(), hws, cws, extra)
                 })
             else {
                 return;
@@ -1711,6 +1879,7 @@ impl App {
                     &files,
                     host_ws.as_deref(),
                     container_ws_name.as_deref(),
+                    &extra_mounts,
                 ) {
                     if let Some(term) = self.terminals.get_mut(self.active_terminal_idx) {
                         term.send_paste(&rewritten);
@@ -1723,7 +1892,14 @@ impl App {
                         Some("Another file/image stage is already in progress.".into());
                     return;
                 }
-                let rx = start_stage_files_job(term_id, cid, host_ws, container_ws_name, files);
+                let rx = start_stage_files_job(
+                    term_id,
+                    cid,
+                    host_ws,
+                    container_ws_name,
+                    extra_mounts,
+                    files,
+                );
                 self.active_paste_bridge = Some(ActivePasteBridge {
                     label: "FILE".into(),
                     receiver: rx,
@@ -1926,6 +2102,14 @@ impl App {
                     .unwrap_or(0);
                 self.open_restart_ssh_confirm_for_terminal(selected_idx);
             }
+            TerminalSwitcherAction::ManageMounts => {
+                let selected_idx = self
+                    .terminal_switcher_modal
+                    .as_ref()
+                    .map(|m| m.selected.min(len - 1))
+                    .unwrap_or(0);
+                self.open_mounts_modal_for_terminal(selected_idx);
+            }
             TerminalSwitcherAction::OpenHelp => {
                 self.terminal_switcher_modal = None;
                 self.open_help_modal(Tab::Terminal);
@@ -2001,6 +2185,351 @@ impl App {
             entry,
             target_enable,
         });
+    }
+
+    pub fn open_mounts_modal_for_workspace(&mut self, workspace: PathBuf) {
+        let resolved = resolve_path(&workspace);
+        let primary_workspace_name = self.store.unique_workspace_name(&resolved);
+        let mounts = self.store.get_project_extra_mounts(&resolved);
+        let running_count = self.running_containers_for_workspace(&resolved);
+        let notice = if running_count > 0 {
+            Some(format!(
+                "Note: {running_count} running container(s) for this workspace — use F8/Ctrl+Q -> m (or Tab 2 -> m) to restart with new mounts."
+            ))
+        } else {
+            None
+        };
+        self.mounts_modal = Some(MountsModal {
+            primary_workspace: resolved,
+            primary_workspace_name,
+            target: MountsModalTarget::Workspace,
+            mounts,
+            selected: 1,
+            notice,
+            error: None,
+        });
+    }
+
+    pub fn open_mounts_modal_for_container(
+        &mut self,
+        ctr: RunningContainer,
+        terminal_idx: Option<usize>,
+    ) {
+        let entries = collect_suspended_sessions(
+            &self.store,
+            &[ctr],
+            &self.all_sessions,
+            &self.terminals,
+            self.active_terminal_idx,
+        );
+        let Some(entry) = entries.into_iter().next() else {
+            self.status_message =
+                Some("Cannot resolve workspace or tool info for this container.".into());
+            return;
+        };
+        let primary_workspace = resolve_path(&entry.workspace);
+        let primary_workspace_name = entry
+            .container_workspace_name
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| entry.workspace_name.clone());
+        let original_mounts = normalize_extra_mounts(&primary_workspace, &entry.extra_mounts);
+        let mounts = original_mounts.clone();
+        self.mounts_modal = Some(MountsModal {
+            primary_workspace,
+            primary_workspace_name,
+            target: MountsModalTarget::LiveContainer {
+                terminal_idx,
+                entry: Box::new(entry),
+                original_mounts,
+            },
+            mounts,
+            selected: 1,
+            notice: None,
+            error: None,
+        });
+    }
+
+    fn open_mounts_modal_for_terminal(&mut self, terminal_idx: usize) {
+        let Some(term) = self.terminals.get(terminal_idx) else {
+            return;
+        };
+        let Some(ctr) = self.container_for_terminal(term).cloned() else {
+            self.terminal_switcher_modal = None;
+            self.status_message =
+                Some("Container is not running — cannot restart to modify mounts.".into());
+            return;
+        };
+        self.terminal_switcher_modal = None;
+        self.open_mounts_modal_for_container(ctr, Some(terminal_idx));
+    }
+
+    fn open_add_extra_mount_prompt(&mut self) {
+        let (primary_ws, existing_paths): (PathBuf, Vec<PathBuf>) = match &self.mounts_modal {
+            Some(modal) => (
+                resolve_path(&modal.primary_workspace),
+                modal
+                    .mounts
+                    .iter()
+                    .map(|m| resolve_path(&m.host_path))
+                    .collect(),
+            ),
+            None => (resolve_path(&self.active_workspace), Vec::new()),
+        };
+
+        let mut suggestions: Vec<PathBuf> = self
+            .collect_dir_suggestions()
+            .into_iter()
+            .filter(|p| {
+                let rp = resolve_path(p);
+                rp != primary_ws && !existing_paths.contains(&rp)
+            })
+            .collect();
+        // Also suggest sibling directories of primary workspace if suggestions are short
+        if suggestions.len() < 8 {
+            if let Some(parent) = primary_ws.parent() {
+                if let Ok(entries) = std::fs::read_dir(parent) {
+                    let mut siblings: Vec<PathBuf> = entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.is_dir())
+                        .filter(|p| {
+                            p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| !n.starts_with('.'))
+                        })
+                        .map(|p| resolve_path(&p))
+                        .filter(|rp| {
+                            *rp != primary_ws
+                                && !existing_paths.contains(rp)
+                                && !suggestions.contains(rp)
+                        })
+                        .collect();
+                    siblings.sort();
+                    suggestions.extend(siblings.into_iter().take(8 - suggestions.len()));
+                }
+            }
+        }
+
+        let default_start = primary_ws
+            .parent()
+            .map(|p| self.store.format_display_path(p))
+            .map(|mut s| {
+                if !s.ends_with('/') {
+                    s.push('/');
+                }
+                s
+            })
+            .unwrap_or_default();
+        let (initial_input, suggestion_idx) = if let Some(first) = suggestions.first() {
+            (self.store.format_display_path(first), Some(0))
+        } else {
+            (default_start, None)
+        };
+
+        self.dir_prompt_modal = Some(DirPromptModal {
+            purpose: DirPromptPurpose::AddExtraMount,
+            reason: "Pick or enter an extra host directory to bind-mount alongside the workspace:"
+                .into(),
+            input: initial_input,
+            suggestions,
+            suggestion_idx,
+            confirm_create_path: None,
+            hint: None,
+            error: None,
+            dir_picker: None,
+        });
+    }
+
+    fn persist_workspace_mounts_from_modal(
+        &mut self,
+        primary_workspace: &std::path::Path,
+        mounts: &[ExtraMount],
+    ) -> Result<(), String> {
+        self.store
+            .set_project_extra_mounts(primary_workspace, mounts)
+            .map_err(|e| format!("Failed to save extra mounts: {e}"))?;
+        if resolve_path(primary_workspace) == resolve_path(&self.active_workspace) {
+            self.active_extra_mounts = self.store.get_project_extra_mounts(&self.active_workspace);
+        }
+        self.recents = self.store.list_recents(&self.active_profile);
+        Ok(())
+    }
+
+    fn trigger_mounts_apply_from_modal(&mut self, modal: MountsModal) {
+        match modal.target {
+            MountsModalTarget::Workspace => {
+                if let Err(err) = self
+                    .persist_workspace_mounts_from_modal(&modal.primary_workspace, &modal.mounts)
+                {
+                    self.status_message = Some(err);
+                } else {
+                    self.status_message = Some(format!(
+                        "Saved {} extra mount(s) for {}.",
+                        modal.mounts.len(),
+                        self.store.format_display_path(&modal.primary_workspace)
+                    ));
+                }
+            }
+            MountsModalTarget::LiveContainer {
+                terminal_idx,
+                entry,
+                original_mounts,
+            } => {
+                let next_mounts = normalize_extra_mounts(&modal.primary_workspace, &modal.mounts);
+                let orig = normalize_extra_mounts(&modal.primary_workspace, &original_mounts);
+                if next_mounts == orig {
+                    self.status_message = Some("No mount changes to apply.".into());
+                    return;
+                }
+                self.lifecycle_modal = Some(LifecycleModal::RestartMountsConfirm {
+                    terminal_idx,
+                    entry: *entry,
+                    original_mounts: orig,
+                    next_mounts,
+                });
+            }
+        }
+    }
+
+    fn handle_mounts_modal_key(&mut self, key: KeyEvent) -> Option<UiEffect> {
+        let mut modal = self.mounts_modal.take()?;
+        let Some(action) = resolve_binding(MOUNTS_MODAL_BINDINGS, key) else {
+            self.mounts_modal = Some(modal);
+            return None;
+        };
+
+        let total = modal.total_rows();
+        match action {
+            MountsModalAction::Close => {
+                if modal.is_live() && modal.has_changes() {
+                    self.status_message = Some("Cancelled mount changes.".into());
+                }
+                return None;
+            }
+            MountsModalAction::MoveUp => {
+                modal.error = None;
+                if total > 0 {
+                    modal.selected = if modal.selected == 0 {
+                        total - 1
+                    } else {
+                        modal.selected - 1
+                    };
+                }
+            }
+            MountsModalAction::MoveDown => {
+                modal.error = None;
+                if total > 0 {
+                    modal.selected = (modal.selected + 1) % total;
+                }
+            }
+            MountsModalAction::AddMount => {
+                modal.error = None;
+                self.mounts_modal = Some(modal);
+                self.open_add_extra_mount_prompt();
+                return None;
+            }
+            MountsModalAction::RemoveMount => {
+                modal.error = None;
+                if modal.selected == 0 {
+                    modal.error = Some(
+                        "Primary workspace cannot be unmounted (required to resume conversations)."
+                            .into(),
+                    );
+                } else if modal.selected >= 1 && modal.selected <= modal.mounts.len() {
+                    let removed = modal.mounts.remove(modal.selected - 1);
+                    modal.clamp_selection();
+                    if !modal.is_live() {
+                        if let Err(err) = self.persist_workspace_mounts_from_modal(
+                            &modal.primary_workspace,
+                            &modal.mounts,
+                        ) {
+                            modal.error = Some(err);
+                        } else {
+                            self.status_message = Some(format!(
+                                "Removed extra mount: {}",
+                                self.store.format_display_path(&removed.host_path)
+                            ));
+                        }
+                    }
+                }
+            }
+            MountsModalAction::ToggleReadOnly => {
+                modal.error = None;
+                if modal.selected == 0 {
+                    modal.error = Some("Primary workspace is always read-write and locked.".into());
+                } else if modal.selected >= 1 && modal.selected <= modal.mounts.len() {
+                    let idx = modal.selected - 1;
+                    modal.mounts[idx].read_only = !modal.mounts[idx].read_only;
+                    let ro = modal.mounts[idx].read_only;
+                    let disp = self.store.format_display_path(&modal.mounts[idx].host_path);
+                    modal.clamp_selection();
+                    if !modal.is_live() {
+                        if let Err(err) = self.persist_workspace_mounts_from_modal(
+                            &modal.primary_workspace,
+                            &modal.mounts,
+                        ) {
+                            modal.error = Some(err);
+                        } else {
+                            self.status_message = Some(format!(
+                                "Mount {disp} set to {}.",
+                                if ro {
+                                    "read-only (ro)"
+                                } else {
+                                    "read-write (rw)"
+                                }
+                            ));
+                        }
+                    }
+                }
+            }
+            MountsModalAction::Apply => {
+                modal.error = None;
+                if modal.is_live() {
+                    if modal.has_changes() {
+                        self.trigger_mounts_apply_from_modal(modal);
+                        return None;
+                    }
+                    modal.error = Some(
+                        "No changes yet — press 'a' to add, 'd' to remove, or 'r' to toggle ro/rw."
+                            .into(),
+                    );
+                } else {
+                    self.trigger_mounts_apply_from_modal(modal);
+                    return None;
+                }
+            }
+            MountsModalAction::Activate => {
+                modal.error = None;
+                if modal.selected == 0 {
+                    modal.error = Some(
+                        "Primary workspace is locked — cannot be unmounted or changed.".into(),
+                    );
+                } else if modal.selected == modal.add_row_index() {
+                    self.mounts_modal = Some(modal);
+                    self.open_add_extra_mount_prompt();
+                    return None;
+                } else if modal.apply_row_index() == Some(modal.selected) {
+                    self.trigger_mounts_apply_from_modal(modal);
+                    return None;
+                } else if modal.selected >= 1 && modal.selected <= modal.mounts.len() {
+                    let idx = modal.selected - 1;
+                    modal.mounts[idx].read_only = !modal.mounts[idx].read_only;
+                    modal.clamp_selection();
+                    if !modal.is_live() {
+                        if let Err(err) = self.persist_workspace_mounts_from_modal(
+                            &modal.primary_workspace,
+                            &modal.mounts,
+                        ) {
+                            modal.error = Some(err);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.mounts_modal = Some(modal);
+        None
     }
 
     fn attach_effect_for_session(&self, sess: &AiSession) -> Option<UiEffect> {
@@ -2127,6 +2656,10 @@ impl App {
             LaunchKeyAction::SelectWorkspace => {
                 self.open_select_workspace_modal();
             }
+            LaunchKeyAction::ManageMounts => {
+                let ws = self.active_workspace.clone();
+                self.open_mounts_modal_for_workspace(ws);
+            }
             LaunchKeyAction::SelectProfile => {
                 self.open_profile_picker_modal();
             }
@@ -2164,10 +2697,15 @@ impl App {
                                 start_mode: self.options.launch_session_mode,
                                 ssh_agent_enabled: self.ssh_enabled,
                                 container_workspace_name: None,
+                                extra_mounts: self.active_extra_mounts.clone(),
                             }));
                         }
                         LaunchAction::SelectWorkspace => {
                             self.open_select_workspace_modal();
+                        }
+                        LaunchAction::ManageMounts => {
+                            let ws = self.active_workspace.clone();
+                            self.open_mounts_modal_for_workspace(ws);
                         }
                         LaunchAction::SelectProfile => {
                             self.open_profile_picker_modal();
@@ -2436,6 +2974,27 @@ impl App {
                     }
                 }
             }
+            SessionsKeyAction::ManageMounts => {
+                if let Some(sess) = self.selected_session().cloned() {
+                    if let Some(ctr) = sess.live_container {
+                        let term_idx = self.terminals.iter().position(|t| {
+                            !t.is_exited() && container_id_matches(&t.container_id, &ctr.id)
+                        });
+                        self.open_mounts_modal_for_container(ctr, term_idx);
+                    } else if let Some(ws) = sess.host_workspace {
+                        self.open_mounts_modal_for_workspace(ws);
+                    } else {
+                        self.status_message = Some(
+                            "Selected session has no resolved host workspace directory.".into(),
+                        );
+                    }
+                } else {
+                    self.status_message = Some(
+                        "Highlight a session row, then press 'm' to manage mounted directories."
+                            .into(),
+                    );
+                }
+            }
             SessionsKeyAction::ResumeInDir => {
                 let selected = self.selected_session().cloned();
                 if let Some(sess) = selected {
@@ -2519,6 +3078,7 @@ impl App {
                     };
 
                     let ssh_enabled = self.store.should_mount_ssh_agent(&ws);
+                    let extra_mounts = self.store.get_project_extra_mounts(&ws);
                     let container_workspace_name = sess.container_workspace_mount_name();
                     let resume_id = if sess.state_source == StateSource::Container {
                         None
@@ -2533,6 +3093,7 @@ impl App {
                         start_mode: SessionStartMode::New,
                         ssh_agent_enabled: ssh_enabled,
                         container_workspace_name,
+                        extra_mounts,
                     }));
                 }
             }
@@ -3077,7 +3638,9 @@ impl App {
                     self.lifecycle_modal = Some(modal);
                 }
             }
-            LifecycleModal::RestorePrompt { .. } | LifecycleModal::RestartSshConfirm { .. } => {
+            LifecycleModal::RestorePrompt { .. }
+            | LifecycleModal::RestartSshConfirm { .. }
+            | LifecycleModal::RestartMountsConfirm { .. } => {
                 self.lifecycle_modal = Some(modal);
             }
             LifecycleModal::RestartingSsh {
@@ -3142,6 +3705,17 @@ impl App {
                                 self.terminals.push(new_term);
                                 *terminal_idx = self.terminals.len().saturating_sub(1);
                             }
+                            let ws_name = entry
+                                .container_workspace_name
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&entry.workspace_name);
+                            let resolved_extra = resolve_extra_mounts(
+                                &self.store,
+                                &entry.workspace,
+                                ws_name,
+                                &entry.extra_mounts,
+                            );
                             self.running_containers
                                 .retain(|c| !container_id_matches(&c.id, &entry.container_id));
                             self.running_containers.push(RunningContainer {
@@ -3157,12 +3731,14 @@ impl App {
                                 workspace_name: Some(entry.workspace_name.clone()),
                                 session_id: entry.session_id.clone(),
                                 ssh_enabled: Some(*target_enable),
+                                extra_mounts: resolved_extra.clone(),
                             });
                             for sess in &mut self.all_sessions {
                                 if let Some(lc) = &mut sess.live_container {
                                     if container_id_matches(&lc.id, &entry.container_id) {
                                         lc.id = new_cid.clone();
                                         lc.ssh_enabled = Some(*target_enable);
+                                        lc.extra_mounts = resolved_extra.clone();
                                     }
                                 }
                             }
@@ -3182,6 +3758,154 @@ impl App {
                                 "Container restarted ({new_cid}), but attach failed: {err}"
                             ));
                         }
+                    }
+                }
+                if !auto_close {
+                    self.lifecycle_modal = Some(modal);
+                }
+            }
+            LifecycleModal::RestartingMounts {
+                terminal_idx,
+                label,
+                next_mounts,
+                step,
+                error,
+                finished,
+                receiver,
+            } => {
+                let mut auto_close = false;
+                let mut attach_result: Option<(SuspendedSession, String)> = None;
+                if let Some(rx) = receiver.as_ref() {
+                    while let Ok(ev) = rx.try_recv() {
+                        match ev {
+                            RestartSshEvent::Step(msg) => {
+                                *step = msg;
+                            }
+                            RestartSshEvent::Done { entry, result } => {
+                                *finished = true;
+                                refresh_needed = true;
+                                match result {
+                                    Ok(new_cid) => {
+                                        attach_result = Some((*entry, new_cid));
+                                    }
+                                    Err(err) => {
+                                        *error = Some(err);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if *finished {
+                    *receiver = None;
+                }
+                if let Some((entry, new_cid)) = attach_result {
+                    let ws_name = entry
+                        .container_workspace_name
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&entry.workspace_name);
+                    let existing_mounts: Vec<ExtraMount> = next_mounts
+                        .iter()
+                        .filter(|m| resolve_path(&m.host_path).is_dir())
+                        .cloned()
+                        .collect();
+                    let resolved_extra = resolve_extra_mounts(
+                        &self.store,
+                        &entry.workspace,
+                        ws_name,
+                        &existing_mounts,
+                    );
+                    let mount_count = resolved_extra.len();
+                    let mount_summary = match mount_count {
+                        0 => "primary workspace only".to_string(),
+                        1 => "1 extra mount".to_string(),
+                        n => format!("{n} extra mounts"),
+                    };
+
+                    let update_tracking =
+                        |running_containers: &mut Vec<RunningContainer>,
+                         all_sessions: &mut [AiSession]| {
+                            running_containers
+                                .retain(|c| !container_id_matches(&c.id, &entry.container_id));
+                            running_containers.push(RunningContainer {
+                                id: new_cid.clone(),
+                                name: entry.container_name.clone(),
+                                image: Tool::from_id(&entry.tool_id)
+                                    .map(|t| t.image_name().to_string())
+                                    .unwrap_or_default(),
+                                status: "Up 1 second".to_string(),
+                                tool: Some(entry.tool_id.clone()),
+                                profile: Some(entry.profile.clone()),
+                                workspace: Some(entry.workspace.display().to_string()),
+                                workspace_name: Some(entry.workspace_name.clone()),
+                                session_id: entry.session_id.clone(),
+                                ssh_enabled: Some(entry.ssh_agent_enabled),
+                                extra_mounts: resolved_extra.clone(),
+                            });
+                            for sess in all_sessions.iter_mut() {
+                                if let Some(lc) = &mut sess.live_container {
+                                    if container_id_matches(&lc.id, &entry.container_id) {
+                                        lc.id = new_cid.clone();
+                                        lc.extra_mounts = resolved_extra.clone();
+                                    }
+                                }
+                            }
+                        };
+
+                    if let Some(tidx) = *terminal_idx {
+                        let ws_disp = self.store.format_display_path(&entry.workspace);
+                        let existing_label = self
+                            .terminals
+                            .get(tidx)
+                            .map(|t| t.label.clone())
+                            .unwrap_or_else(|| label.clone());
+                        let (rows, cols) = self.terminal_viewport;
+                        let id = self.next_terminal_id;
+                        match crate::tui::terminal::EmbeddedTerminal::spawn_docker_attach(
+                            id,
+                            new_cid.clone(),
+                            existing_label.clone(),
+                            ws_disp,
+                            entry.profile.clone(),
+                            None,
+                            rows,
+                            cols,
+                        ) {
+                            Ok(new_term) => {
+                                self.next_terminal_id += 1;
+                                let final_idx = if tidx < self.terminals.len() {
+                                    self.terminals[tidx] = new_term;
+                                    tidx
+                                } else {
+                                    self.terminals.push(new_term);
+                                    self.terminals.len().saturating_sub(1)
+                                };
+                                update_tracking(
+                                    &mut self.running_containers,
+                                    &mut self.all_sessions,
+                                );
+                                self.active_terminal_idx =
+                                    final_idx.min(self.terminals.len().saturating_sub(1));
+                                if self.tab != Tab::Terminal {
+                                    self.switch_tab(Tab::Terminal);
+                                }
+                                self.status_message = Some(format!(
+                                    "Restarted '{existing_label}' with {mount_summary}."
+                                ));
+                                auto_close = true;
+                            }
+                            Err(err) => {
+                                *error = Some(format!(
+                                    "Container restarted ({new_cid}), but attach failed: {err}"
+                                ));
+                            }
+                        }
+                    } else {
+                        update_tracking(&mut self.running_containers, &mut self.all_sessions);
+                        self.status_message =
+                            Some(format!("Restarted '{label}' with {mount_summary}."));
+                        auto_close = true;
                     }
                 }
                 if !auto_close {
@@ -3756,6 +4480,68 @@ impl App {
                     self.lifecycle_modal = Some(modal);
                 }
             }
+            LifecycleModal::RestartMountsConfirm {
+                terminal_idx,
+                entry,
+                original_mounts,
+                next_mounts,
+            } => match key.code {
+                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    if let Err(err) =
+                        self.persist_workspace_mounts_from_modal(&entry.workspace, next_mounts)
+                    {
+                        self.status_message = Some(err);
+                        return None;
+                    }
+                    let mut next_entry = entry.clone();
+                    next_entry.extra_mounts = next_mounts.clone();
+                    let label = format!("{}:{}", next_entry.tool_id, next_entry.workspace_name);
+                    let (rows, cols) = self.terminal_viewport;
+                    let rx = start_mounts_restart_job(self.store.clone(), next_entry, rows, cols);
+                    self.lifecycle_modal = Some(LifecycleModal::RestartingMounts {
+                        terminal_idx: *terminal_idx,
+                        label,
+                        next_mounts: next_mounts.clone(),
+                        step: "Stopping container...".into(),
+                        error: None,
+                        finished: false,
+                        receiver: Some(rx),
+                    });
+                }
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('q') => {
+                    let primary_workspace = resolve_path(&entry.workspace);
+                    let primary_workspace_name = entry
+                        .container_workspace_name
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| entry.workspace_name.clone());
+                    let staged = next_mounts.clone();
+                    let sel = 1usize.min(staged.len() + 1);
+                    self.mounts_modal = Some(MountsModal {
+                        primary_workspace,
+                        primary_workspace_name,
+                        target: MountsModalTarget::LiveContainer {
+                            terminal_idx: *terminal_idx,
+                            entry: Box::new(entry.clone()),
+                            original_mounts: original_mounts.clone(),
+                        },
+                        mounts: staged,
+                        selected: sel,
+                        notice: None,
+                        error: None,
+                    });
+                }
+                _ => {
+                    self.lifecycle_modal = Some(modal);
+                }
+            },
+            LifecycleModal::RestartingMounts { finished, .. } => {
+                if !*finished
+                    || !matches!(key.code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q'))
+                {
+                    self.lifecycle_modal = Some(modal);
+                }
+            }
         }
         None
     }
@@ -3961,6 +4747,51 @@ impl App {
                 self.refresh_local_config();
                 None
             }
+            DirPromptPurpose::AddExtraMount => {
+                let resolved = resolve_path(&target);
+                if let Some(mut modal) = self.mounts_modal.take() {
+                    if resolved == resolve_path(&modal.primary_workspace) {
+                        modal.error = Some("Primary workspace is already mounted (locked).".into());
+                    } else if modal
+                        .mounts
+                        .iter()
+                        .any(|m| resolve_path(&m.host_path) == resolved)
+                    {
+                        modal.error = Some(format!(
+                            "Directory is already mounted: {}",
+                            self.store.format_display_path(&resolved)
+                        ));
+                    } else {
+                        modal.mounts.push(ExtraMount {
+                            host_path: resolved.clone(),
+                            read_only: false,
+                        });
+                        modal.selected = modal.mounts.len();
+                        modal.error = None;
+                        if !modal.is_live() {
+                            if let Err(err) = self.persist_workspace_mounts_from_modal(
+                                &modal.primary_workspace,
+                                &modal.mounts,
+                            ) {
+                                modal.error = Some(err);
+                            } else {
+                                let verb = if created {
+                                    "Created & added extra mount"
+                                } else {
+                                    "Added extra mount"
+                                };
+                                self.status_message = Some(format!(
+                                    "{verb}: {}",
+                                    self.store.format_display_path(&resolved)
+                                ));
+                            }
+                        }
+                    }
+                    modal.clamp_selection();
+                    self.mounts_modal = Some(modal);
+                }
+                None
+            }
             DirPromptPurpose::SelectRepoDir { no_cache, selected } => {
                 let resolved = resolve_path(&target);
                 let _ = self.store.set_saved_repo_dir(&resolved);
@@ -3985,6 +4816,7 @@ impl App {
             } => {
                 let resolved = resolve_path(&target);
                 let ssh_enabled = self.store.should_mount_ssh_agent(&resolved);
+                let extra_mounts = self.store.get_project_extra_mounts(&resolved);
                 Some(UiEffect::Launch(LaunchOptions {
                     tool,
                     workspace: resolved,
@@ -3993,6 +4825,7 @@ impl App {
                     start_mode: SessionStartMode::New,
                     ssh_agent_enabled: ssh_enabled,
                     container_workspace_name,
+                    extra_mounts,
                 }))
             }
         }
@@ -4004,6 +4837,9 @@ impl App {
         let selected_hint = match &modal.purpose {
             DirPromptPurpose::SelectWorkspace => {
                 "Directory selected — press Enter to open workspace."
+            }
+            DirPromptPurpose::AddExtraMount => {
+                "Directory selected — press Enter to add as extra mount."
             }
             DirPromptPurpose::SelectRepoDir { .. } => {
                 "Directory selected — press Enter to use as build repository."
@@ -4095,6 +4931,7 @@ impl App {
                         DirPromptPurpose::SelectWorkspace => {
                             self.status_message = Some("Canceled folder selection.".into());
                         }
+                        DirPromptPurpose::AddExtraMount => {}
                         DirPromptPurpose::SelectRepoDir { no_cache, selected } => {
                             self.open_build_modal(no_cache, selected);
                         }
@@ -4470,6 +5307,25 @@ impl App {
                     }
                 }
             },
+            WorkspacesKeyAction::ManageMounts => {
+                let target_ws = if self.workspace_pane == WorkspacePane::Recents {
+                    let rows = self.recent_rows();
+                    match rows.get(self.recents_selected) {
+                        Some(RecentRow::Project(p)) => Some(p.path.clone()),
+                        _ => None,
+                    }
+                } else {
+                    Some(self.active_workspace.clone())
+                };
+                if let Some(ws) = target_ws {
+                    self.open_mounts_modal_for_workspace(ws);
+                } else {
+                    self.status_message = Some(
+                        "Highlight a project row, then press 'm' to manage mounted directories."
+                            .into(),
+                    );
+                }
+            }
             WorkspacesKeyAction::NewProfile => {
                 self.creating_profile_input = Some(String::new());
             }
@@ -5563,6 +6419,7 @@ mod tests {
             workspace_name: Some("app".into()),
             session_id: Some("sess-live".into()),
             ssh_enabled: None,
+            extra_mounts: Vec::new(),
         });
 
         let mut offline = dummy_session(SessionTool::Claude, "sess-offline");
@@ -5724,6 +6581,7 @@ mod tests {
             workspace_name: Some("demo".into()),
             session_id: Some("s-perm".into()),
             ssh_enabled: None,
+            extra_mounts: Vec::new(),
         });
         app.all_sessions = vec![sess];
         let matched = app.session_for_terminal(&app.terminals[1]).unwrap();
@@ -5878,6 +6736,7 @@ mod tests {
             workspace_name: Some("demo".into()),
             session_id: Some("sess-q1".into()),
             ssh_enabled: None,
+            extra_mounts: Vec::new(),
         };
         let mut sess = dummy_session(SessionTool::Claude, "sess-q1");
         sess.host_workspace = Some(ws);
@@ -5985,6 +6844,7 @@ mod tests {
                     session_id: Some("sess-saved".into()),
                     session_name: Some("work-task".into()),
                     ssh_agent_enabled: false,
+                    extra_mounts: Vec::new(),
                     was_attached_in_terminal: true,
                     was_active_terminal: true,
                 }],
@@ -6081,6 +6941,7 @@ mod tests {
             workspace_name: Some("demo".into()),
             session_id: Some("sess-ssh-99".into()),
             ssh_enabled: Some(false),
+            extra_mounts: Vec::new(),
         };
         let mut sess = dummy_session(SessionTool::Claude, "sess-ssh-99");
         sess.host_workspace = Some(ws.clone());
@@ -6345,6 +7206,7 @@ mod tests {
             workspace_name: Some("my-proj".into()),
             session_id: None,
             ssh_enabled: Some(false),
+            extra_mounts: Vec::new(),
         });
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -6427,6 +7289,7 @@ mod tests {
             workspace_name: Some("app".into()),
             session_id: Some("sess-hook-1".into()),
             ssh_enabled: Some(false),
+            extra_mounts: Vec::new(),
         });
         sess.state = SessionState::Idle;
         app.all_sessions = vec![sess];
@@ -6476,6 +7339,7 @@ mod tests {
             workspace_name: Some("app".into()),
             session_id: Some("codex-hook-1".into()),
             ssh_enabled: Some(false),
+            extra_mounts: Vec::new(),
         });
         codex_sess.state = SessionState::Thinking;
         app.apply_snapshot(vec![], vec![codex_sess], None);
@@ -6526,6 +7390,7 @@ mod tests {
             workspace_name: Some("app".into()),
             session_id: Some("ses_oc_1".into()),
             ssh_enabled: Some(false),
+            extra_mounts: Vec::new(),
         });
         oc_sess.state = SessionState::Thinking;
         app.apply_snapshot(vec![], vec![oc_sess], None);
@@ -6576,6 +7441,7 @@ mod tests {
             workspace_name: Some("app".into()),
             session_id: Some("conv-agy-1".into()),
             ssh_enabled: Some(false),
+            extra_mounts: Vec::new(),
         });
         agy_sess.state = SessionState::RunningTool {
             tool: "run_command".into(),
@@ -6785,5 +7651,181 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.help_modal.is_none());
         assert_eq!(app.tab, Tab::Terminal);
+    }
+
+    #[test]
+    fn mounts_modal_workspace_mode_adds_toggles_removes_and_locks_primary() {
+        let tmp = TempDir::new().unwrap();
+        let home = resolve_path(tmp.path());
+        let ws = home.join("app");
+        let shared = home.join("shared-lib");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+
+        let store = ProfileStore::with_home(home);
+        let mut app = App::new(store.clone(), ws.clone(), Tab::Launch);
+
+        // Press 'm' on Tab 1 to open Mounts modal
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert!(app.mounts_modal.is_some());
+
+        // Move to Row 0 (primary workspace) and verify remove / ro toggle are blocked
+        app.mounts_modal.as_mut().unwrap().selected = 0;
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(app
+            .mounts_modal
+            .as_ref()
+            .unwrap()
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("cannot be unmounted"));
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        assert!(app
+            .mounts_modal
+            .as_ref()
+            .unwrap()
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("locked"));
+
+        // Press 'a' -> opens DirPromptModal(AddExtraMount), submit `shared`
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert!(matches!(
+            app.dir_prompt_modal.as_ref().map(|m| &m.purpose),
+            Some(DirPromptPurpose::AddExtraMount)
+        ));
+        app.dir_prompt_modal.as_mut().unwrap().input = shared.to_string_lossy().into_owned();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.dir_prompt_modal.is_none());
+        assert!(app.mounts_modal.is_some());
+        assert_eq!(app.mounts_modal.as_ref().unwrap().mounts.len(), 1);
+        assert_eq!(store.get_project_extra_mounts(&ws).len(), 1);
+        assert!(!store.get_project_extra_mounts(&ws)[0].read_only);
+
+        // Toggle selected extra mount to read-only ('r')
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        assert!(store.get_project_extra_mounts(&ws)[0].read_only);
+
+        // Trying to add primary workspace as an extra mount is rejected cleanly
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        app.dir_prompt_modal.as_mut().unwrap().input = ws.to_string_lossy().into_owned();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app
+            .mounts_modal
+            .as_ref()
+            .unwrap()
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Primary workspace"));
+        assert_eq!(store.get_project_extra_mounts(&ws).len(), 1);
+
+        // Remove the extra mount ('d') -> persisted immediately
+        app.mounts_modal.as_mut().unwrap().selected = 1;
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(app.mounts_modal.as_ref().unwrap().mounts.is_empty());
+        assert!(store.get_project_extra_mounts(&ws).is_empty());
+
+        // Esc closes cleanly
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.mounts_modal.is_none());
+    }
+
+    #[test]
+    fn mounts_modal_live_container_stages_edits_opens_confirm_and_cancels_cleanly() {
+        let tmp = TempDir::new().unwrap();
+        let home = resolve_path(tmp.path());
+        let ws = home.join("demo");
+        let extra = home.join("docs");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&extra).unwrap();
+
+        let store = ProfileStore::with_home(home);
+        let mut app = App::new(store.clone(), ws.clone(), Tab::Terminal);
+
+        let mut cmd = portable_pty::CommandBuilder::new("cat");
+        cmd.arg("-");
+        let term = EmbeddedTerminal::spawn_command(
+            1,
+            "ctr-mounts-1".into(),
+            "claude:demo".into(),
+            "~/demo".into(),
+            "default".into(),
+            None,
+            cmd,
+            24,
+            80,
+        )
+        .unwrap();
+        app.terminals.push(term);
+
+        let ctr = RunningContainer {
+            id: "ctr-mounts-1".into(),
+            name: "ai-claude-demo".into(),
+            image: "my-claude-image:latest".into(),
+            status: "Up 2m".into(),
+            tool: Some("claude-auto".into()),
+            profile: Some("default".into()),
+            workspace: Some(ws.display().to_string()),
+            workspace_name: Some("demo".into()),
+            session_id: Some("sess-mnt-77".into()),
+            ssh_enabled: Some(true),
+            extra_mounts: Vec::new(),
+        };
+        let mut sess = dummy_session(SessionTool::Claude, "sess-mnt-77");
+        sess.host_workspace = Some(ws.clone());
+        sess.host_workspace_exists = true;
+        sess.live_container = Some(ctr.clone());
+        app.apply_snapshot(vec![ctr], vec![sess], None);
+
+        // F8 -> 'm' opens LiveContainer MountsModal
+        app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
+        assert!(app.terminal_switcher_modal.is_some());
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert!(app.terminal_switcher_modal.is_none());
+        assert!(app.mounts_modal.as_ref().unwrap().is_live());
+        assert!(!app.mounts_modal.as_ref().unwrap().has_changes());
+
+        // Stage adding `extra` and toggling to ro -> NOT persisted yet!
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        app.dir_prompt_modal.as_mut().unwrap().input = extra.to_string_lossy().into_owned();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        assert!(app.mounts_modal.as_ref().unwrap().has_changes());
+        assert!(store.get_project_extra_mounts(&ws).is_empty());
+
+        // Press 's' -> opens RestartMountsConfirm with exact preserved session ID and staged mount
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        assert!(app.mounts_modal.is_none());
+        match &app.lifecycle_modal {
+            Some(LifecycleModal::RestartMountsConfirm {
+                terminal_idx,
+                entry,
+                next_mounts,
+                ..
+            }) => {
+                assert_eq!(*terminal_idx, Some(0));
+                assert_eq!(entry.session_id.as_deref(), Some("sess-mnt-77"));
+                assert_eq!(entry.tool_id, "claude-auto");
+                assert!(entry.ssh_agent_enabled);
+                assert_eq!(next_mounts.len(), 1);
+                assert_eq!(next_mounts[0].host_path, extra);
+                assert!(next_mounts[0].read_only);
+            }
+            _ => panic!("expected RestartMountsConfirm modal"),
+        }
+
+        // Pressing Esc on confirm returns back to MountsModal with staged edits intact
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.lifecycle_modal.is_none());
+        assert!(app.mounts_modal.as_ref().unwrap().has_changes());
+
+        // Pressing Esc on MountsModal discards staged edits cleanly without saving
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.mounts_modal.is_none());
+        assert!(store.get_project_extra_mounts(&ws).is_empty());
+        assert_eq!(app.terminals.len(), 1);
     }
 }

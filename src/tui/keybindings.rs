@@ -491,6 +491,7 @@ pub enum LaunchKeyAction {
     Run,
     ToggleSessionMode,
     SelectWorkspace,
+    ManageMounts,
     SelectProfile,
     ToggleSsh,
     ToggleHooks,
@@ -548,6 +549,14 @@ pub const LAUNCH_BINDINGS: &[KeyBinding<LaunchKeyAction>] = &[
         footer: Some(FooterHintSpec::optional("Folder", FooterKeyMode::First)),
     },
     KeyBinding {
+        action: LaunchKeyAction::ManageMounts,
+        keys: &[KeySpec::plain(KeyCode::Char('m'), "m")],
+        help: HelpDoc::Row {
+            description: "Manage extra mounted directories for active workspace",
+        },
+        footer: Some(FooterHintSpec::optional("Mounts", FooterKeyMode::First)),
+    },
+    KeyBinding {
         action: LaunchKeyAction::SelectProfile,
         keys: &[KeySpec::plain(KeyCode::Char('p'), "p")],
         help: HelpDoc::Row {
@@ -596,6 +605,7 @@ pub enum SessionsKeyAction {
     FoldAll,
     CycleStatusFilter,
     CycleToolFilter,
+    ManageMounts,
     ToggleHooks,
 }
 
@@ -742,6 +752,14 @@ pub const SESSIONS_BINDINGS: &[KeyBinding<SessionsKeyAction>] = &[
         footer: Some(FooterHintSpec::optional("Tool", FooterKeyMode::First)),
     },
     KeyBinding {
+        action: SessionsKeyAction::ManageMounts,
+        keys: &[KeySpec::plain(KeyCode::Char('m'), "m")],
+        help: HelpDoc::Row {
+            description: "Manage extra mounted directories for selected session (restarts if live)",
+        },
+        footer: Some(FooterHintSpec::optional("Mounts", FooterKeyMode::First)),
+    },
+    KeyBinding {
         action: SessionsKeyAction::ToggleHooks,
         keys: &[KeySpec::plain(KeyCode::Char('h'), "h")],
         help: HelpDoc::Row {
@@ -769,6 +787,7 @@ pub enum WorkspacesKeyAction {
     StartSearch,
     CycleGrouping,
     FoldAll,
+    ManageMounts,
     NewProfile,
     ToggleHooks,
 }
@@ -878,6 +897,14 @@ pub const WORKSPACES_BINDINGS: &[KeyBinding<WorkspacesKeyAction>] = &[
         footer: None,
     },
     KeyBinding {
+        action: WorkspacesKeyAction::ManageMounts,
+        keys: &[KeySpec::plain(KeyCode::Char('m'), "m")],
+        help: HelpDoc::Row {
+            description: "Manage extra mounted directories for highlighted project",
+        },
+        footer: Some(FooterHintSpec::optional("Mounts", FooterKeyMode::First)),
+    },
+    KeyBinding {
         action: WorkspacesKeyAction::NewProfile,
         keys: &[KeySpec::plain(KeyCode::Char('n'), "n")],
         help: HelpDoc::Row {
@@ -938,7 +965,7 @@ pub const TERMINAL_BINDINGS: &[KeyBinding<TerminalKeyAction>] = &[
         action: TerminalKeyAction::OpenSwitcher,
         keys: TERMINAL_SWITCHER_KEYS,
         help: HelpDoc::Row {
-            description: "Open Terminal Quick-Switch modal (1–9 jump, s SSH, ? Help)",
+            description: "Open Terminal Quick-Switch modal (1–9 jump, s SSH, m Mounts, ? Help)",
         },
         footer: Some(FooterHintSpec::optional("Switch", FooterKeyMode::All)),
     },
@@ -1168,6 +1195,7 @@ pub enum TerminalSwitcherAction {
     Select,
     JumpDigit,
     ToggleSsh,
+    ManageMounts,
     OpenHelp,
 }
 
@@ -1203,7 +1231,7 @@ pub const TERMINAL_SWITCHER_BINDINGS: &[KeyBinding<TerminalSwitcherAction>] = &[
         keys: &[KeySpec::digit_range('1', '9', "1–9")],
         help: HelpDoc::Group {
             id: "switcher",
-            description: "Jump to terminal tab / toggle SSH & restart / open Help",
+            description: "Jump to terminal tab / toggle SSH or edit Mounts (restart) / Help",
         },
         footer: Some(FooterHintSpec::optional_group(
             "switch",
@@ -1220,6 +1248,18 @@ pub const TERMINAL_SWITCHER_BINDINGS: &[KeyBinding<TerminalSwitcherAction>] = &[
         help: HelpDoc::GroupMember("switcher"),
         footer: Some(FooterHintSpec::optional(
             "SSH (restart)",
+            FooterKeyMode::First,
+        )),
+    },
+    KeyBinding {
+        action: TerminalSwitcherAction::ManageMounts,
+        keys: &[
+            KeySpec::plain(KeyCode::Char('m'), "m"),
+            KeySpec::plain_alias(KeyCode::Char('M')),
+        ],
+        help: HelpDoc::GroupMember("switcher"),
+        footer: Some(FooterHintSpec::optional(
+            "Mounts (restart)",
             FooterKeyMode::First,
         )),
     },
@@ -1596,6 +1636,98 @@ pub const DIR_PICKER_BINDINGS: &[KeyBinding<DirPickerAction>] = &[
     },
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountsModalAction {
+    MoveUp,
+    MoveDown,
+    AddMount,
+    RemoveMount,
+    ToggleReadOnly,
+    Apply,
+    Activate,
+    Close,
+}
+
+pub const MOUNTS_MODAL_BINDINGS: &[KeyBinding<MountsModalAction>] = &[
+    KeyBinding {
+        action: MountsModalAction::MoveUp,
+        keys: &[
+            KeySpec::plain(KeyCode::Up, "↑"),
+            KeySpec::plain_secondary(KeyCode::Char('k'), "k"),
+        ],
+        help: HelpDoc::Hidden,
+        footer: None,
+    },
+    KeyBinding {
+        action: MountsModalAction::MoveDown,
+        keys: &[
+            KeySpec::plain(KeyCode::Down, "↓"),
+            KeySpec::plain_secondary(KeyCode::Char('j'), "j"),
+        ],
+        help: HelpDoc::Hidden,
+        footer: None,
+    },
+    KeyBinding {
+        action: MountsModalAction::AddMount,
+        keys: &[
+            KeySpec::plain(KeyCode::Char('a'), "a"),
+            KeySpec::plain_alias(KeyCode::Char('A')),
+            KeySpec::plain_secondary(KeyCode::Char('+'), "+"),
+        ],
+        help: HelpDoc::Group {
+            id: "mounts_edit",
+            description: "Add extra dir / remove dir / toggle ro↔rw / apply & restart",
+        },
+        footer: Some(FooterHintSpec::optional("Add", FooterKeyMode::First)),
+    },
+    KeyBinding {
+        action: MountsModalAction::RemoveMount,
+        keys: &[
+            KeySpec::plain(KeyCode::Char('d'), "d"),
+            KeySpec::plain_alias(KeyCode::Char('D')),
+            KeySpec::plain_alias(KeyCode::Backspace),
+            KeySpec::plain_alias(KeyCode::Delete),
+        ],
+        help: HelpDoc::GroupMember("mounts_edit"),
+        footer: Some(FooterHintSpec::optional("Remove", FooterKeyMode::First)),
+    },
+    KeyBinding {
+        action: MountsModalAction::ToggleReadOnly,
+        keys: &[
+            KeySpec::plain(KeyCode::Char('r'), "r"),
+            KeySpec::plain_alias(KeyCode::Char('R')),
+            KeySpec::plain_secondary(KeyCode::Char(' '), "Space"),
+        ],
+        help: HelpDoc::GroupMember("mounts_edit"),
+        footer: Some(FooterHintSpec::optional("ro/rw", FooterKeyMode::First)),
+    },
+    KeyBinding {
+        action: MountsModalAction::Apply,
+        keys: &[
+            KeySpec::plain(KeyCode::Char('s'), "s"),
+            KeySpec::plain_alias(KeyCode::Char('S')),
+        ],
+        help: HelpDoc::GroupMember("mounts_edit"),
+        footer: None,
+    },
+    KeyBinding {
+        action: MountsModalAction::Activate,
+        keys: &[KeySpec::plain(KeyCode::Enter, "Enter")],
+        help: HelpDoc::Hidden,
+        footer: None,
+    },
+    KeyBinding {
+        action: MountsModalAction::Close,
+        keys: &[
+            KeySpec::plain(KeyCode::Esc, "Esc"),
+            KeySpec::plain_alias(KeyCode::Char('q')),
+            KeySpec::plain_alias(KeyCode::Char('Q')),
+        ],
+        help: HelpDoc::Hidden,
+        footer: Some(FooterHintSpec::pinned_right("Close", FooterKeyMode::First)),
+    },
+];
+
 // ---------------------------------------------------------------------------
 // Resolution & formatting helpers
 // ---------------------------------------------------------------------------
@@ -1916,6 +2048,14 @@ pub fn manager_footer_hints(
                     FooterKeyMode::First
                 )
             );
+            let mounts = format!(
+                "{}: Mounts",
+                keys_for_action(
+                    LAUNCH_BINDINGS,
+                    LaunchKeyAction::ManageMounts,
+                    FooterKeyMode::First
+                )
+            );
             let profile = format!(
                 "{}: Profile",
                 keys_for_action(
@@ -1953,6 +2093,7 @@ pub fn manager_footer_hints(
             optional.extend([
                 run,
                 folder,
+                mounts,
                 profile,
                 build_chip,
                 opts_chip,
@@ -2154,7 +2295,7 @@ pub fn help_modal_footer_hints() -> (Vec<String>, Vec<String>) {
 /// Footer hint line for the Terminal Quick-Switch modal, derived from `TERMINAL_SWITCHER_BINDINGS`.
 pub fn terminal_switcher_footer_text() -> String {
     let (mut optional, pinned_right) = footer_hints_from_bindings(TERMINAL_SWITCHER_BINDINGS);
-    // Put Switch (`Enter/1–9: Switch`) before `Next` (`F8/Tab: Next`)
+    // Put Switch (`Enter/1–9: Switch`) before `SSH (restart)` and `Mounts (restart)`
     if let Some(pos) = optional.iter().position(|s| s.ends_with(": Switch")) {
         let chip = optional.remove(pos);
         optional.insert(0, chip);
@@ -2163,8 +2304,57 @@ pub fn terminal_switcher_footer_text() -> String {
         let chip = optional.remove(pos);
         optional.insert(1.min(optional.len()), chip);
     }
+    if let Some(pos) = optional
+        .iter()
+        .position(|s| s.ends_with(": Mounts (restart)"))
+    {
+        let chip = optional.remove(pos);
+        optional.insert(2.min(optional.len()), chip);
+    }
     optional.extend(pinned_right);
     optional.join(" | ")
+}
+
+/// Footer hint chips for the Mounts Manager modal, derived from `MOUNTS_MODAL_BINDINGS`.
+pub fn mounts_modal_footer_hints(is_live: bool, has_changes: bool) -> (Vec<String>, Vec<String>) {
+    let add_key = keys_for_action(
+        MOUNTS_MODAL_BINDINGS,
+        MountsModalAction::AddMount,
+        FooterKeyMode::First,
+    );
+    let rem_key = keys_for_action(
+        MOUNTS_MODAL_BINDINGS,
+        MountsModalAction::RemoveMount,
+        FooterKeyMode::First,
+    );
+    let ro_key = keys_for_action(
+        MOUNTS_MODAL_BINDINGS,
+        MountsModalAction::ToggleReadOnly,
+        FooterKeyMode::All,
+    );
+    let apply_key = keys_for_action(
+        MOUNTS_MODAL_BINDINGS,
+        MountsModalAction::Apply,
+        FooterKeyMode::First,
+    );
+    let close_key = keys_for_action(
+        MOUNTS_MODAL_BINDINGS,
+        MountsModalAction::Close,
+        FooterKeyMode::First,
+    );
+
+    let mut optional = vec![
+        format!("{add_key}: Add"),
+        format!("{rem_key}: Remove"),
+        format!("{ro_key}: ro/rw"),
+    ];
+    let pinned_right = if is_live && has_changes {
+        optional.insert(0, format!("{apply_key}: Apply & Restart"));
+        vec![format!("{close_key}: Cancel")]
+    } else {
+        vec![format!("{close_key}: Close")]
+    };
+    (optional, pinned_right)
 }
 
 #[cfg(test)]
@@ -2210,6 +2400,7 @@ mod tests {
         assert_no_shadowed_bindings("BUILD_PICKER", BUILD_PICKER_BINDINGS);
         assert_no_shadowed_bindings("DIR_PROMPT", DIR_PROMPT_BINDINGS);
         assert_no_shadowed_bindings("DIR_PICKER", DIR_PICKER_BINDINGS);
+        assert_no_shadowed_bindings("MOUNTS_MODAL", MOUNTS_MODAL_BINDINGS);
     }
 
     #[test]
@@ -2311,6 +2502,7 @@ mod tests {
 
         let sw_footer = terminal_switcher_footer_text();
         assert!(sw_footer.contains("Enter/1–9: Switch"));
+        assert!(sw_footer.contains("m: Mounts (restart)"));
         assert!(sw_footer.contains("?: Help"));
         assert!(sw_footer.contains("Esc: Close"));
     }

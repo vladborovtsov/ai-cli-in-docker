@@ -328,3 +328,162 @@ fn end_to_end_cli_profiles_hooks_sessions_and_dry_run_launch() {
         .unwrap();
     assert!(String::from_utf8_lossy(&codex_resume.stdout).contains("codex resume 'codex-77'"));
 }
+
+#[test]
+fn end_to_end_cli_mounts_persistence_launch_flags_and_primary_lock() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let ws = home.join("IdeaProjects").join("main-app");
+    let shared = home.join("IdeaProjects").join("shared-lib");
+    let docs = home.join("docs");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&shared).unwrap();
+    fs::create_dir_all(&docs).unwrap();
+
+    // 1. Add persisted extra mounts (one rw, one ro)
+    let add_rw = bin_with_home(home)
+        .args([
+            "--workspace",
+            ws.to_str().unwrap(),
+            "mounts",
+            "add",
+            shared.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        add_rw.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&add_rw.stderr)
+    );
+    assert!(String::from_utf8_lossy(&add_rw.stdout).contains("/workspace/shared-lib"));
+
+    let add_ro = bin_with_home(home)
+        .args([
+            "--workspace",
+            ws.to_str().unwrap(),
+            "mounts",
+            "add",
+            docs.to_str().unwrap(),
+            "--ro",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        add_ro.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&add_ro.stderr)
+    );
+    assert!(String::from_utf8_lossy(&add_ro.stdout).contains("[ro]"));
+
+    // 2. Primary workspace cannot be added as extra mount or removed
+    let add_primary = bin_with_home(home)
+        .args([
+            "--workspace",
+            ws.to_str().unwrap(),
+            "mounts",
+            "add",
+            ws.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!add_primary.status.success());
+
+    let rm_primary = bin_with_home(home)
+        .args([
+            "--workspace",
+            ws.to_str().unwrap(),
+            "mounts",
+            "remove",
+            ws.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!rm_primary.status.success());
+    assert!(String::from_utf8_lossy(&rm_primary.stderr)
+        .contains("Primary workspace cannot be unmounted"));
+
+    // 3. List shows locked primary + persisted extra mounts
+    let list_out = bin_with_home(home)
+        .args(["--workspace", ws.to_str().unwrap(), "mounts", "list"])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let list_txt = String::from_utf8_lossy(&list_out.stdout);
+    assert!(list_txt.contains("[PRIMARY · locked]"));
+    assert!(list_txt.contains("/workspace/shared-lib  [rw]"));
+    assert!(list_txt.contains("/workspace/docs  [ro]"));
+
+    // 4. `launch claude --dry-run` inherits persisted mounts, AI_DOCKER_EXTRA_MOUNTS, and Claude --add-dir
+    let launch_out = bin_with_home(home)
+        .args([
+            "--workspace",
+            ws.to_str().unwrap(),
+            "launch",
+            "claude",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        launch_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&launch_out.stderr)
+    );
+    let cmd_str = String::from_utf8_lossy(&launch_out.stdout);
+    assert!(cmd_str.contains(":/workspace/shared-lib"));
+    assert!(cmd_str.contains(":/workspace/docs:ro"));
+    assert!(cmd_str.contains("AI_DOCKER_EXTRA_MOUNTS=/workspace/shared-lib:/workspace/docs"));
+    assert!(cmd_str.contains("ai-docker.extra-mounts="));
+    assert!(cmd_str.contains("--add-dir '/workspace/shared-lib' --add-dir '/workspace/docs'"));
+
+    // 5. `--no-extra-mounts` ignores persisted mounts while still honoring explicit `-m`
+    let override_out = bin_with_home(home)
+        .args([
+            "--workspace",
+            ws.to_str().unwrap(),
+            "launch",
+            "codex",
+            "--no-extra-mounts",
+            "-m",
+            &format!("{}:ro", shared.display()),
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        override_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&override_out.stderr)
+    );
+    let override_str = String::from_utf8_lossy(&override_out.stdout);
+    assert!(override_str.contains(":/workspace/shared-lib:ro"));
+    assert!(!override_str.contains("/workspace/docs"));
+    assert!(override_str.contains("AI_DOCKER_EXTRA_MOUNTS=/workspace/shared-lib"));
+    assert!(!override_str.contains("--add-dir"));
+
+    // 6. Remove and clear work cleanly
+    let rm_docs = bin_with_home(home)
+        .args([
+            "--workspace",
+            ws.to_str().unwrap(),
+            "mounts",
+            "remove",
+            "docs",
+        ])
+        .output()
+        .unwrap();
+    assert!(rm_docs.status.success());
+
+    let clear_out = bin_with_home(home)
+        .args(["--workspace", ws.to_str().unwrap(), "mounts", "clear"])
+        .output()
+        .unwrap();
+    assert!(clear_out.status.success());
+
+    let list_after = bin_with_home(home)
+        .args(["--workspace", ws.to_str().unwrap(), "mounts"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&list_after.stdout).contains("Extra mounts: (none)"));
+}

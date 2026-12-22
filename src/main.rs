@@ -6,10 +6,10 @@ mod tui;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use config::{resolve_path, ProfileStore, SessionStartMode};
+use config::{resolve_path, ExtraMount, ProfileStore, SessionStartMode};
 use docker::{
     attach_container_tmux, build_image, docker_available, launch_tool, list_running_containers,
-    resolve_repo_dir, LaunchOptions, Tool, BUILDABLE_TOOLS,
+    resolve_extra_mounts, resolve_repo_dir, LaunchOptions, Tool, BUILDABLE_TOOLS,
 };
 use hooks::{
     agy_hooks_installed, codex_hooks_installed, hooks_installed, install_agy_hooks,
@@ -107,9 +107,23 @@ enum Commands {
         #[arg(long, conflicts_with = "ssh")]
         no_ssh: bool,
 
+        /// Additional host directory to bind-mount (repeatable; optional :ro or :rw suffix)
+        #[arg(short = 'm', long = "mount", value_name = "PATH[:ro|:rw]")]
+        mount: Vec<String>,
+
+        /// Ignore persisted extra mounts for this workspace during this launch
+        #[arg(long)]
+        no_extra_mounts: bool,
+
         /// Print the docker run command without executing it
         #[arg(long)]
         dry_run: bool,
+    },
+
+    /// Manage persisted extra mounted directories for the active workspace
+    Mounts {
+        #[command(subcommand)]
+        action: Option<MountAction>,
     },
 
     /// Attach to a running AI container's tmux session (by container ID/name or Claude session ID)
@@ -182,6 +196,27 @@ enum HookAction {
     Status,
 }
 
+#[derive(Subcommand, Debug)]
+enum MountAction {
+    /// List primary workspace (locked) and persisted extra mounted directories
+    List,
+    /// Add or update an extra mounted directory for the active workspace
+    Add {
+        /// Host directory path to mount (may include optional :ro or :rw suffix)
+        path: String,
+        /// Mount directory read-only
+        #[arg(long)]
+        ro: bool,
+    },
+    /// Remove an extra mounted directory from the active workspace
+    Remove {
+        /// Host directory path (or container mount path/name) to unmount
+        path: String,
+    },
+    /// Remove all extra mounted directories for the active workspace
+    Clear,
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let store = ProfileStore::from_env()?;
@@ -213,6 +248,8 @@ fn main() -> Result<()> {
             continue_recent,
             ssh,
             no_ssh,
+            mount,
+            no_extra_mounts,
             dry_run,
         }) => cmd_launch(
             &store,
@@ -223,8 +260,11 @@ fn main() -> Result<()> {
             continue_recent,
             ssh,
             no_ssh,
+            mount,
+            no_extra_mounts,
             dry_run,
         ),
+        Some(Commands::Mounts { action }) => cmd_mounts(&store, &workspace, action),
         Some(Commands::Attach { target }) => cmd_attach(&store, &target),
         Some(Commands::Hooks { action }) => cmd_hooks(&store, &workspace, action),
         Some(Commands::Profiles { name }) => cmd_profiles(&store, &workspace, name),
@@ -323,6 +363,8 @@ fn cmd_launch(
     continue_recent: bool,
     ssh: bool,
     no_ssh: bool,
+    cli_mounts: Vec<String>,
+    no_extra_mounts: bool,
     dry_run: bool,
 ) -> Result<()> {
     let Some(tool) = Tool::from_id(tool_str) else {
@@ -340,6 +382,27 @@ fn cmd_launch(
         store.should_mount_ssh_agent(workspace)
     };
 
+    let resolved_ws = resolve_path(workspace);
+    let mut extra_mounts = if no_extra_mounts {
+        Vec::new()
+    } else {
+        store.get_project_extra_mounts(&resolved_ws)
+    };
+    for spec in cli_mounts {
+        let parsed = parse_cli_mount_spec(&spec, &resolved_ws, store, true)?;
+        if parsed.host_path == resolved_ws {
+            continue;
+        }
+        if let Some(existing) = extra_mounts
+            .iter_mut()
+            .find(|m| m.host_path == parsed.host_path)
+        {
+            existing.read_only = parsed.read_only;
+        } else {
+            extra_mounts.push(parsed);
+        }
+    }
+
     let opts = LaunchOptions {
         tool,
         workspace: workspace.to_path_buf(),
@@ -352,11 +415,170 @@ fn cmd_launch(
         },
         ssh_agent_enabled,
         container_workspace_name: None,
+        extra_mounts,
     };
 
     let status = launch_tool(store, &opts, dry_run)?;
     if !status.success() {
         std::process::exit(status.code().unwrap_or(1));
+    }
+    Ok(())
+}
+
+fn parse_cli_mount_spec(
+    raw: &str,
+    base_dir: &Path,
+    store: &ProfileStore,
+    require_exists: bool,
+) -> Result<ExtraMount> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("Mount path cannot be empty.");
+    }
+
+    let (path_part, read_only) = if let Some((prefix, suffix)) = trimmed.rsplit_once(':') {
+        if !prefix.is_empty() && suffix.eq_ignore_ascii_case("ro") {
+            (prefix.trim(), true)
+        } else if !prefix.is_empty() && suffix.eq_ignore_ascii_case("rw") {
+            (prefix.trim(), false)
+        } else {
+            (trimmed, false)
+        }
+    } else {
+        (trimmed, false)
+    };
+
+    let candidate = if path_part == "~" {
+        store.home_dir.clone()
+    } else if let Some(rest) = path_part
+        .strip_prefix("~/")
+        .or_else(|| path_part.strip_prefix("~\\"))
+    {
+        store.home_dir.join(rest)
+    } else {
+        let p = PathBuf::from(path_part);
+        if p.is_relative() {
+            base_dir.join(p)
+        } else {
+            p
+        }
+    };
+
+    let resolved = resolve_path(&candidate);
+    if require_exists && !resolved.is_dir() {
+        bail!(
+            "Extra mount directory does not exist: {}",
+            resolved.display()
+        );
+    }
+    Ok(ExtraMount {
+        host_path: resolved,
+        read_only,
+    })
+}
+
+fn cmd_mounts(store: &ProfileStore, workspace: &Path, action: Option<MountAction>) -> Result<()> {
+    let resolved_ws = resolve_path(workspace);
+    let primary_name = store.unique_workspace_name(&resolved_ws);
+    match action.unwrap_or(MountAction::List) {
+        MountAction::List => {
+            println!(
+                "Workspace: {}  ->  /workspace/{}  [rw] [PRIMARY · locked]",
+                store.format_display_path(&resolved_ws),
+                primary_name
+            );
+            let saved = store.get_project_extra_mounts(&resolved_ws);
+            if saved.is_empty() {
+                println!("Extra mounts: (none)");
+                return Ok(());
+            }
+            let resolved = resolve_extra_mounts(store, &resolved_ws, &primary_name, &saved);
+            println!("Extra mounts ({}):", resolved.len());
+            for m in resolved {
+                let mode = if m.read_only { "ro" } else { "rw" };
+                let missing = if m.host_path.is_dir() {
+                    ""
+                } else {
+                    "  [MISSING]"
+                };
+                println!(
+                    "  - {}  ->  {}  [{mode}]{missing}",
+                    store.format_display_path(&m.host_path),
+                    m.container_path
+                );
+            }
+        }
+        MountAction::Add { path, ro } => {
+            let mut parsed = parse_cli_mount_spec(&path, &resolved_ws, store, true)?;
+            if ro {
+                parsed.read_only = true;
+            }
+            if parsed.host_path == resolved_ws {
+                bail!(
+                    "Primary workspace '{}' is always mounted (locked) and cannot be added as an extra mount.",
+                    store.format_display_path(&resolved_ws)
+                );
+            }
+            let mut mounts = store.get_project_extra_mounts(&resolved_ws);
+            let updated = if let Some(existing) =
+                mounts.iter_mut().find(|m| m.host_path == parsed.host_path)
+            {
+                existing.read_only = parsed.read_only;
+                true
+            } else {
+                mounts.push(parsed.clone());
+                false
+            };
+            store.set_project_extra_mounts(&resolved_ws, &mounts)?;
+            let resolved = resolve_extra_mounts(store, &resolved_ws, &primary_name, &mounts);
+            let target_dst = resolved
+                .iter()
+                .find(|m| m.host_path == parsed.host_path)
+                .map(|m| m.container_path.as_str())
+                .unwrap_or("/workspace/extra");
+            let mode = if parsed.read_only { "ro" } else { "rw" };
+            let verb = if updated { "Updated" } else { "Added" };
+            println!(
+                "{verb} extra mount: {} -> {} [{mode}]",
+                store.format_display_path(&parsed.host_path),
+                target_dst
+            );
+        }
+        MountAction::Remove { path } => {
+            let parsed = parse_cli_mount_spec(&path, &resolved_ws, store, false)?;
+            if parsed.host_path == resolved_ws {
+                bail!("Primary workspace cannot be unmounted (required to resume conversations).");
+            }
+            let mut mounts = store.get_project_extra_mounts(&resolved_ws);
+            let resolved_list = resolve_extra_mounts(store, &resolved_ws, &primary_name, &mounts);
+            let needle = path.trim();
+            let before = mounts.len();
+            mounts.retain(|m| {
+                if m.host_path == parsed.host_path {
+                    return false;
+                }
+                if let Some(entry) = resolved_list.iter().find(|r| r.host_path == m.host_path) {
+                    if entry.container_path == needle
+                        || entry
+                            .container_path
+                            .strip_prefix("/workspace/")
+                            .is_some_and(|seg| seg == needle)
+                    {
+                        return false;
+                    }
+                }
+                true
+            });
+            if mounts.len() == before {
+                bail!("No extra mount matches '{path}'.");
+            }
+            store.set_project_extra_mounts(&resolved_ws, &mounts)?;
+            println!("Removed extra mount '{path}'.");
+        }
+        MountAction::Clear => {
+            store.set_project_extra_mounts(&resolved_ws, &[])?;
+            println!("Cleared all extra mounts (primary workspace remains mounted).");
+        }
     }
     Ok(())
 }
