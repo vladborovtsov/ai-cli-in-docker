@@ -10,10 +10,13 @@ All notable changes to `ai-cli-in-docker` (`ai-docker`) are documented in this f
 - **Persistent Multi-Directory Bind Mounts (`m` Mounts Manager Modal & CLI)**:
   - Mount additional host directories alongside a workspace's primary directory as siblings under `/workspace/<basename>` (automatically disambiguated via home-relative dashed naming and numeric suffixes on collision).
   - **Primary Workspace Protection**: The primary workspace directory where a conversation is anchored is always mounted read-write and marked `[LOCKED]` — preventing unmounting so Claude Code, Codex, OpenCode, and Antigravity sessions can always resume cleanly across restarts.
-  - **Per-Mount Permissions & Tool Awareness**: Toggle extra mounts individually between Read-Write (`rw`, default) and Read-Only (`ro`); Claude Code (`claude`, `claude-auto`, `claude-dangerous`) automatically receives `--add-dir` for each extra mount across new, continue, and resume launches, and all containers expose `AI_DOCKER_EXTRA_MOUNTS`.
+  - **Per-Mount Permissions & 4-Tool Parity**: Toggle extra mounts individually between Read-Write (`rw`, default) and Read-Only (`ro`); Claude Code (`claude`, `claude-auto`, `claude-dangerous`) and Antigravity CLI (`agy`) automatically receive repeatable `--add-dir` flags, OpenAI Codex (`codex` / `codex resume`) receives `-c sandbox_workspace_write.writable_roots=[...]` (avoiding Codex `resume --add-dir` confirmation errors), OpenCode receives non-destructive `OPENCODE_CONFIG_CONTENT` `permission.external_directory` allow rules, and all containers expose `AI_DOCKER_EXTRA_MOUNTS`.
   - **Interactive Mounts Manager Modal (`m` on Tabs 1–3 & `F8`/`Ctrl+Q` → `m` in Tab 4)**: Add directories with `Tab` autocomplete and `Ctrl+B` visual folder browser, remove extra mounts, and toggle `ro`/`rw`. For running containers, changes are staged and applied in one stop-and-restart flow (mirroring the SSH toggle) that persists settings, resumes the session automatically, and re-attaches in place at the same Tab 4 slot.
   - **Persistence, Indicators & Paste Bridge**: Persists per primary workspace in `~/.ai-docker-profiles/project-extra-mounts.json` (plus `ai-docker.extra-mounts` container labels and `suspended-sessions.json`), surfaces `[+N dirs]` / `[+N DIRS]` indicators across Tabs 1–4 and footers, and rewrites dragged/dropped host files inside extra mounted directories directly to their `/workspace/<extra>/...` container paths without `docker cp` staging.
   - **CLI Parity**: Added repeatable `-m`/`--mount <PATH[:ro|:rw]>` and `--no-extra-mounts` flags to `ai-docker launch`, plus the `ai-docker mounts <list|add|remove|clear>` subcommand.
+
+### Changed
+- **OpenAI Codex Container Sandbox Mode**: Default `codex` launches (new, continue, and resume) now pass `-s danger-full-access` so Codex relies on Docker's container and `:ro` bind-mount isolation instead of failing with `bubblewrap` user-namespace errors inside Docker.
 
 ---
 

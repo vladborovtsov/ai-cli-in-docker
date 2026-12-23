@@ -326,7 +326,8 @@ fn end_to_end_cli_profiles_hooks_sessions_and_dry_run_launch() {
         ])
         .output()
         .unwrap();
-    assert!(String::from_utf8_lossy(&codex_resume.stdout).contains("codex resume 'codex-77'"));
+    assert!(String::from_utf8_lossy(&codex_resume.stdout)
+        .contains("codex resume -s danger-full-access 'codex-77'"));
 }
 
 #[test]
@@ -460,7 +461,40 @@ fn end_to_end_cli_mounts_persistence_launch_flags_and_primary_lock() {
     assert!(override_str.contains(":/workspace/shared-lib:ro"));
     assert!(!override_str.contains("/workspace/docs"));
     assert!(override_str.contains("AI_DOCKER_EXTRA_MOUNTS=/workspace/shared-lib"));
-    assert!(!override_str.contains("--add-dir"));
+    assert!(override_str.contains(
+        "codex -s danger-full-access -c 'sandbox_workspace_write.writable_roots=[\"/workspace/shared-lib\"]'"
+    ));
+
+    // Antigravity and OpenCode also receive 4-tool extra-directory parity
+    let agy_out = bin_with_home(home)
+        .args([
+            "--workspace",
+            ws.to_str().unwrap(),
+            "launch",
+            "antigravity",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(agy_out.status.success());
+    let agy_str = String::from_utf8_lossy(&agy_out.stdout);
+    assert!(agy_str.contains("agy --add-dir '/workspace/shared-lib' --add-dir '/workspace/docs'"));
+
+    let oc_out = bin_with_home(home)
+        .args([
+            "--workspace",
+            ws.to_str().unwrap(),
+            "launch",
+            "opencode",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(oc_out.status.success());
+    let oc_str = String::from_utf8_lossy(&oc_out.stdout);
+    assert!(oc_str.contains("OPENCODE_CONFIG_CONTENT="));
+    assert!(oc_str.contains("/workspace/shared-lib/**"));
+    assert!(oc_str.contains("/workspace/docs/**"));
 
     // 6. Remove and clear work cleanly
     let rm_docs = bin_with_home(home)

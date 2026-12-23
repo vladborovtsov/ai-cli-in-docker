@@ -114,8 +114,8 @@ impl Tool {
         start_mode: SessionStartMode,
         extra_container_dirs: &[&str],
     ) -> String {
-        let claude_add_dirs = match self {
-            Self::Claude | Self::ClaudeAuto | Self::ClaudeDangerous => {
+        let add_dirs = match self {
+            Self::Claude | Self::ClaudeAuto | Self::ClaudeDangerous | Self::Antigravity => {
                 let mut flags = String::new();
                 for dir in extra_container_dirs {
                     let trimmed = dir.trim();
@@ -126,55 +126,60 @@ impl Tool {
                 }
                 flags
             }
-            Self::Antigravity | Self::Codex | Self::OpenCode => String::new(),
+            Self::Codex => build_codex_writable_roots_flag(extra_container_dirs),
+            Self::OpenCode => String::new(),
         };
 
         if let Some(sid) = resume_session_id.filter(|s| !s.trim().is_empty()) {
             let safe_sid = shell_quote_single(sid.trim());
             return match self {
-                Self::Claude => format!("claude --resume {safe_sid}{claude_add_dirs}"),
+                Self::Claude => format!("claude --resume {safe_sid}{add_dirs}"),
                 Self::ClaudeAuto => {
-                    format!("claude --permission-mode auto --resume {safe_sid}{claude_add_dirs}")
+                    format!("claude --permission-mode auto --resume {safe_sid}{add_dirs}")
                 }
                 Self::ClaudeDangerous => {
-                    format!(
-                        "claude --dangerously-skip-permissions --resume {safe_sid}{claude_add_dirs}"
-                    )
+                    format!("claude --dangerously-skip-permissions --resume {safe_sid}{add_dirs}")
                 }
-                Self::Antigravity => format!("agy --conversation {safe_sid}"),
-                Self::Codex => format!("codex resume {safe_sid}"),
+                Self::Antigravity => format!("agy --conversation {safe_sid}{add_dirs}"),
+                Self::Codex => {
+                    format!("codex resume -s danger-full-access{add_dirs} {safe_sid}")
+                }
                 Self::OpenCode => format!("opencode -s {safe_sid}"),
             };
         }
 
         match (self, start_mode) {
-            (Self::Claude, SessionStartMode::New) => format!("claude{claude_add_dirs}"),
+            (Self::Claude, SessionStartMode::New) => format!("claude{add_dirs}"),
             (Self::ClaudeAuto, SessionStartMode::New) => {
-                format!("claude --permission-mode auto{claude_add_dirs}")
+                format!("claude --permission-mode auto{add_dirs}")
             }
             (Self::ClaudeDangerous, SessionStartMode::New) => {
-                format!("claude --dangerously-skip-permissions{claude_add_dirs}")
+                format!("claude --dangerously-skip-permissions{add_dirs}")
             }
-            (Self::Antigravity, SessionStartMode::New) => "agy".to_string(),
-            (Self::Codex, SessionStartMode::New) => "codex".to_string(),
+            (Self::Antigravity, SessionStartMode::New) => format!("agy{add_dirs}"),
+            (Self::Codex, SessionStartMode::New) => {
+                format!("codex -s danger-full-access{add_dirs}")
+            }
             (Self::OpenCode, SessionStartMode::New) => "opencode".to_string(),
 
             (Self::Claude, SessionStartMode::ContinueRecent) => {
-                format!("claude --continue{claude_add_dirs} || claude{claude_add_dirs}")
+                format!("claude --continue{add_dirs} || claude{add_dirs}")
             }
             (Self::ClaudeAuto, SessionStartMode::ContinueRecent) => {
                 format!(
-                    "claude --permission-mode auto --continue{claude_add_dirs} || claude --permission-mode auto{claude_add_dirs}"
+                    "claude --permission-mode auto --continue{add_dirs} || claude --permission-mode auto{add_dirs}"
                 )
             }
             (Self::ClaudeDangerous, SessionStartMode::ContinueRecent) => {
                 format!(
-                    "claude --dangerously-skip-permissions --continue{claude_add_dirs} || claude --dangerously-skip-permissions{claude_add_dirs}"
+                    "claude --dangerously-skip-permissions --continue{add_dirs} || claude --dangerously-skip-permissions{add_dirs}"
                 )
             }
-            (Self::Antigravity, SessionStartMode::ContinueRecent) => "agy".to_string(),
+            (Self::Antigravity, SessionStartMode::ContinueRecent) => format!("agy{add_dirs}"),
             (Self::Codex, SessionStartMode::ContinueRecent) => {
-                "codex resume --last || codex".to_string()
+                format!(
+                    "codex resume --last -s danger-full-access{add_dirs} || codex -s danger-full-access{add_dirs}"
+                )
             }
             (Self::OpenCode, SessionStartMode::ContinueRecent) => {
                 "opencode -c || opencode".to_string()
@@ -343,6 +348,48 @@ pub fn parse_extra_mounts_label(raw: &str) -> Vec<ContainerExtraMount> {
         return Vec::new();
     };
     serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+/// Builds a Codex CLI `-c 'sandbox_workspace_write.writable_roots=[...]'` flag.
+/// Codex `resume --add-dir` fails during bootstrap with
+/// `"Cannot confirm --add-dir in the current workspace before resuming."`,
+/// whereas `-c sandbox_workspace_write.writable_roots=[...]` works across new, `--last`, and `resume`.
+fn build_codex_writable_roots_flag(extra_container_dirs: &[&str]) -> String {
+    let dirs: Vec<&str> = extra_container_dirs
+        .iter()
+        .map(|d| d.trim())
+        .filter(|d| !d.is_empty())
+        .collect();
+    if dirs.is_empty() {
+        return String::new();
+    }
+    let array_toml = serde_json::to_string(&dirs).unwrap_or_else(|_| "[]".to_string());
+    let override_kv = format!("sandbox_workspace_write.writable_roots={array_toml}");
+    format!(" -c {}", shell_quote_single(&override_kv))
+}
+
+/// Builds an `OPENCODE_CONFIG_CONTENT` JSON override granting `permission.external_directory`
+/// access for each extra mounted directory (deep-merged by OpenCode on top of user `opencode.json`).
+pub fn build_opencode_extra_dirs_config(extra_container_dirs: &[&str]) -> Option<String> {
+    let mut rules = serde_json::Map::new();
+    for dir in extra_container_dirs {
+        let trimmed = dir.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        rules.insert(trimmed.to_string(), Value::String("allow".into()));
+        rules.insert(format!("{trimmed}/*"), Value::String("allow".into()));
+        rules.insert(format!("{trimmed}/**"), Value::String("allow".into()));
+    }
+    if rules.is_empty() {
+        return None;
+    }
+    let payload = serde_json::json!({
+        "permission": {
+            "external_directory": rules,
+        }
+    });
+    serde_json::to_string(&payload).ok()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -860,6 +907,10 @@ pub fn build_docker_run_args(
     if opts.tool == Tool::OpenCode {
         args.push("-e".into());
         args.push("PATH=/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin".into());
+        if let Some(cfg_json) = build_opencode_extra_dirs_config(&extra_container_dirs) {
+            args.push("-e".into());
+            args.push(format!("OPENCODE_CONFIG_CONTENT={cfg_json}"));
+        }
     }
 
     args.push(opts.tool.image_name().to_string());
@@ -1355,7 +1406,7 @@ mod tests {
         );
         assert_eq!(
             Tool::Codex.default_ai_command(Some("thread-1"), SessionStartMode::New),
-            "codex resume 'thread-1'"
+            "codex resume -s danger-full-access 'thread-1'"
         );
         assert_eq!(
             Tool::OpenCode.default_ai_command(Some("ses_99"), SessionStartMode::New),
@@ -1384,7 +1435,7 @@ mod tests {
         );
         assert_eq!(
             Tool::Codex.default_ai_command(None, SessionStartMode::New),
-            "codex"
+            "codex -s danger-full-access"
         );
         assert_eq!(
             Tool::OpenCode.default_ai_command(None, SessionStartMode::New),
@@ -1406,7 +1457,7 @@ mod tests {
         );
         assert_eq!(
             Tool::Codex.default_ai_command(None, SessionStartMode::ContinueRecent),
-            "codex resume --last || codex"
+            "codex resume --last -s danger-full-access || codex -s danger-full-access"
         );
         assert_eq!(
             Tool::OpenCode.default_ai_command(None, SessionStartMode::ContinueRecent),
@@ -1662,7 +1713,7 @@ other-repo\tlatest\t2026-12-14 12:00:00 +0100 CET
                 .to_string()
         ));
 
-        // ContinueRecent appends --add-dir to both primary and fallback commands
+        // ContinueRecent appends --add-dir to both primary and fallback commands across Claude & Codex
         let cont_cmd = Tool::Claude.default_ai_command_with_extra_dirs(
             None,
             SessionStartMode::ContinueRecent,
@@ -1672,17 +1723,82 @@ other-repo\tlatest\t2026-12-14 12:00:00 +0100 CET
             cont_cmd,
             "claude --continue --add-dir '/workspace/shared-lib' || claude --add-dir '/workspace/shared-lib'"
         );
+        assert_eq!(
+            Tool::Codex.default_ai_command_with_extra_dirs(
+                None,
+                SessionStartMode::ContinueRecent,
+                &["/workspace/shared-lib"],
+            ),
+            "codex resume --last -s danger-full-access -c 'sandbox_workspace_write.writable_roots=[\"/workspace/shared-lib\"]' || codex -s danger-full-access -c 'sandbox_workspace_write.writable_roots=[\"/workspace/shared-lib\"]'"
+        );
+        assert_eq!(
+            Tool::Codex.default_ai_command_with_extra_dirs(
+                Some("thread-9"),
+                SessionStartMode::New,
+                &["/workspace/shared-lib"],
+            ),
+            "codex resume -s danger-full-access -c 'sandbox_workspace_write.writable_roots=[\"/workspace/shared-lib\"]' 'thread-9'"
+        );
+        assert_eq!(
+            Tool::Antigravity.default_ai_command_with_extra_dirs(
+                Some("conv-5"),
+                SessionStartMode::New,
+                &["/workspace/shared-lib"],
+            ),
+            "agy --conversation 'conv-5' --add-dir '/workspace/shared-lib'"
+        );
 
-        // Non-Claude tools receive bind mounts + AI_DOCKER_EXTRA_MOUNTS without --add-dir
+        // Codex receives bind mounts + AI_DOCKER_EXTRA_MOUNTS + -s danger-full-access + writable_roots
         let codex_opts = LaunchOptions {
             tool: Tool::Codex,
             resume_session_id: None,
-            ..opts
+            ..opts.clone()
         };
         let (_, codex_args) = prepare_launch_args(&store, &codex_opts, None).unwrap();
         assert!(codex_args.contains(&format!("{}:/workspace/shared-lib", shared.display())));
         assert!(codex_args
             .contains(&"AI_DOCKER_EXTRA_MOUNTS=/workspace/shared-lib:/workspace/docs".into()));
-        assert!(codex_args.contains(&"AI_COMMAND=codex".to_string()));
+        assert!(codex_args.contains(
+            &"AI_COMMAND=codex -s danger-full-access -c 'sandbox_workspace_write.writable_roots=[\"/workspace/shared-lib\",\"/workspace/docs\"]'"
+                .to_string()
+        ));
+
+        // Antigravity receives bind mounts + AI_DOCKER_EXTRA_MOUNTS + repeatable --add-dir
+        let agy_opts = LaunchOptions {
+            tool: Tool::Antigravity,
+            resume_session_id: Some("conv-7".into()),
+            ..opts.clone()
+        };
+        let (_, agy_args) = prepare_launch_args(&store, &agy_opts, None).unwrap();
+        assert!(agy_args.contains(
+            &"AI_COMMAND=agy --conversation 'conv-7' --add-dir '/workspace/shared-lib' --add-dir '/workspace/docs'"
+                .to_string()
+        ));
+
+        // OpenCode receives bind mounts + AI_DOCKER_EXTRA_MOUNTS + OPENCODE_CONFIG_CONTENT allow rules
+        let oc_opts = LaunchOptions {
+            tool: Tool::OpenCode,
+            resume_session_id: None,
+            ..opts
+        };
+        let (_, oc_args) = prepare_launch_args(&store, &oc_opts, None).unwrap();
+        assert!(oc_args.contains(&"AI_COMMAND=opencode".to_string()));
+        let oc_cfg_arg = oc_args
+            .iter()
+            .find_map(|a| a.strip_prefix("OPENCODE_CONFIG_CONTENT="))
+            .expect("expected OPENCODE_CONFIG_CONTENT env var for OpenCode extra mounts");
+        let oc_cfg: Value = serde_json::from_str(oc_cfg_arg).unwrap();
+        assert_eq!(
+            oc_cfg["permission"]["external_directory"]["/workspace/shared-lib"],
+            "allow"
+        );
+        assert_eq!(
+            oc_cfg["permission"]["external_directory"]["/workspace/shared-lib/**"],
+            "allow"
+        );
+        assert_eq!(
+            oc_cfg["permission"]["external_directory"]["/workspace/docs/**"],
+            "allow"
+        );
     }
 }
