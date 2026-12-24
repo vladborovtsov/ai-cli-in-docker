@@ -24,6 +24,10 @@ RUN chmod +x /usr/local/bin/lazygit-install && lazygit-install
 COPY scripts/gh-install /usr/local/bin/gh-install
 RUN chmod +x /usr/local/bin/gh-install && gh-install
 
+# Install uv / uvx (Python package & MCP server runner)
+COPY scripts/uv-install /usr/local/bin/uv-install
+RUN chmod +x /usr/local/bin/uv-install && uv-install
+
 # Install Node.js (LTS) and OpenCode CLI
 RUN curl -fsSL https://deb.nodesource.com/setup_lts.x | bash - && \
     apt-install --no-install-recommends nodejs && \

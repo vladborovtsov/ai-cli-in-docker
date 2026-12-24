@@ -10,7 +10,7 @@ While many AI tools (such as Claude Code) implement internal sandboxing mechanis
 #### 2. Host System Hygiene
 AI CLIs bring heavy, fast-moving runtime dependencies (Node.js versions, Python packages, CLI updaters, auxiliary utilities).
 * **Version Isolation**: Run Claude Code, OpenAI Codex, OpenCode, and Google Antigravity CLI side by side without conflicting runtimes or polluting global host `npm` / `pip` environments.
-* **Consistent Tooling**: Every container includes a predictable Linux environment (`git >= 2.45` with reftable support, `gh`, `lazygit`, `tmux`, `htop`, `jq`, `bat`) plus optional per-repo `.ai-docker/autoexec.sh` bootstrapping.
+* **Consistent Tooling**: Every container includes a predictable Linux environment (`git >= 2.45` with reftable support, `gh`, `uv`/`uvx`, `lazygit`, `tmux`, `htop`, `jq`, `bat`) plus optional per-repo `.ai-docker/autoexec.sh` bootstrapping.
 
 #### 3. Unified Multi-Tool Workspace & External Session Tracking
 Managing multiple concurrent AI agents across terminal tabs quickly gets messy. `ai-docker` pairs container isolation with a single cross-platform Rust CLI & 4-tab TUI:

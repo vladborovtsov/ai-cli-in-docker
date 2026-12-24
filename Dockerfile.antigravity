@@ -22,6 +22,10 @@ RUN chmod +x /usr/local/bin/lazygit-install && lazygit-install
 COPY scripts/gh-install /usr/local/bin/gh-install
 RUN chmod +x /usr/local/bin/gh-install && gh-install
 
+# Install uv / uvx (Python package & MCP server runner)
+COPY scripts/uv-install /usr/local/bin/uv-install
+RUN chmod +x /usr/local/bin/uv-install && uv-install
+
 # Install the Antigravity CLI tool
 RUN curl -fsSL https://antigravity.google/cli/install.sh | bash
 

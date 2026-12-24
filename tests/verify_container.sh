@@ -12,7 +12,7 @@ fi
 echo "=== Verifying Container Setup for: $TOOL_NAME ==="
 
 # Check common terminal utilities
-for cmd in git tmux htop lazygit gh start-tmux-layout; do
+for cmd in git tmux htop lazygit gh uv uvx start-tmux-layout; do
   if command -v "$cmd" >/dev/null 2>&1; then
     echo "✔ Utility '$cmd' is installed and accessible."
   else
@@ -20,6 +20,9 @@ for cmd in git tmux htop lazygit gh start-tmux-layout; do
     exit 1
   fi
 done
+
+echo "✔ uv version: $(uv --version)"
+echo "✔ uvx version: $(uvx --version)"
 
 # Verify git version >= 2.45 and reftable ref backend support
 git_version=$(git --version | awk '{print $3}')

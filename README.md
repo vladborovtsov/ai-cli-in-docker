@@ -16,7 +16,7 @@ Run AI coding CLIs (**Claude Code**, **OpenAI Codex**, **OpenCode**, and **Googl
 
 ## Supported AI CLIs & Docker Images
 
-Each container starts a pre-configured `tmux` workspace (AI CLI, two extra shells, `lazygit`, and `htop`) with `git >= 2.45` (reftable support), `gh` (GitHub CLI), `jq`, and `bat` preinstalled:
+Each container starts a pre-configured `tmux` workspace (AI CLI, two extra shells, `lazygit`, and `htop`) with `git >= 2.45` (reftable support), `gh` (GitHub CLI), `uv`/`uvx`, `jq`, and `bat` preinstalled:
 
 | Tool | Dockerfile | Image Name | Notes |
 | --- | --- | --- | --- |

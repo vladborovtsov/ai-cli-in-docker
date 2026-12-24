@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+echo "Installing uv and uvx into /usr/local/bin..."
+TMP_DIR=$(mktemp -d)
+trap 'rm -rf "${TMP_DIR}"' EXIT
+
+curl -LsSf https://astral.sh/uv/install.sh | env UV_UNMANAGED_INSTALL="${TMP_DIR}" sh
+install -m 0755 "${TMP_DIR}/uv" /usr/local/bin/uv
+install -m 0755 "${TMP_DIR}/uvx" /usr/local/bin/uvx
+
+echo "uv installation complete: $(uv --version)"

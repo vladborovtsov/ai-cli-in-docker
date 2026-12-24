@@ -29,6 +29,10 @@ RUN chmod +x /usr/local/bin/lazygit-install && lazygit-install
 COPY scripts/gh-install /usr/local/bin/gh-install
 RUN chmod +x /usr/local/bin/gh-install && gh-install
 
+# Install uv / uvx (Python package & MCP server runner)
+COPY scripts/uv-install /usr/local/bin/uv-install
+RUN chmod +x /usr/local/bin/uv-install && uv-install
+
 # Install Claude Code using the provided command (remove build-time /root/.claude.json;
 # runtime state is stored in $CLAUDE_CONFIG_DIR/.claude.json inside the mounted /root/.claude dir)
 RUN curl -fsSL https://claude.ai/install.sh | bash && \
