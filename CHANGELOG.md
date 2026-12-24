@@ -17,6 +17,7 @@ All notable changes to `ai-cli-in-docker` (`ai-docker`) are documented in this f
 
 ### Changed
 - **OpenAI Codex Container Sandbox Mode**: Default `codex` launches (new, continue, and resume) now pass `-s danger-full-access` so Codex relies on Docker's container and `:ro` bind-mount isolation instead of failing with `bubblewrap` user-namespace errors inside Docker.
+- **Concise Notification Workspace & Session Labels**: Multi-channel notifications (OS Desktop, OSC 9/777, and `ntfy.sh`) now display the short host directory basename (e.g., `my-repo` instead of `IdeaProjects-my-repo`) and fall back to the first prompt when a session has no custom title or slug, matching Tab 4 terminal tab chips.
 
 ---
 

@@ -230,6 +230,71 @@ fn title_prefix(opts: &NotificationOptions) -> &str {
     }
 }
 
+const MAX_NOTIFY_SESSION_NAME_CHARS: usize = 60;
+
+fn last_path_segment(raw: &str) -> Option<&str> {
+    raw.trim().rsplit(['/', '\\']).find(|seg| !seg.is_empty())
+}
+
+/// Short directory basename matching Tab 4's `terminal_tab_dir_name`
+/// (prefers `host_workspace` / live container host path over dashed container mount names).
+fn notification_workspace_name(sess: &AiSession) -> String {
+    if let Some(host_ws) = &sess.host_workspace {
+        if let Some(name) = last_path_segment(&host_ws.to_string_lossy()) {
+            return name.to_string();
+        }
+    }
+    if let Some(ctr_ws) = sess
+        .live_container
+        .as_ref()
+        .and_then(|c| c.workspace.as_deref())
+    {
+        if let Some(name) = last_path_segment(ctr_ws) {
+            return name.to_string();
+        }
+    }
+    sess.workspace_name.clone()
+}
+
+/// Human-friendly conversation label matching Tab 4's `terminal_tab_meta`
+/// (`custom_title` -> `slug` -> compact `first_prompt`/`last_prompt` -> short session ID).
+fn notification_session_name(sess: &AiSession) -> String {
+    let raw = sess
+        .custom_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            sess.slug
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            sess.first_prompt
+                .as_deref()
+                .or(sess.last_prompt.as_deref())
+                .map(|p| p.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|v| !v.is_empty())
+        })
+        .unwrap_or_else(|| sess.display_session_name());
+
+    let mut chars = raw.chars();
+    let truncated: String = chars.by_ref().take(MAX_NOTIFY_SESSION_NAME_CHARS).collect();
+    if chars.next().is_some() {
+        let mut out: String = truncated
+            .chars()
+            .take(MAX_NOTIFY_SESSION_NAME_CHARS.saturating_sub(1))
+            .collect();
+        out.push('…');
+        out
+    } else {
+        truncated
+    }
+}
+
 fn build_permission_payload(
     opts: &NotificationOptions,
     sess: &AiSession,
@@ -239,8 +304,8 @@ fn build_permission_payload(
     let prefix = title_prefix(opts);
     let subject_tool = tool.unwrap_or("Approval");
     let title = format!("{prefix} · PERM: {subject_tool}");
-    let ws = &sess.workspace_name;
-    let sess_name = sess.display_session_name();
+    let ws = notification_workspace_name(sess);
+    let sess_name = notification_session_name(sess);
     let msg_part = message
         .map(|m| m.trim())
         .filter(|m| !m.is_empty())
@@ -264,8 +329,8 @@ fn build_permission_payload(
 fn build_ready_payload(opts: &NotificationOptions, sess: &AiSession) -> NotificationPayload {
     let prefix = title_prefix(opts);
     let title = format!("{prefix} · Ready");
-    let ws = &sess.workspace_name;
-    let sess_name = sess.display_session_name();
+    let ws = notification_workspace_name(sess);
+    let sess_name = notification_session_name(sess);
     let body = format!(
         "[{} · {ws}] ({}) {sess_name}: finished turn, waiting for input",
         sess.tool.badge(),
@@ -821,5 +886,42 @@ mod tests {
         assert!(cfg.contains("header = \"Title: ai-docker · \\\"PERM\\\"Line2\"\n"));
         assert!(cfg.contains("header = \"Priority: high\"\n"));
         assert!(cfg.contains("header = \"Authorization: Bearer tk_abc\"\n"));
+    }
+
+    #[test]
+    fn notifications_use_short_workspace_basename_and_prompt_fallback_like_tab4() {
+        let opts = NotificationOptions::default();
+        let mut sess = live_sess("c9", SessionState::WaitingForInput);
+        sess.workspace_name = "IdeaProjects-ClientA-my-service".into();
+        sess.host_workspace = Some(std::path::PathBuf::from(
+            "/Users/dev/IdeaProjects/ClientA/my-service",
+        ));
+        sess.custom_title = None;
+        sess.slug = None;
+        sess.first_prompt = Some("  Investigate   token\nrefresh race  ".into());
+
+        let ready = build_ready_payload(&opts, &sess);
+        assert!(
+            ready
+                .body
+                .contains("[CLAUDE · my-service] (work) Investigate token refresh race:"),
+            "unexpected ready body: {}",
+            ready.body
+        );
+        assert!(!ready.body.contains("IdeaProjects-ClientA"));
+
+        let perm = build_permission_payload(&opts, &sess, Some("Bash"), Some("Run tests"));
+        assert!(
+            perm.body
+                .contains("[CLAUDE · my-service] (work) Investigate token refresh race:"),
+            "unexpected perm body: {}",
+            perm.body
+        );
+
+        // Falls back to live_container.workspace basename when host_workspace is None
+        sess.host_workspace = None;
+        sess.live_container.as_mut().unwrap().workspace =
+            Some("C:\\Users\\dev\\Work\\nested-repo".into());
+        assert_eq!(notification_workspace_name(&sess), "nested-repo");
     }
 }
