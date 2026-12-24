@@ -126,7 +126,17 @@ fn end_to_end_cli_profiles_hooks_sessions_and_dry_run_launch() {
     assert!(table_text.contains("Rust Tracker Migration"));
     assert!(table_text.contains("Add Rust session tracking"));
 
-    // 4. Verify `ai-docker launch claude-auto --resume sess-42 --ssh --dry-run`
+    // 4. Seed a legacy claude.json and verify `ai-docker launch claude-auto --resume sess-42 --ssh --dry-run`
+    // migrates it to .claude.json and passes CLAUDE_CONFIG_DIR=/root/.claude without symlinking.
+    let claude_cfg_dir = home
+        .join(".ai-docker-profiles")
+        .join("work")
+        .join("claude-docker-config");
+    fs::write(
+        claude_cfg_dir.join("claude.json"),
+        r#"{"mcpServers":{"jira":{"command":"uvx"}}}"#,
+    )
+    .unwrap();
     let launch_out = bin_with_home(home)
         .args([
             "--workspace",
@@ -149,8 +159,15 @@ fn end_to_end_cli_profiles_hooks_sessions_and_dry_run_launch() {
     assert!(cmd_str.contains("ai-docker.managed=true"));
     assert!(cmd_str.contains("ai-docker.profile=work"));
     assert!(cmd_str.contains("ai-docker.session-id=sess-42"));
+    assert!(cmd_str.contains("CLAUDE_CONFIG_DIR=/root/.claude"));
+    assert!(!cmd_str.contains("/root/.claude.json"));
     assert!(cmd_str.contains("claude --permission-mode auto --resume 'sess-42'"));
     assert!(cmd_str.contains("SSH_AUTH_SOCK="));
+    assert!(!claude_cfg_dir.join("claude.json").exists());
+    assert_eq!(
+        fs::read_to_string(claude_cfg_dir.join(".claude.json")).unwrap(),
+        r#"{"mcpServers":{"jira":{"command":"uvx"}}}"#
+    );
 
     // 5. Uninstall hooks cleanly
     let uninstall_out = bin_with_home(home)

@@ -807,14 +807,11 @@ pub fn build_docker_run_args(
     }
 
     // Tool-specific config mounts
-    let (container_config_dir, extra_link_cmd) = match opts.tool {
+    let container_config_dir = match opts.tool {
         Tool::Claude | Tool::ClaudeAuto | Tool::ClaudeDangerous => {
             args.push("-v".into());
             args.push(format!("{}:/root/.claude", paths.claude_config.display()));
-            (
-                "/root/.claude",
-                "ln -sf /root/.claude/claude.json /root/.claude.json; start-tmux-layout",
-            )
+            "/root/.claude"
         }
         Tool::Antigravity => {
             args.push("-v".into());
@@ -822,12 +819,12 @@ pub fn build_docker_run_args(
                 "{}:/root/.gemini",
                 paths.antigravity_config.display()
             ));
-            ("/root/.gemini", "start-tmux-layout")
+            "/root/.gemini"
         }
         Tool::Codex => {
             args.push("-v".into());
             args.push(format!("{}:/root/.codex", paths.codex_config.display()));
-            ("/root/.codex", "start-tmux-layout")
+            "/root/.codex"
         }
         Tool::OpenCode => {
             args.push("-v".into());
@@ -837,7 +834,7 @@ pub fn build_docker_run_args(
                 "{}:/root/.config/opencode",
                 paths.opencode_config.display()
             ));
-            ("/root/.config/opencode", "start-tmux-layout")
+            "/root/.config/opencode"
         }
     };
 
@@ -904,6 +901,14 @@ pub fn build_docker_run_args(
         ));
     }
 
+    if matches!(
+        opts.tool,
+        Tool::Claude | Tool::ClaudeAuto | Tool::ClaudeDangerous
+    ) {
+        args.push("-e".into());
+        args.push("CLAUDE_CONFIG_DIR=/root/.claude".into());
+    }
+
     if opts.tool == Tool::OpenCode {
         args.push("-e".into());
         args.push("PATH=/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin".into());
@@ -918,7 +923,7 @@ pub fn build_docker_run_args(
     args.push(format!(
         "if [ -f \"{container_config_dir}/.gitconfig\" ]; then ln -sf \"{container_config_dir}/.gitconfig\" /root/.gitconfig; fi; \
          if [ -f \"{container_config_dir}/.gitconfig_xdg\" ]; then mkdir -p /root/.config/git && ln -sf \"{container_config_dir}/.gitconfig_xdg\" /root/.config/git/config; fi; \
-         {extra_link_cmd}"
+         start-tmux-layout"
     ));
 
     args
@@ -1366,6 +1371,10 @@ mod tests {
         assert!(args.contains(&format!("{LABEL_SESSION_ID}=sess-abc-123")));
         assert!(args.contains(&format!("{LABEL_SSH}=true")));
         assert!(args.contains(&"SSH_AUTH_SOCK=/run/host-services/ssh-auth.sock".to_string()));
+        assert!(args.contains(&"CLAUDE_CONFIG_DIR=/root/.claude".to_string()));
+        assert!(!args
+            .iter()
+            .any(|a| a.contains("/root/.claude.json") || a.contains("claude.json")));
         assert!(args
             .iter()
             .any(|a| a == "AI_COMMAND=claude --permission-mode auto --resume 'sess-abc-123'"));
@@ -1762,6 +1771,7 @@ other-repo\tlatest\t2026-12-14 12:00:00 +0100 CET
             &"AI_COMMAND=codex -s danger-full-access -c 'sandbox_workspace_write.writable_roots=[\"/workspace/shared-lib\",\"/workspace/docs\"]'"
                 .to_string()
         ));
+        assert!(!codex_args.contains(&"CLAUDE_CONFIG_DIR=/root/.claude".to_string()));
 
         // Antigravity receives bind mounts + AI_DOCKER_EXTRA_MOUNTS + repeatable --add-dir
         let agy_opts = LaunchOptions {

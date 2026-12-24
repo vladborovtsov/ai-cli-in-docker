@@ -685,11 +685,7 @@ impl ProfileStore {
                     .with_context(|| format!("Failed to create {}", env_file.display()))?;
             }
         }
-        let claude_json = paths.claude_config.join("claude.json");
-        if !claude_json.exists() {
-            fs::File::create(&claude_json)
-                .with_context(|| format!("Failed to create {}", claude_json.display()))?;
-        }
+        migrate_legacy_claude_json(&paths.claude_config)?;
         fs::create_dir_all(&paths.gh_config)?;
         fs::create_dir_all(&paths.opencode_local)?;
         fs::create_dir_all(&paths.opencode_config)?;
@@ -1261,6 +1257,46 @@ fn upsert_kv_map(path: &Path, key: &str, value: &str) -> Result<()> {
     write_lines_atomic(path, &lines)
 }
 
+fn file_has_non_whitespace_bytes(path: &Path) -> Result<bool> {
+    let bytes = fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
+    Ok(bytes.iter().any(|b| !b.is_ascii_whitespace()))
+}
+
+/// Migrates legacy `claude-docker-config/claude.json` (used with the old `/root/.claude.json`
+/// symlink) to `claude-docker-config/.claude.json`, which Claude Code reads and writes atomically
+/// directly inside the bind mount when `CLAUDE_CONFIG_DIR=/root/.claude` is set.
+/// Empty legacy placeholders are removed; existing non-empty `.claude.json` files are untouched.
+fn migrate_legacy_claude_json(claude_config_dir: &Path) -> Result<()> {
+    let legacy = claude_config_dir.join("claude.json");
+    if !legacy.is_file() {
+        return Ok(());
+    }
+
+    if !file_has_non_whitespace_bytes(&legacy)? {
+        fs::remove_file(&legacy)
+            .with_context(|| format!("Failed to remove empty {}", legacy.display()))?;
+        return Ok(());
+    }
+
+    let target = claude_config_dir.join(".claude.json");
+    if target.exists() {
+        if !target.is_file() || file_has_non_whitespace_bytes(&target)? {
+            return Ok(());
+        }
+        // Remove empty placeholder target first so `fs::rename` succeeds on Windows too.
+        fs::remove_file(&target)
+            .with_context(|| format!("Failed to remove empty {}", target.display()))?;
+    }
+
+    fs::rename(&legacy, &target).with_context(|| {
+        format!(
+            "Failed to migrate {} to {}",
+            legacy.display(),
+            target.display()
+        )
+    })
+}
+
 fn write_str_atomic(path: &Path, body: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -1584,5 +1620,73 @@ mod tests {
         }"#;
         let decoded: SuspendedSession = serde_json::from_str(legacy_json).unwrap();
         assert!(decoded.extra_mounts.is_empty());
+    }
+
+    #[test]
+    fn ensure_profile_dirs_migrates_legacy_claude_json_safely() {
+        let tmp = TempDir::new().unwrap();
+        let home = resolve_path(tmp.path());
+        let store = ProfileStore::with_home(home);
+
+        // 1. Fresh profile does not create an empty 0-byte claude.json or .claude.json placeholder
+        let fresh = store.ensure_profile_dirs("fresh").unwrap();
+        assert!(!fresh.claude_config.join("claude.json").exists());
+        assert!(!fresh.claude_config.join(".claude.json").exists());
+
+        // 2. Empty/whitespace legacy claude.json placeholder is cleaned up without creating .claude.json
+        let empty_paths = store.profile_paths("empty_legacy");
+        fs::create_dir_all(&empty_paths.claude_config).unwrap();
+        fs::write(empty_paths.claude_config.join("claude.json"), "   \n").unwrap();
+        store.ensure_profile_dirs("empty_legacy").unwrap();
+        assert!(!empty_paths.claude_config.join("claude.json").exists());
+        assert!(!empty_paths.claude_config.join(".claude.json").exists());
+
+        // 3. Non-empty legacy claude.json is moved to .claude.json
+        let legacy_paths = store.profile_paths("legacy");
+        fs::create_dir_all(&legacy_paths.claude_config).unwrap();
+        let legacy_payload = r#"{"mcpServers":{"jira":{"command":"uvx"}}}"#;
+        fs::write(
+            legacy_paths.claude_config.join("claude.json"),
+            legacy_payload,
+        )
+        .unwrap();
+        store.ensure_profile_dirs("legacy").unwrap();
+        assert!(!legacy_paths.claude_config.join("claude.json").exists());
+        assert_eq!(
+            fs::read_to_string(legacy_paths.claude_config.join(".claude.json")).unwrap(),
+            legacy_payload
+        );
+
+        // 4. Non-empty legacy claude.json replaces an empty .claude.json placeholder
+        let empty_target = store.profile_paths("empty_target");
+        fs::create_dir_all(&empty_target.claude_config).unwrap();
+        fs::write(
+            empty_target.claude_config.join("claude.json"),
+            legacy_payload,
+        )
+        .unwrap();
+        fs::write(empty_target.claude_config.join(".claude.json"), "").unwrap();
+        store.ensure_profile_dirs("empty_target").unwrap();
+        assert!(!empty_target.claude_config.join("claude.json").exists());
+        assert_eq!(
+            fs::read_to_string(empty_target.claude_config.join(".claude.json")).unwrap(),
+            legacy_payload
+        );
+
+        // 5. Existing non-empty .claude.json is never overwritten
+        let both = store.profile_paths("both");
+        fs::create_dir_all(&both.claude_config).unwrap();
+        let existing_target = r#"{"mcpServers":{"new":{"url":"https://example.com"}}}"#;
+        fs::write(both.claude_config.join("claude.json"), legacy_payload).unwrap();
+        fs::write(both.claude_config.join(".claude.json"), existing_target).unwrap();
+        store.ensure_profile_dirs("both").unwrap();
+        assert_eq!(
+            fs::read_to_string(both.claude_config.join(".claude.json")).unwrap(),
+            existing_target
+        );
+        assert_eq!(
+            fs::read_to_string(both.claude_config.join("claude.json")).unwrap(),
+            legacy_payload
+        );
     }
 }

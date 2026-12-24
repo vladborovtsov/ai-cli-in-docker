@@ -313,7 +313,7 @@ Then open a new terminal (or run `unset -f ai-docker` / restart PowerShell), con
 
 Each profile isolates auth, configs, recents, and tool env files under `~/.ai-docker-profiles/<profile>/`:
 
-- **Claude Code**: `~/.ai-docker-profiles/<profile>/claude-docker-config` → `/root/.claude` (`/root/.claude.json` symlinked to `/root/.claude/claude.json`)
+- **Claude Code**: `~/.ai-docker-profiles/<profile>/claude-docker-config` → `/root/.claude` (sets `CLAUDE_CONFIG_DIR=/root/.claude` so `.claude.json`, MCP servers, credentials, settings, and sessions persist directly inside the mount without symlinks)
 - **Antigravity CLI**: `~/.ai-docker-profiles/<profile>/antigravity-cli-docker-config` → `/root/.gemini`
 - **OpenAI Codex**: `~/.ai-docker-profiles/<profile>/codex-docker-config` → `/root/.codex`
 - **OpenCode**: `~/.ai-docker-profiles/<profile>/opencode-docker/local` → `/root/.local`, `.../config` → `/root/.config/opencode`, `.../docker-env.env`
