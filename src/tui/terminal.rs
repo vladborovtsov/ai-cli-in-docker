@@ -1,18 +1,49 @@
 use crate::docker::build_attach_pty_args;
 use anyhow::{Context, Result};
+use base64::Engine;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 pub const DEFAULT_PTY_ROWS: u16 = 30;
 pub const DEFAULT_PTY_COLS: u16 = 100;
 pub const DEFAULT_PTY_SCROLLBACK_LEN: usize = 10_000;
+pub const MAX_OSC52_BASE64_BYTES: usize = 8 * 1024 * 1024;
 const LOCAL_WHEEL_SCROLL_LINES: isize = 3;
 const PTY_WRITE_CHUNK_BYTES: usize = 4096;
+
+/// Viewport-relative `(row, col)` coordinate (`0`-based) for native `vt100` drag selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SelectionPoint {
+    pub row: u16,
+    pub col: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalSelection {
+    pub anchor: SelectionPoint,
+    pub focus: SelectionPoint,
+    pub dragging: bool,
+}
+
+impl TerminalSelection {
+    pub fn normalized_range(&self) -> (SelectionPoint, SelectionPoint) {
+        if self.anchor <= self.focus {
+            (self.anchor, self.focus)
+        } else {
+            (self.focus, self.anchor)
+        }
+    }
+}
+
+pub fn selection_contains(start: SelectionPoint, end: SelectionPoint, row: u16, col: u16) -> bool {
+    let pt = SelectionPoint { row, col };
+    pt >= start && pt <= end
+}
 
 /// An interactive embedded PTY session attached to a running Docker container (`docker exec -it ... tmux attach`).
 /// Dropping `EmbeddedTerminal` closes only the host-side `docker exec` client, leaving the detached
@@ -30,6 +61,10 @@ pub struct EmbeddedTerminal {
     pub exit_code: Option<u32>,
     master: Box<dyn MasterPty + Send>,
     input_tx: Option<Sender<Vec<u8>>>,
+    clipboard_tx: Sender<String>,
+    clipboard_rx: Receiver<String>,
+    active_mouse_button: Option<MouseButton>,
+    selection: Option<TerminalSelection>,
     child: Option<Box<dyn Child + Send + Sync>>,
     _reader_handle: Option<JoinHandle<()>>,
     _writer_handle: Option<JoinHandle<()>>,
@@ -134,18 +169,25 @@ impl EmbeddedTerminal {
         let exited_bg = Arc::clone(&exited);
         let dirty = Arc::new(AtomicBool::new(true));
         let dirty_bg = Arc::clone(&dirty);
+        let (clipboard_tx, clipboard_rx) = mpsc::channel::<String>();
+        let clipboard_tx_bg = clipboard_tx.clone();
 
         let reader_handle = thread::Builder::new()
             .name(format!("ai-docker-pty-{id}"))
             .spawn(move || {
                 let mut buf = [0u8; 4096];
+                let mut osc52 = Osc52Extractor::default();
+                let mut filtered = Vec::with_capacity(4096);
                 let mut acs = AcsTranslator::default();
                 let mut translated = Vec::with_capacity(4096);
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            acs.translate(&buf[..n], &mut translated);
+                            osc52.process(&buf[..n], &mut filtered, |copied| {
+                                let _ = clipboard_tx_bg.send(copied);
+                            });
+                            acs.translate(&filtered, &mut translated);
                             if let Ok(mut p) = parser_bg.lock() {
                                 p.process(&translated);
                             }
@@ -172,6 +214,10 @@ impl EmbeddedTerminal {
             exit_code: None,
             master: pair.master,
             input_tx: Some(input_tx),
+            clipboard_tx,
+            clipboard_rx,
+            active_mouse_button: None,
+            selection: None,
             child: Some(child),
             _reader_handle: reader_handle,
             _writer_handle: writer_handle,
@@ -186,6 +232,7 @@ impl EmbeddedTerminal {
             return;
         }
         self.last_size = (rows, cols);
+        self.clear_selection();
         let _ = self.master.resize(PtySize {
             rows,
             cols,
@@ -200,6 +247,25 @@ impl EmbeddedTerminal {
 
     pub fn take_dirty(&self) -> bool {
         self.dirty.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn drain_clipboard_copies(&self) -> Vec<String> {
+        let mut items = Vec::new();
+        while let Ok(text) = self.clipboard_rx.try_recv() {
+            items.push(text);
+        }
+        items
+    }
+
+    pub fn active_selection(&self) -> Option<(SelectionPoint, SelectionPoint)> {
+        let sel = self.selection?;
+        (sel.anchor != sel.focus).then(|| sel.normalized_range())
+    }
+
+    pub fn clear_selection(&mut self) {
+        if self.selection.take().is_some() {
+            self.dirty.store(true, Ordering::Release);
+        }
     }
 
     pub fn application_cursor(&self) -> bool {
@@ -240,6 +306,7 @@ impl EmbeddedTerminal {
     }
 
     pub fn scroll_scrollback(&mut self, delta_lines: isize) {
+        self.clear_selection();
         if let Ok(mut p) = self.parser.lock() {
             let current = p.screen().scrollback();
             let next = if delta_lines >= 0 {
@@ -276,6 +343,7 @@ impl EmbeddedTerminal {
         if self.is_exited() {
             return;
         }
+        self.clear_selection();
         self.reset_scrollback();
         let app_cursor = self.application_cursor();
         if let Some(bytes) = key_event_to_bytes(key, app_cursor) {
@@ -289,6 +357,7 @@ impl EmbeddedTerminal {
         if self.is_exited() || text.is_empty() {
             return;
         }
+        self.clear_selection();
         self.reset_scrollback();
         let bracketed = self.bracketed_paste();
         let bytes = paste_text_to_bytes(text, bracketed);
@@ -297,7 +366,9 @@ impl EmbeddedTerminal {
 
     /// Routes a host mouse event into the embedded PTY viewport.
     /// When the child (`tmux` / Claude / `htop`) has mouse tracking active, encodes and forwards
-    /// the event with viewport-relative coordinates; otherwise scrolls the local `vt100` buffer.
+    /// the event with viewport-relative coordinates (clamping drags/releases that drift outside the
+    /// viewport so `tmux` copy-mode finishes cleanly); otherwise supports wheel scrollback and
+    /// native `vt100` drag-to-select with automatic clipboard copy on mouse release.
     pub fn handle_mouse(
         &mut self,
         mouse: MouseEvent,
@@ -306,19 +377,47 @@ impl EmbeddedTerminal {
         viewport_w: u16,
         viewport_h: u16,
     ) {
-        if mouse.column < viewport_x
-            || mouse.row < viewport_y
-            || mouse.column >= viewport_x.saturating_add(viewport_w)
-            || mouse.row >= viewport_y.saturating_add(viewport_h)
-        {
+        if viewport_w == 0 || viewport_h == 0 {
+            return;
+        }
+        let max_col = viewport_x.saturating_add(viewport_w - 1);
+        let max_row = viewport_y.saturating_add(viewport_h - 1);
+        let inside = mouse.column >= viewport_x
+            && mouse.row >= viewport_y
+            && mouse.column <= max_col
+            && mouse.row <= max_row;
+
+        let col = mouse.column.clamp(viewport_x, max_col) - viewport_x;
+        let row = mouse.row.clamp(viewport_y, max_row) - viewport_y;
+
+        let is_active_drag_or_release = match mouse.kind {
+            MouseEventKind::Down(b) => {
+                if !inside {
+                    self.clear_selection();
+                    return;
+                }
+                self.active_mouse_button = Some(b);
+                false
+            }
+            MouseEventKind::Drag(b) => self.active_mouse_button == Some(b),
+            MouseEventKind::Up(b) => {
+                let was_active = self.active_mouse_button == Some(b);
+                if was_active {
+                    self.active_mouse_button = None;
+                }
+                was_active
+            }
+            _ => false,
+        };
+
+        if !inside && !is_active_drag_or_release {
             return;
         }
 
-        let col = mouse.column - viewport_x;
-        let row = mouse.row - viewport_y;
         let (mode, encoding) = self.mouse_protocol();
 
         if mode != vt100::MouseProtocolMode::None {
+            self.clear_selection();
             if self.is_exited() {
                 return;
             }
@@ -331,6 +430,46 @@ impl EmbeddedTerminal {
         match mouse.kind {
             MouseEventKind::ScrollUp => self.scroll_scrollback(LOCAL_WHEEL_SCROLL_LINES),
             MouseEventKind::ScrollDown => self.scroll_scrollback(-LOCAL_WHEEL_SCROLL_LINES),
+            MouseEventKind::Down(MouseButton::Left) => {
+                let pt = SelectionPoint { row, col };
+                self.selection = Some(TerminalSelection {
+                    anchor: pt,
+                    focus: pt,
+                    dragging: true,
+                });
+                self.dirty.store(true, Ordering::Release);
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(sel) = &mut self.selection {
+                    if sel.dragging {
+                        let pt = SelectionPoint { row, col };
+                        if sel.focus != pt {
+                            sel.focus = pt;
+                            self.dirty.store(true, Ordering::Release);
+                        }
+                    }
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if let Some(mut sel) = self.selection.take() {
+                    if sel.dragging {
+                        sel.focus = SelectionPoint { row, col };
+                        if sel.anchor != sel.focus {
+                            let (start, end) = sel.normalized_range();
+                            let extracted = self
+                                .parser
+                                .lock()
+                                .ok()
+                                .map(|p| extract_screen_selection(p.screen(), start, end))
+                                .unwrap_or_default();
+                            if !extracted.is_empty() {
+                                let _ = self.clipboard_tx.send(extracted);
+                            }
+                        }
+                    }
+                    self.dirty.store(true, Ordering::Release);
+                }
+            }
             _ => {}
         }
     }
@@ -627,6 +766,298 @@ fn f_key_bytes(n: u8, mod_param: u8) -> Option<Vec<u8>> {
         }
         _ => None,
     }
+}
+
+/// Extracts text from `vt100::Screen` across the inclusive `(start..=end)` viewport cell range.
+/// Joins soft-wrapped lines without synthetic newlines, skips wide-character continuation cells,
+/// and trims trailing empty/padding cells cleanly.
+pub fn extract_screen_selection(
+    screen: &vt100::Screen,
+    start: SelectionPoint,
+    end: SelectionPoint,
+) -> String {
+    let (rows, cols) = screen.size();
+    if rows == 0 || cols == 0 {
+        return String::new();
+    }
+    let (start, end) = if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    let sr = start.row.min(rows - 1);
+    let er = end.row.min(rows - 1);
+    let sc = start.col.min(cols - 1);
+    let ec = end.col.min(cols - 1);
+
+    let mut out = String::new();
+    for r in sr..=er {
+        let mut c_start = if r == sr { sc } else { 0 };
+        let c_end = if r == er { ec } else { cols - 1 };
+        if c_start > 0
+            && screen
+                .cell(r, c_start)
+                .is_some_and(vt100::Cell::is_wide_continuation)
+        {
+            c_start -= 1;
+        }
+
+        let mut line = String::new();
+        let mut last_non_empty_byte_len = 0usize;
+        for c in c_start..=c_end {
+            let Some(cell) = screen.cell(r, c) else {
+                continue;
+            };
+            if cell.is_wide_continuation() {
+                continue;
+            }
+            let text = cell.contents();
+            if text.is_empty() {
+                line.push(' ');
+            } else {
+                line.push_str(&text);
+                last_non_empty_byte_len = line.len();
+            }
+        }
+
+        let wrapped = r < er && screen.row_wrapped(r);
+        if wrapped {
+            out.push_str(&line);
+        } else if r < er {
+            out.push_str(line[..last_non_empty_byte_len].trim_end_matches(' '));
+            out.push('\n');
+        } else {
+            let sliced = &line[..last_non_empty_byte_len];
+            if c_end == cols - 1 {
+                out.push_str(sliced.trim_end_matches(' '));
+            } else {
+                out.push_str(sliced);
+            }
+        }
+    }
+
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Osc52State {
+    #[default]
+    Normal,
+    Esc,
+    OscPrefix,
+    PassthroughOsc,
+    PassthroughOscEsc,
+    Osc52Payload,
+    Osc52Esc,
+}
+
+/// Streaming filter that intercepts XTerm OSC 52 clipboard-write sequences
+/// (`ESC ] 52 ; <selection> ; <base64> (BEL | ST)`) from container PTY output before
+/// `vt100::Parser` discards them, while passing all non-52 OSC and normal bytes untouched.
+#[derive(Debug, Default)]
+pub(crate) struct Osc52Extractor {
+    state: Osc52State,
+    prefix: [u8; 3],
+    prefix_len: usize,
+    payload: Vec<u8>,
+    overflow: bool,
+}
+
+impl Osc52Extractor {
+    pub fn process<F>(&mut self, input: &[u8], out: &mut Vec<u8>, mut on_copy: F)
+    where
+        F: FnMut(String),
+    {
+        out.clear();
+        out.reserve(input.len());
+
+        for &b in input {
+            match self.state {
+                Osc52State::Normal => {
+                    if b == 0x1b {
+                        self.state = Osc52State::Esc;
+                    } else {
+                        out.push(b);
+                    }
+                }
+                Osc52State::Esc => match b {
+                    b']' => {
+                        self.prefix_len = 0;
+                        self.state = Osc52State::OscPrefix;
+                    }
+                    0x1b => {
+                        out.push(0x1b);
+                    }
+                    _ => {
+                        out.push(0x1b);
+                        out.push(b);
+                        self.state = Osc52State::Normal;
+                    }
+                },
+                Osc52State::OscPrefix => {
+                    const TARGET: &[u8; 3] = b"52;";
+                    if b == 0x07 || b == 0x18 || b == 0x1a {
+                        out.push(0x1b);
+                        out.push(b']');
+                        out.extend_from_slice(&self.prefix[..self.prefix_len]);
+                        out.push(b);
+                        self.prefix_len = 0;
+                        self.state = Osc52State::Normal;
+                    } else if b == 0x1b {
+                        out.push(0x1b);
+                        out.push(b']');
+                        out.extend_from_slice(&self.prefix[..self.prefix_len]);
+                        self.prefix_len = 0;
+                        self.state = Osc52State::Esc;
+                    } else if b == TARGET[self.prefix_len] {
+                        self.prefix[self.prefix_len] = b;
+                        self.prefix_len += 1;
+                        if self.prefix_len == TARGET.len() {
+                            self.prefix_len = 0;
+                            self.payload.clear();
+                            self.overflow = false;
+                            self.state = Osc52State::Osc52Payload;
+                        }
+                    } else {
+                        out.push(0x1b);
+                        out.push(b']');
+                        out.extend_from_slice(&self.prefix[..self.prefix_len]);
+                        out.push(b);
+                        self.prefix_len = 0;
+                        self.state = Osc52State::PassthroughOsc;
+                    }
+                }
+                Osc52State::PassthroughOsc => match b {
+                    0x07 | 0x18 | 0x1a => {
+                        out.push(b);
+                        self.state = Osc52State::Normal;
+                    }
+                    0x1b => {
+                        self.state = Osc52State::PassthroughOscEsc;
+                    }
+                    _ => out.push(b),
+                },
+                Osc52State::PassthroughOscEsc => match b {
+                    b'\\' => {
+                        out.push(0x1b);
+                        out.push(b'\\');
+                        self.state = Osc52State::Normal;
+                    }
+                    b']' => {
+                        self.prefix_len = 0;
+                        self.state = Osc52State::OscPrefix;
+                    }
+                    0x1b => {
+                        out.push(0x1b);
+                    }
+                    _ => {
+                        out.push(0x1b);
+                        out.push(b);
+                        self.state = Osc52State::Normal;
+                    }
+                },
+                Osc52State::Osc52Payload => match b {
+                    0x07 => {
+                        self.finish_payload(&mut on_copy);
+                        self.state = Osc52State::Normal;
+                    }
+                    0x1b => {
+                        self.state = Osc52State::Osc52Esc;
+                    }
+                    0x18 | 0x1a => {
+                        self.payload.clear();
+                        self.overflow = false;
+                        self.state = Osc52State::Normal;
+                    }
+                    _ => {
+                        if !self.overflow {
+                            if self.payload.len() < MAX_OSC52_BASE64_BYTES + 64 {
+                                self.payload.push(b);
+                            } else {
+                                self.overflow = true;
+                                self.payload.clear();
+                            }
+                        }
+                    }
+                },
+                Osc52State::Osc52Esc => match b {
+                    b'\\' => {
+                        self.finish_payload(&mut on_copy);
+                        self.state = Osc52State::Normal;
+                    }
+                    b']' => {
+                        self.payload.clear();
+                        self.overflow = false;
+                        self.prefix_len = 0;
+                        self.state = Osc52State::OscPrefix;
+                    }
+                    0x1b => {
+                        self.payload.clear();
+                        self.overflow = false;
+                        self.state = Osc52State::Esc;
+                    }
+                    _ => {
+                        self.payload.clear();
+                        self.overflow = false;
+                        out.push(0x1b);
+                        out.push(b);
+                        self.state = Osc52State::Normal;
+                    }
+                },
+            }
+        }
+    }
+
+    fn finish_payload<F: FnMut(String)>(&mut self, on_copy: &mut F) {
+        if !self.overflow {
+            if let Some(decoded) = decode_osc52_payload(&self.payload) {
+                on_copy(decoded);
+            }
+        }
+        self.payload.clear();
+        self.overflow = false;
+    }
+}
+
+pub fn decode_osc52_payload(raw: &[u8]) -> Option<String> {
+    let sep = raw.iter().position(|&b| b == b';')?;
+    let target = &raw[..sep];
+    let data = &raw[sep + 1..];
+
+    // Accept empty target (tmux emits `OSC 52 ; ; <b64> BEL`) and standard XTerm clipboard targets.
+    if !target
+        .iter()
+        .all(|b| matches!(b, b'c' | b'p' | b'q' | b's' | b'0'..=b'7'))
+    {
+        return None;
+    }
+
+    let cleaned: Vec<u8> = data
+        .iter()
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    // Never allow containers to read the host clipboard (`?`) or wipe it with empty payloads.
+    if cleaned.is_empty() || cleaned == b"?" || cleaned.len() > MAX_OSC52_BASE64_BYTES {
+        return None;
+    }
+
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(&cleaned)
+        .or_else(|_| {
+            let trimmed = cleaned.iter().rev().skip_while(|&&b| b == b'=').count();
+            base64::engine::general_purpose::STANDARD_NO_PAD.decode(&cleaned[..trimmed])
+        })
+        .ok()?;
+
+    if decoded.is_empty() {
+        return None;
+    }
+
+    Some(
+        String::from_utf8(decoded)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1161,5 +1592,388 @@ mod tests {
         // Subsequent idle poll stays clean
         std::thread::sleep(std::time::Duration::from_millis(30));
         assert!(!term.take_dirty());
+    }
+
+    #[test]
+    fn osc52_extractor_decodes_bel_st_empty_target_and_chunked_streams() {
+        let mut ext = Osc52Extractor::default();
+        let mut out = Vec::new();
+        let mut copies = Vec::new();
+
+        // 1. tmux-style empty target with BEL + standard `c` target with ST + non-52 OSC preserved
+        let utf8_b64 =
+            base64::engine::general_purpose::STANDARD.encode("🚀 utf8\nline2".as_bytes());
+        let stream = format!(
+            "pre\x1b]0;Window Title\x07\x1b]52;;aGVsbG8gd29ybGQ=\x07mid\x1b]51;noop\x07\x1b]52;c;{utf8_b64}\x1b\\post"
+        );
+        ext.process(stream.as_bytes(), &mut out, |s| copies.push(s));
+        assert_eq!(
+            String::from_utf8(out.clone()).unwrap(),
+            "pre\x1b]0;Window Title\x07mid\x1b]51;noop\x07post"
+        );
+        assert_eq!(copies, vec!["hello world", "🚀 utf8\nline2"]);
+
+        // 2. Unpadded base64 + embedded whitespace + `?` read query & empty payload rejected
+        copies.clear();
+        let unpadded = base64::engine::general_purpose::STANDARD_NO_PAD.encode(b"hi!");
+        let security_stream = format!(
+            "\x1b]52;c;?\x07\x1b]52;c;\x07\x1b]52;xyz;aGk=\x07\x1b]52;cp; {unpadded}\n\x07"
+        );
+        ext.process(security_stream.as_bytes(), &mut out, |s| copies.push(s));
+        assert!(out.is_empty());
+        assert_eq!(copies, vec!["hi!"]);
+
+        // 3. 1-byte chunked streaming preserves non-52 OSC and extracts OSC 52 identically
+        let mut ext_chunked = Osc52Extractor::default();
+        let mut assembled = Vec::new();
+        let mut chunk_copies = Vec::new();
+        for &byte in stream.as_bytes() {
+            ext_chunked.process(&[byte], &mut out, |s| chunk_copies.push(s));
+            assembled.extend_from_slice(&out);
+        }
+        assert_eq!(
+            String::from_utf8(assembled).unwrap(),
+            "pre\x1b]0;Window Title\x07mid\x1b]51;noop\x07post"
+        );
+        assert_eq!(chunk_copies, vec!["hello world", "🚀 utf8\nline2"]);
+
+        // 4. Oversize OSC 52 payload is dropped safely and parser resyncs cleanly
+        let mut ext_big = Osc52Extractor::default();
+        let mut big_copies = Vec::new();
+        ext_big.process(b"\x1b]52;c;", &mut out, |s| big_copies.push(s));
+        let filler = vec![b'A'; 1024 * 1024];
+        for _ in 0..9 {
+            ext_big.process(&filler, &mut out, |s| big_copies.push(s));
+        }
+        ext_big.process(b"\x07ok\x1b]52;c;YWJj\x07", &mut out, |s| {
+            big_copies.push(s)
+        });
+        assert_eq!(String::from_utf8(out).unwrap(), "ok");
+        assert_eq!(big_copies, vec!["abc"]);
+    }
+
+    #[test]
+    fn embedded_terminal_captures_osc52_from_live_pty_child() {
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.arg("-c");
+        cmd.arg("printf 'before\\033]52;;aGVsbG8gdG11eA==\\007after\\r\\n'; exec cat");
+        let term = EmbeddedTerminal::spawn_command(
+            1,
+            "ctr-osc52".into(),
+            "claude:osc52".into(),
+            "~/osc52".into(),
+            "default".into(),
+            None,
+            cmd,
+            24,
+            80,
+        )
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut copied = Vec::new();
+        while std::time::Instant::now() < deadline {
+            copied.extend(term.drain_clipboard_copies());
+            if !copied.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert_eq!(copied, vec!["hello tmux"]);
+
+        let screen_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut saw_text = false;
+        while std::time::Instant::now() < screen_deadline {
+            if term
+                .parser
+                .lock()
+                .unwrap()
+                .screen()
+                .contents()
+                .contains("beforeafter")
+            {
+                saw_text = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(
+            saw_text,
+            "expected OSC 52 to be stripped leaving beforeafter"
+        );
+    }
+
+    #[test]
+    fn embedded_terminal_clamps_active_drag_and_release_outside_viewport() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let capture_path = tmp.path().join("mouse.bin");
+
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.arg("-c");
+        cmd.arg(format!(
+            "stty raw -echo 2>/dev/null || true; printf '\\033[?1002h\\033[?1006hREADY\\r\\n'; exec cat > '{}'",
+            capture_path.display()
+        ));
+
+        let mut term = EmbeddedTerminal::spawn_command(
+            1,
+            "ctr-drag".into(),
+            "claude:drag".into(),
+            "~/drag".into(),
+            "default".into(),
+            None,
+            cmd,
+            10,
+            40,
+        )
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if term.mouse_protocol()
+                == (
+                    vt100::MouseProtocolMode::ButtonMotion,
+                    vt100::MouseProtocolEncoding::Sgr,
+                )
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert_eq!(
+            term.mouse_protocol(),
+            (
+                vt100::MouseProtocolMode::ButtonMotion,
+                vt100::MouseProtocolEncoding::Sgr
+            )
+        );
+
+        // Viewport is x=0, y=3, w=40, h=10 (rows 3..=12, cols 0..=39)
+        term.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 5,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            0,
+            3,
+            40,
+            10,
+        );
+        // Drag drifts onto top Tab 4 chrome (row 0) -> clamped to viewport row 0 (1-based y=1)
+        term.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 5,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            },
+            0,
+            3,
+            40,
+            10,
+        );
+        // Release drifts past bottom-right corner -> clamped to (col=39, row=9) => (x=40, y=10)
+        term.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 50,
+                row: 20,
+                modifiers: KeyModifiers::NONE,
+            },
+            0,
+            3,
+            40,
+            10,
+        );
+        // Subsequent stray Up outside viewport with no active drag must be ignored
+        term.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 50,
+                row: 20,
+                modifiers: KeyModifiers::NONE,
+            },
+            0,
+            3,
+            40,
+            10,
+        );
+
+        let expected = "\x1b[<0;6;3M\x1b[<32;6;1M\x1b[<0;40;10m";
+        let write_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut captured = String::new();
+        while std::time::Instant::now() < write_deadline {
+            if let Ok(bytes) = std::fs::read(&capture_path) {
+                captured = String::from_utf8_lossy(&bytes).into_owned();
+                if captured.len() >= expected.len() {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert_eq!(captured, expected);
+    }
+
+    #[test]
+    fn native_vt100_drag_selection_extracts_multiline_wrapped_and_wide_text() {
+        let mut cmd = CommandBuilder::new("cat");
+        cmd.arg("-");
+        let mut term = EmbeddedTerminal::spawn_command(
+            1,
+            "ctr-sel".into(),
+            "claude:sel".into(),
+            "~/sel".into(),
+            "default".into(),
+            None,
+            cmd,
+            6,
+            10,
+        )
+        .unwrap();
+
+        {
+            let mut p = term.parser.lock().unwrap();
+            p.set_size(6, 10);
+            // Row 0+1: soft-wrapped 15 chars; Row 2: hard line with spaces; Row 3: CJK wide chars
+            p.process("abcdefghijklmno\r\nhello   \r\n你好! ok".as_bytes());
+        }
+
+        // 1. Forward drag across soft-wrapped rows 0..1 -> joined without fake newline
+        term.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 0,
+                row: 3,
+                modifiers: KeyModifiers::NONE,
+            },
+            0,
+            3,
+            10,
+            6,
+        );
+        assert!(term.active_selection().is_none()); // bare down has anchor == focus
+        term.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 4,
+                row: 4,
+                modifiers: KeyModifiers::NONE,
+            },
+            0,
+            3,
+            10,
+            6,
+        );
+        assert!(term.active_selection().is_some());
+        term.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 4,
+                row: 4,
+                modifiers: KeyModifiers::NONE,
+            },
+            0,
+            3,
+            10,
+            6,
+        );
+        assert!(term.active_selection().is_none());
+        assert_eq!(term.drain_clipboard_copies(), vec!["abcdefghijklmno"]);
+
+        // 2. Reverse drag (bottom-right to top-left) across rows 2..3 (hard newline + wide chars)
+        term.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 9,
+                row: 6,
+                modifiers: KeyModifiers::NONE,
+            },
+            0,
+            3,
+            10,
+            6,
+        );
+        term.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 0,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            0,
+            3,
+            10,
+            6,
+        );
+        assert_eq!(term.drain_clipboard_copies(), vec!["hello\n你好! ok"]);
+
+        // 3. Starting on wide-char continuation column (col 1 of '你') includes full character
+        {
+            let p = term.parser.lock().unwrap();
+            let extracted = extract_screen_selection(
+                p.screen(),
+                SelectionPoint { row: 3, col: 1 },
+                SelectionPoint { row: 3, col: 4 },
+            );
+            assert_eq!(extracted, "你好!");
+        }
+
+        // 4. Bare click without drag does not copy anything
+        term.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 2,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            0,
+            3,
+            10,
+            6,
+        );
+        term.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 2,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            0,
+            3,
+            10,
+            6,
+        );
+        assert!(term.drain_clipboard_copies().is_empty());
+
+        // 5. Keypress clears an in-progress selection
+        term.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 0,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            0,
+            3,
+            10,
+            6,
+        );
+        term.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 3,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            0,
+            3,
+            10,
+            6,
+        );
+        assert!(term.active_selection().is_some());
+        term.send_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(term.active_selection().is_none());
     }
 }

@@ -1062,6 +1062,10 @@ pub const TERMINAL_BINDINGS: &[KeyBinding<TerminalKeyAction>] = &[
 /// Non-KeyEvent Tab 4 interactions (host paste event & container tmux prefix) shown in Help.
 pub const TERMINAL_EXTERNAL_TIPS: &[(&str, &str)] = &[
     (
+        "Drag / Select",
+        "Auto-copies selection to host clipboard (OSC 52 + shell fallback)",
+    ),
+    (
         "Drag & Drop / Paste",
         "Rewrite workspace paths or copy host files into container",
     ),

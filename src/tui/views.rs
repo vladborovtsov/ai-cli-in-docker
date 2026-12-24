@@ -16,7 +16,7 @@ use crate::tui::keybindings::{
     terminal_footer_hints, terminal_manager_pill_label, terminal_switcher_footer_text,
     HELP_OPEN_KEYS, TERMINAL_SWITCHER_KEYS,
 };
-use crate::tui::terminal::EmbeddedTerminal;
+use crate::tui::terminal::{selection_contains, EmbeddedTerminal};
 use crate::tui::{
     ActiveBuild, App, BuildModal, DirPromptModal, DirPromptPurpose, HelpModal, LaunchAction,
     LifecycleModal, MountsModal, MountsModalTarget, NotificationSettingsModal, OptionsModal,
@@ -1935,6 +1935,21 @@ fn render_embedded_terminal_workspace(frame: &mut Frame, app: &App, modal_open: 
                 .add_modifier(Modifier::BOLD),
         ));
     }
+    if let Some(flash) = &app.copy_flash {
+        right_line1_spans.push(Span::raw(" "));
+        let style = if flash.is_error {
+            Style::default()
+                .fg(Color::White)
+                .bg(Color::Red)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Green)
+                .add_modifier(Modifier::BOLD)
+        };
+        right_line1_spans.push(Span::styled(flash.label.clone(), style));
+    }
     if let Some(term) = app.terminals.get(active_idx) {
         let sb = term.scrollback_offset();
         if sb > 0 {
@@ -2278,6 +2293,7 @@ fn render_vt100_terminal(
     let rows = area.height.min(screen_rows);
     let cols = area.width.min(screen_cols);
     let buf = frame.buffer_mut();
+    let selection = term.active_selection();
 
     for r in 0..area.height {
         for c in 0..area.width {
@@ -2312,6 +2328,13 @@ fn render_vt100_terminal(
                 }
                 if cell.underline() {
                     style = style.add_modifier(Modifier::UNDERLINED);
+                }
+                let selected = selection.is_some_and(|(s, e)| {
+                    selection_contains(s, e, r, c)
+                        || (cell.is_wide() && selection_contains(s, e, r, c.saturating_add(1)))
+                });
+                if selected {
+                    style = Style::default().fg(Color::Black).bg(Color::Cyan);
                 }
                 let text = cell.contents();
                 let sym = if text.is_empty() { " " } else { text.as_str() };
@@ -5571,5 +5594,111 @@ mod tests {
                 "{w}x{h} missing resumed session info:\n{text}"
             );
         }
+    }
+
+    #[test]
+    fn render_terminal_copy_flash_and_native_selection_across_viewports() {
+        use crate::config::ProfileStore;
+        use crate::tui::clipboard::ClipboardCopyFeedback;
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use portable_pty::CommandBuilder;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let store = ProfileStore::with_home(tmp.path().to_path_buf());
+        let ws = tmp.path().join("demo");
+        std::fs::create_dir_all(&ws).unwrap();
+        let mut app = App::new(store, ws, Tab::Terminal);
+
+        let mut cmd = CommandBuilder::new("cat");
+        cmd.arg("-");
+        let mut term = EmbeddedTerminal::spawn_command(
+            1,
+            "ctr-copy-ui".into(),
+            "claude:demo".into(),
+            "~/demo".into(),
+            "default".into(),
+            None,
+            cmd,
+            20,
+            80,
+        )
+        .unwrap();
+        {
+            let mut p = term.parser.lock().unwrap();
+            p.process(b"Hello clipboard world\r\nSecond line");
+        }
+        // Start an active native drag selection across "Hello" on row 0 (viewport starts at y = 3)
+        term.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 0,
+                row: TAB4_TOP_BAR_HEIGHT,
+                modifiers: KeyModifiers::NONE,
+            },
+            0,
+            TAB4_TOP_BAR_HEIGHT,
+            80,
+            20,
+        );
+        term.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 4,
+                row: TAB4_TOP_BAR_HEIGHT,
+                modifiers: KeyModifiers::NONE,
+            },
+            0,
+            TAB4_TOP_BAR_HEIGHT,
+            80,
+            20,
+        );
+        app.terminals.push(term);
+
+        app.apply_clipboard_feedback(ClipboardCopyFeedback {
+            char_count: 42,
+            line_count: 1,
+            error: None,
+            osc52_passthrough: None,
+        });
+
+        for (w, h) in [(120u16, 40u16), (80, 24), (50, 14)] {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| render(f, &app)).unwrap();
+            let text = buffer_text(&terminal);
+            assert!(
+                text.contains("[COPIED 42c]"),
+                "{w}x{h} missing copy flash pill:\n{text}"
+            );
+            // Selected cells at row TAB4_TOP_BAR_HEIGHT, cols 0..=4 should use cyan selection bg
+            let buf = terminal.backend().buffer();
+            for col in 0..=4 {
+                assert_eq!(
+                    buf[(col, TAB4_TOP_BAR_HEIGHT)].bg,
+                    Color::Cyan,
+                    "{w}x{h} expected selection highlight at col {col}"
+                );
+            }
+            assert_ne!(buf[(5, TAB4_TOP_BAR_HEIGHT)].bg, Color::Cyan);
+        }
+
+        // Error pill also renders cleanly on narrow viewports
+        app.apply_clipboard_feedback(ClipboardCopyFeedback {
+            char_count: 12,
+            line_count: 1,
+            error: Some("pbcopy failed".into()),
+            osc52_passthrough: None,
+        });
+        let backend = TestBackend::new(50, 14);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(
+            text.contains("[COPY ERR]"),
+            "50x14 missing copy error pill:\n{text}"
+        );
     }
 }

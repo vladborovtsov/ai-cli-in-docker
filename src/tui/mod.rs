@@ -1,4 +1,5 @@
 pub mod build_runner;
+pub mod clipboard;
 pub mod dir_picker;
 pub mod grouping;
 pub mod help;
@@ -29,6 +30,7 @@ use crate::hooks::{
 use crate::sessions::{claude::hook_to_session_state, AiSession, SessionTool, StateSource};
 use anyhow::Result;
 use build_runner::{BuildEvent, BuildRunner};
+use clipboard::{format_copy_badge, ClipboardBridge, ClipboardCopyFeedback};
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
@@ -73,12 +75,13 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use terminal::{EmbeddedTerminal, DEFAULT_PTY_COLS, DEFAULT_PTY_ROWS};
 use worker::{RefreshWorker, WorkerEvent};
 
 const UI_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const TERMINAL_POLL_INTERVAL: Duration = Duration::from_millis(25);
+pub const COPY_FLASH_DURATION: Duration = Duration::from_secs(2);
 pub const TAB4_TOP_BAR_HEIGHT: u16 = 3;
 pub const TAB4_BOTTOM_BAR_HEIGHT: u16 = 1;
 pub const TAB4_CHROME_ROWS: u16 = TAB4_TOP_BAR_HEIGHT + TAB4_BOTTOM_BAR_HEIGHT;
@@ -472,6 +475,13 @@ impl LifecycleModal {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct CopyFlash {
+    pub label: String,
+    pub is_error: bool,
+    pub expires_at: Instant,
+}
+
 enum SessionSelectionKey {
     Group(String),
     Session(SessionTool, String),
@@ -552,6 +562,8 @@ pub struct App {
     pub pending_notifications: Vec<NotificationPayload>,
     pub lifecycle_modal: Option<LifecycleModal>,
     pub active_paste_bridge: Option<ActivePasteBridge>,
+    pub pending_clipboard_copies: Vec<String>,
+    pub copy_flash: Option<CopyFlash>,
     pub mouse_capture_enabled: bool,
     pub should_quit: bool,
 }
@@ -621,6 +633,8 @@ impl App {
             pending_notifications: Vec::new(),
             lifecycle_modal: None,
             active_paste_bridge: None,
+            pending_clipboard_copies: Vec::new(),
+            copy_flash: None,
             mouse_capture_enabled: true,
             should_quit: false,
         };
@@ -1824,6 +1838,52 @@ impl App {
             })
             .or_else(|| ctr.and_then(|c| c.workspace_name.clone()));
         (host_ws, container_ws_name)
+    }
+
+    pub fn drain_terminal_clipboard_events(&mut self) -> bool {
+        let active_id = if self.tab == Tab::Terminal && !self.has_modal_open() {
+            self.terminals.get(self.active_terminal_idx).map(|t| t.id)
+        } else {
+            None
+        };
+        let mut latest_active: Option<String> = None;
+        for term in &self.terminals {
+            for text in term.drain_clipboard_copies() {
+                if active_id == Some(term.id) && !text.is_empty() {
+                    latest_active = Some(text);
+                }
+            }
+        }
+        if let Some(text) = latest_active {
+            self.pending_clipboard_copies.push(text);
+            return true;
+        }
+        false
+    }
+
+    pub fn apply_clipboard_feedback(&mut self, fb: ClipboardCopyFeedback) {
+        let is_error = fb.error.is_some();
+        let label = format_copy_badge(fb.char_count, fb.line_count, is_error);
+        self.copy_flash = Some(CopyFlash {
+            label,
+            is_error,
+            expires_at: Instant::now() + COPY_FLASH_DURATION,
+        });
+        if let Some(err) = fb.error {
+            self.status_message = Some(format!("Clipboard copy failed: {err}"));
+        }
+    }
+
+    pub fn expire_copy_flash(&mut self) -> bool {
+        if self
+            .copy_flash
+            .as_ref()
+            .is_some_and(|flash| Instant::now() >= flash.expires_at)
+        {
+            self.copy_flash = None;
+            return true;
+        }
+        false
     }
 
     pub fn drain_paste_bridge_events(&mut self) {
@@ -5436,7 +5496,9 @@ pub fn run_tui(store: ProfileStore, workspace: PathBuf, initial_tab: Tab) -> Res
     app.check_startup_restore();
     let worker = RefreshWorker::spawn(store);
     let dispatcher = NotificationDispatcher::spawn();
-    let result = run_loop(&mut terminal, &mut app, &worker, &dispatcher);
+    let clipboard = ClipboardBridge::spawn();
+    let result = run_loop(&mut terminal, &mut app, &worker, &dispatcher, &clipboard);
+    clipboard.shutdown();
     dispatcher.shutdown();
     worker.shutdown();
 
@@ -5457,6 +5519,7 @@ fn run_loop(
     app: &mut App,
     worker: &RefreshWorker,
     dispatcher: &NotificationDispatcher,
+    clipboard: &ClipboardBridge,
 ) -> Result<()> {
     let mut last_mouse_capture = app.mouse_capture_enabled;
     let mut last_worker_ctx: Option<(bool, TerminalRefreshMode)> = None;
@@ -5534,6 +5597,27 @@ fn run_loop(
         }
 
         app.drain_paste_bridge_events();
+
+        if app.drain_terminal_clipboard_events() {
+            for text in std::mem::take(&mut app.pending_clipboard_copies) {
+                clipboard.copy(text);
+            }
+        }
+
+        while let Some(fb) = clipboard.try_recv() {
+            if let Some(osc) = &fb.osc52_passthrough {
+                use std::io::Write;
+                let mut stdout = io::stdout();
+                let _ = stdout.write_all(osc.as_bytes());
+                let _ = stdout.flush();
+            }
+            app.apply_clipboard_feedback(fb);
+            needs_redraw = true;
+        }
+
+        if app.expire_copy_flash() {
+            needs_redraw = true;
+        }
 
         if app.poll_terminals() {
             worker.trigger_refresh(false);
@@ -7827,5 +7911,128 @@ mod tests {
         assert!(app.mounts_modal.is_none());
         assert!(store.get_project_extra_mounts(&ws).is_empty());
         assert_eq!(app.terminals.len(), 1);
+    }
+
+    #[test]
+    fn active_tab_clipboard_routing_ignores_background_tabs_and_expires_flash() {
+        let tmp = TempDir::new().unwrap();
+        let store = ProfileStore::with_home(tmp.path().to_path_buf());
+        let ws = tmp.path().join("demo");
+        std::fs::create_dir_all(&ws).unwrap();
+        let mut app = App::new(store, ws, Tab::Terminal);
+
+        // Tab 0 (active) emits OSC 52 "from-active"
+        let mut cmd0 = portable_pty::CommandBuilder::new("sh");
+        cmd0.arg("-c");
+        cmd0.arg("printf '\\033]52;c;ZnJvbS1hY3RpdmU=\\007READY0\\r\\n'; exec cat");
+        let t0 = EmbeddedTerminal::spawn_command(
+            1,
+            "ctr-clip-0".into(),
+            "claude:t0".into(),
+            "~/demo".into(),
+            "default".into(),
+            None,
+            cmd0,
+            24,
+            80,
+        )
+        .unwrap();
+
+        // Tab 1 (background) emits OSC 52 "from-bg"
+        let mut cmd1 = portable_pty::CommandBuilder::new("sh");
+        cmd1.arg("-c");
+        cmd1.arg("printf '\\033]52;c;ZnJvbS1iZw==\\007READY1\\r\\n'; exec cat");
+        let t1 = EmbeddedTerminal::spawn_command(
+            2,
+            "ctr-clip-1".into(),
+            "claude:t1".into(),
+            "~/demo".into(),
+            "default".into(),
+            None,
+            cmd1,
+            24,
+            80,
+        )
+        .unwrap();
+
+        app.terminals.push(t0);
+        app.terminals.push(t1);
+        app.active_terminal_idx = 0;
+
+        // Wait until both children have emitted their READY markers into vt100
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let r0 = app.terminals[0]
+                .parser
+                .lock()
+                .unwrap()
+                .screen()
+                .contents()
+                .contains("READY0");
+            let r1 = app.terminals[1]
+                .parser
+                .lock()
+                .unwrap()
+                .screen()
+                .contents()
+                .contains("READY1");
+            if r0 && r1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+
+        // Only Tab 0's payload is queued; Tab 1's background OSC 52 is drained & dropped
+        assert!(app.drain_terminal_clipboard_events());
+        assert_eq!(app.pending_clipboard_copies, vec!["from-active"]);
+        assert!(app.terminals[1].drain_clipboard_copies().is_empty());
+
+        // Switching to Tab 1 (Manager) causes active terminal OSC 52 / selection to be ignored
+        app.pending_clipboard_copies.clear();
+        app.tab = Tab::Launch;
+        // Trigger a native selection on Tab 0 directly, then drain while on Tab::Launch
+        app.terminals[0].handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: 0,
+                row: TAB4_TOP_BAR_HEIGHT,
+                modifiers: KeyModifiers::NONE,
+            },
+            0,
+            TAB4_TOP_BAR_HEIGHT,
+            80,
+            24,
+        );
+        app.terminals[0].handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Up(crossterm::event::MouseButton::Left),
+                column: 5,
+                row: TAB4_TOP_BAR_HEIGHT,
+                modifiers: KeyModifiers::NONE,
+            },
+            0,
+            TAB4_TOP_BAR_HEIGHT,
+            80,
+            24,
+        );
+        assert!(!app.drain_terminal_clipboard_events());
+        assert!(app.pending_clipboard_copies.is_empty());
+
+        // Copy flash badge sets cleanly and expires once past expires_at
+        app.apply_clipboard_feedback(ClipboardCopyFeedback {
+            char_count: 11,
+            line_count: 1,
+            error: None,
+            osc52_passthrough: None,
+        });
+        assert_eq!(
+            app.copy_flash.as_ref().map(|f| f.label.as_str()),
+            Some(" [COPIED 11c] ")
+        );
+        assert!(!app.expire_copy_flash());
+        app.copy_flash.as_mut().unwrap().expires_at =
+            Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+        assert!(app.expire_copy_flash());
+        assert!(app.copy_flash.is_none());
     }
 }

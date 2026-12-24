@@ -387,7 +387,7 @@ Open **Options → Notifications (`o` → `n`)** to enable alerts on live **Perm
 
 - **iTerm2 (macOS) Option key**: All primary shortcuts (`F1`, `F7`–`F12`, `Ctrl+\`, `Ctrl+Q`, `Ctrl+_`, `Ctrl+2`, `Ctrl+6`) work out of the box without CSI-u. If you also want `Alt+←` / `Alt+→` tab cycling in iTerm2, set *Settings → Profiles → Keys → Left Option Key* to **Esc+**.
 - **Claude Code `Ctrl+]`**: `ai-docker` intentionally never intercepts `Ctrl+]` in Tab 4 so Claude Code's native bindings work unmodified.
-- **Selecting & copying text in Tab 4**: Mouse events are forwarded to `tmux` by default for wheel scrolling and pane clicks. Press `F9` or `Ctrl+_` to toggle **`[SEL MODE]`** for native drag-selection and copy in your terminal emulator (or hold your terminal's mouse-bypass modifier, e.g. `Option` in iTerm2 / `Shift` in Linux terminals).
+- **Selecting & copying text in Tab 4**: Dragging with the mouse (or double/triple-clicking) in `tmux`, Claude Code, OpenCode, or plain shells automatically copies the selected text to your host pasteboard via **OSC 52** (and a built-in `vt100` selection fallback when mouse tracking is off), flashing a brief `[COPIED ...]` badge in the Tab 4 top bar. Press `F9` or `Ctrl+_` to toggle **`[SEL MODE]`** whenever you prefer host-terminal native selection (or hold your terminal's mouse-bypass modifier, e.g. `Option` in iTerm2 / `Fn` in Terminal.app / `Shift` in Linux terminals).
 - **Clipboard screenshot paste (`Ctrl+V` / `F7`)**:
   - **macOS**: uses built-in `osascript` (no extra packages).
   - **Windows**: uses built-in PowerShell `System.Windows.Forms` (no extra packages).

@@ -1087,6 +1087,10 @@ pub fn build_attach_pty_args(
          tmux set-option -g window-size latest >/dev/null 2>&1 || true; \
          tmux set-option -g aggressive-resize on >/dev/null 2>&1 || true; \
          tmux set-option -g mouse on >/dev/null 2>&1 || true; \
+         tmux set-option -s set-clipboard on >/dev/null 2>&1 || tmux set-option -g set-clipboard on >/dev/null 2>&1 || true; \
+         tmux set-option -g allow-passthrough on >/dev/null 2>&1 || true; \
+         tmux show-options -sv terminal-features 2>/dev/null | grep -qF 'xterm*:clipboard' || tmux set-option -sa terminal-features ',xterm*:clipboard' >/dev/null 2>&1 || true; \
+         tmux show-options -sv terminal-overrides 2>/dev/null | grep -qF 'Ms=' || tmux set-option -sa terminal-overrides ',xterm*:Ms=\\E]52;%p1%s;%p2%s\\007' >/dev/null 2>&1 || true; \
          tmux set-option -g history-limit 50000 >/dev/null 2>&1 || true; \
          _fix_tmux_size() {{ \
            for c in $(tmux list-clients -F '#{{client_pid}}:#{{client_tty}}' 2>/dev/null); do \
@@ -1550,6 +1554,13 @@ mod tests {
         assert!(attach.last().unwrap().contains("ignore-size"));
         assert!(attach.last().unwrap().contains("resize-window -A"));
         assert!(attach.last().unwrap().contains("mouse on"));
+        assert!(attach.last().unwrap().contains("set-clipboard on"));
+        assert!(attach.last().unwrap().contains("allow-passthrough on"));
+        assert!(attach.last().unwrap().contains("xterm*:clipboard"));
+        assert!(attach
+            .last()
+            .unwrap()
+            .contains("Ms=\\E]52;%p1%s;%p2%s\\007"));
         assert!(attach.last().unwrap().contains("history-limit 50000"));
         assert!(attach
             .last()
