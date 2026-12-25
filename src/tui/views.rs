@@ -12,7 +12,8 @@ use crate::tui::help::{
     fit_footer_segments, help_content_line_count, help_modal_outer_height, ordered_help_sections,
 };
 use crate::tui::keybindings::{
-    format_specs_joined, help_modal_footer_hints, manager_footer_hints, mounts_modal_footer_hints,
+    dir_picker_footer_hints, dir_picker_new_dir_footer_hints, format_specs_joined,
+    help_modal_footer_hints, manager_footer_hints, mounts_modal_footer_hints,
     terminal_footer_hints, terminal_manager_pill_label, terminal_switcher_footer_text,
     HELP_OPEN_KEYS, TERMINAL_SWITCHER_KEYS,
 };
@@ -3228,6 +3229,37 @@ fn render_dir_picker_modal(
     let area = centered_rect(width_pct, height, frame.area());
     frame.render_widget(Clear, area);
 
+    let is_creating = picker.new_dir.is_some();
+    let browse_title = if is_creating {
+        " Create New Folder ".to_string()
+    } else {
+        match &modal.purpose {
+            DirPromptPurpose::SelectWorkspace => " Browse Workspace Folder ".to_string(),
+            DirPromptPurpose::AddExtraMount => " Browse Extra Mounted Directory ".to_string(),
+            DirPromptPurpose::SelectRepoDir { .. } => " Browse for Repository Folder ".to_string(),
+            DirPromptPurpose::ResumeSession { tool, .. } => {
+                format!(" Browse Host Directory — {} ", tool.display_name())
+            }
+        }
+    };
+    let border_color = if is_creating {
+        Color::Yellow
+    } else {
+        Color::Cyan
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(border_color))
+        .title(browse_title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .split(inner);
+
     let current_disp = app.store.format_display_path(&picker.current_dir);
     let highlighted_path = picker.pick_highlighted();
     let highlighted_disp = app.store.format_display_path(&highlighted_path);
@@ -3239,7 +3271,39 @@ fn render_dir_picker_modal(
     };
     let hidden_label = if picker.show_hidden { "on" } else { "off" };
 
-    let filter_line = if picker.filter.is_empty() {
+    let second_line = if let Some(draft) = &picker.new_dir {
+        if draft.input.is_empty() {
+            Line::from(vec![
+                Span::styled(
+                    "New Dir : ",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" ", Style::default().bg(Color::Yellow)),
+                Span::styled(
+                    " (type folder name, e.g. my-app or sub/dir)",
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled(
+                    "New Dir : ",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    draft.input.clone(),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" ", Style::default().bg(Color::Yellow)),
+            ])
+        }
+    } else if picker.filter.is_empty() {
         Line::from(vec![
             Span::styled("Filter  : ", Style::default().fg(Color::Cyan)),
             Span::styled(
@@ -3260,48 +3324,89 @@ fn render_dir_picker_modal(
         ])
     };
 
-    let third_line = match &modal.purpose {
-        DirPromptPurpose::ResumeSession {
-            container_workspace_name,
-            ..
-        } => {
-            let container_name = container_workspace_name
-                .clone()
-                .unwrap_or_else(|| app.store.unique_workspace_name(&highlighted_path));
-            Line::from(vec![
+    let third_line = if let Some(draft) = &picker.new_dir {
+        let (preview_text, preview_color) = match picker.preview_new_dir_target(&draft.input) {
+            Ok(target) if target.is_dir() => (
+                format!(
+                    "{}  (already exists)",
+                    app.store.format_display_path(&target)
+                ),
+                Color::Yellow,
+            ),
+            Ok(target) if target.exists() => (
+                format!("{}  (file exists)", app.store.format_display_path(&target)),
+                Color::Red,
+            ),
+            Ok(target) => (app.store.format_display_path(&target), Color::Green),
+            Err(_) if draft.input.trim().is_empty() => {
+                let prefix = if current_disp.ends_with('/') {
+                    current_disp.clone()
+                } else {
+                    format!("{current_disp}/")
+                };
+                (format!("{prefix}<folder>"), Color::DarkGray)
+            }
+            Err(msg) => (msg.to_string(), Color::Red),
+        };
+        Line::from(vec![
+            Span::styled("Create  : ", Style::default().fg(Color::Cyan)),
+            Span::styled(preview_text, Style::default().fg(preview_color)),
+        ])
+    } else if matches!(
+        entries.get(picker.selected),
+        Some(DirPickerEntry::NewFolder)
+    ) {
+        Line::from(vec![
+            Span::styled("Create  : ", Style::default().fg(Color::Cyan)),
+            Span::styled(
+                format!("Press Enter or Ctrl+N to create a folder inside {current_disp}"),
+                Style::default().fg(Color::Yellow),
+            ),
+        ])
+    } else {
+        match &modal.purpose {
+            DirPromptPurpose::ResumeSession {
+                container_workspace_name,
+                ..
+            } => {
+                let container_name = container_workspace_name
+                    .clone()
+                    .unwrap_or_else(|| app.store.unique_workspace_name(&highlighted_path));
+                Line::from(vec![
+                    Span::styled("Mount   : ", Style::default().fg(Color::Cyan)),
+                    Span::styled(
+                        format!("{highlighted_disp}  ->  /workspace/{container_name}"),
+                        Style::default().fg(Color::Green),
+                    ),
+                ])
+            }
+            DirPromptPurpose::SelectRepoDir { .. } => {
+                let suffix = if is_valid_repo_dir(&highlighted_path) {
+                    "  [Dockerfile.claude found]"
+                } else {
+                    ""
+                };
+                Line::from(vec![
+                    Span::styled("Repo    : ", Style::default().fg(Color::Cyan)),
+                    Span::styled(
+                        format!("{highlighted_disp}{suffix}"),
+                        if is_valid_repo_dir(&highlighted_path) {
+                            Style::default().fg(Color::Green)
+                        } else {
+                            Style::default().fg(Color::Yellow)
+                        },
+                    ),
+                ])
+            }
+            DirPromptPurpose::AddExtraMount => Line::from(vec![
                 Span::styled("Mount   : ", Style::default().fg(Color::Cyan)),
-                Span::styled(
-                    format!("{highlighted_disp}  ->  /workspace/{container_name}"),
-                    Style::default().fg(Color::Green),
-                ),
-            ])
+                Span::styled(highlighted_disp, Style::default().fg(Color::Green)),
+            ]),
+            DirPromptPurpose::SelectWorkspace => Line::from(vec![
+                Span::styled("Select  : ", Style::default().fg(Color::Cyan)),
+                Span::styled(highlighted_disp, Style::default().fg(Color::Green)),
+            ]),
         }
-        DirPromptPurpose::SelectRepoDir { .. } => {
-            let suffix = if is_valid_repo_dir(&highlighted_path) {
-                "  [Dockerfile.claude found]"
-            } else {
-                ""
-            };
-            Line::from(vec![
-                Span::styled("Repo    : ", Style::default().fg(Color::Cyan)),
-                Span::styled(
-                    format!("{highlighted_disp}{suffix}"),
-                    if is_valid_repo_dir(&highlighted_path) {
-                        Style::default().fg(Color::Green)
-                    } else {
-                        Style::default().fg(Color::Yellow)
-                    },
-                ),
-            ])
-        }
-        DirPromptPurpose::AddExtraMount => Line::from(vec![
-            Span::styled("Mount   : ", Style::default().fg(Color::Cyan)),
-            Span::styled(highlighted_disp, Style::default().fg(Color::Green)),
-        ]),
-        DirPromptPurpose::SelectWorkspace => Line::from(vec![
-            Span::styled("Select  : ", Style::default().fg(Color::Cyan)),
-            Span::styled(highlighted_disp, Style::default().fg(Color::Green)),
-        ]),
     };
 
     let mut lines: Vec<Line> = vec![
@@ -3318,11 +3423,20 @@ fn render_dir_picker_modal(
                 Style::default().fg(Color::DarkGray),
             ),
         ]),
-        filter_line,
+        second_line,
         third_line,
     ];
 
-    if let Some(err) = &picker.read_error {
+    if let Some(err) = picker
+        .new_dir
+        .as_ref()
+        .and_then(|draft| draft.error.as_deref())
+    {
+        lines.push(Line::from(Span::styled(
+            format!("Error: {err}"),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )));
+    } else if let Some(err) = &picker.read_error {
         lines.push(Line::from(Span::styled(
             err.clone(),
             Style::default().fg(Color::Red),
@@ -3331,17 +3445,29 @@ fn render_dir_picker_modal(
         lines.push(Line::from(""));
     }
 
-    let start = picker.selected.saturating_sub(max_rows.saturating_sub(1));
-    for (offset, entry) in entries.iter().skip(start).take(max_rows).enumerate() {
+    let has_matching_subdirs = picker.has_matching_subdirs();
+    let filter_trimmed = picker.filter.trim();
+    let list_rows = (chunks[0].height as usize).saturating_sub(4).max(1);
+    let start = picker.selected.saturating_sub(list_rows.saturating_sub(1));
+    for (offset, entry) in entries.iter().skip(start).take(list_rows).enumerate() {
         let idx = start + offset;
-        let is_sel = idx == picker.selected;
+        let is_sel = !is_creating && idx == picker.selected;
         let marker = if is_sel { "▸ " } else { "  " };
         let label = match entry {
             DirPickerEntry::UseCurrent => format!("{marker}✓ .  (use current directory)"),
             DirPickerEntry::Parent => format!("{marker}← .. (parent directory)"),
+            DirPickerEntry::NewFolder => {
+                if !filter_trimmed.is_empty() && !has_matching_subdirs {
+                    format!("{marker}+ Create \"{filter_trimmed}\"...  [Ctrl+N]")
+                } else {
+                    format!("{marker}+ New folder...  [Ctrl+N]")
+                }
+            }
             DirPickerEntry::Subdir { name, .. } => format!("{marker}  {name}/"),
         };
-        let style = if is_sel {
+        let style = if is_creating {
+            Style::default().fg(Color::DarkGray)
+        } else if is_sel {
             Style::default()
                 .fg(Color::Black)
                 .bg(Color::Cyan)
@@ -3350,41 +3476,46 @@ fn render_dir_picker_modal(
             match entry {
                 DirPickerEntry::UseCurrent => Style::default().fg(Color::Green),
                 DirPickerEntry::Parent => Style::default().fg(Color::Yellow),
+                DirPickerEntry::NewFolder => Style::default().fg(Color::Cyan),
                 DirPickerEntry::Subdir { .. } => Style::default().fg(Color::Gray),
             }
         };
         lines.push(Line::from(Span::styled(label, style)));
     }
 
-    let rendered_rows = entries.len().saturating_sub(start).min(max_rows);
-    for _ in rendered_rows..max_rows {
-        lines.push(Line::from(""));
-    }
+    frame.render_widget(Paragraph::new(lines), chunks[0]);
 
-    let browse_title = match &modal.purpose {
-        DirPromptPurpose::SelectWorkspace => " Browse Workspace Folder ".to_string(),
-        DirPromptPurpose::AddExtraMount => " Browse Extra Mounted Directory ".to_string(),
-        DirPromptPurpose::SelectRepoDir { .. } => " Browse for Repository Folder ".to_string(),
-        DirPromptPurpose::ResumeSession { tool, .. } => {
-            format!(" Browse Host Directory — {} ", tool.display_name())
-        }
+    let (opt_hints, right_hints) = if is_creating {
+        dir_picker_new_dir_footer_hints()
+    } else {
+        dir_picker_footer_hints(picker.allow_create)
     };
-
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "↑/↓: Move | Enter/→: Open | ←: Parent | Space: Pick Dir | Ctrl+H: Hidden | Esc: Back",
-        Style::default().fg(Color::DarkGray),
-    )));
-
-    let widget = Paragraph::new(lines)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Cyan))
-                .title(browse_title),
-        )
-        .wrap(Wrap { trim: false });
-    frame.render_widget(widget, area);
+    let fitted = fit_footer_segments::<&str, _, _>(
+        &[],
+        &opt_hints,
+        &right_hints,
+        " | ",
+        chunks[1].width as usize,
+    );
+    let mut footer_spans: Vec<Span<'static>> = Vec::with_capacity(fitted.len() * 2);
+    for (idx, seg) in fitted.into_iter().enumerate() {
+        if idx > 0 {
+            footer_spans.push(Span::styled(" | ", Style::default().fg(Color::DarkGray)));
+        }
+        let style = if seg.starts_with("Ctrl+N:") || seg.starts_with("Enter: Create") {
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD)
+        } else if seg.ends_with(": Back") || seg.ends_with(": Cancel") {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        footer_spans.push(Span::styled(seg, style));
+    }
+    frame.render_widget(Paragraph::new(Line::from(footer_spans)), chunks[1]);
 }
 
 fn render_build_picker_modal(frame: &mut Frame, app: &App, modal: &BuildModal) {
@@ -5700,5 +5831,116 @@ mod tests {
             text.contains("[COPY ERR]"),
             "50x14 missing copy error pill:\n{text}"
         );
+    }
+
+    #[test]
+    fn dir_picker_and_new_folder_draft_render_cleanly_across_viewports() {
+        use crate::config::ProfileStore;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let home = resolve_path(tmp.path());
+        let ws = home.join("projects");
+        std::fs::create_dir_all(ws.join("alpha")).unwrap();
+
+        let store = ProfileStore::with_home(home);
+        let mut app = App::new(store, ws, Tab::Launch);
+
+        // Open workspace prompt ('w') -> visual directory browser ('Ctrl+B')
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+
+        for (w, h) in [(120u16, 40u16), (80, 24), (50, 14)] {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| render(f, &app)).unwrap();
+            let text = buffer_text(&terminal);
+            assert!(
+                text.contains("Browse Workspace Folder"),
+                "{w}x{h} missing browse title:\n{text}"
+            );
+            assert!(
+                text.contains("+ New folder..."),
+                "{w}x{h} missing New folder row:\n{text}"
+            );
+            assert!(
+                text.contains("Esc: Back"),
+                "{w}x{h} missing pinned Esc: Back footer:\n{text}"
+            );
+            if w >= 80 {
+                assert!(
+                    text.contains("Ctrl+N: New Dir"),
+                    "{w}x{h} missing Ctrl+N footer hint:\n{text}"
+                );
+            }
+        }
+
+        // Open inline New Folder draft ('Ctrl+N'), trigger validation error, then type valid name
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        for (w, h) in [(120u16, 40u16), (80, 24), (50, 14)] {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| render(f, &app)).unwrap();
+            let text = buffer_text(&terminal);
+            assert!(
+                text.contains("Create New Folder"),
+                "{w}x{h} missing Create New Folder title:\n{text}"
+            );
+            assert!(
+                text.contains("New Dir :"),
+                "{w}x{h} missing New Dir prompt:\n{text}"
+            );
+            assert!(
+                text.contains("Error: Folder name cannot be empty."),
+                "{w}x{h} missing validation error:\n{text}"
+            );
+            assert!(
+                text.contains("Enter: Create"),
+                "{w}x{h} missing Enter: Create footer:\n{text}"
+            );
+            assert!(
+                text.contains("Esc: Cancel"),
+                "{w}x{h} missing pinned Esc: Cancel footer:\n{text}"
+            );
+        }
+
+        // Create folder -> returns to DirPromptModal with created hint
+        for ch in "new-ws".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        for (w, h) in [(120u16, 40u16), (80, 24)] {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| render(f, &app)).unwrap();
+            let text = buffer_text(&terminal);
+            assert!(
+                text.contains("~/projects/new-ws"),
+                "{w}x{h} missing created path in prompt:\n{text}"
+            );
+            assert!(
+                text.contains("Folder created"),
+                "{w}x{h} missing created hint in prompt:\n{text}"
+            );
+        }
+
+        // SelectRepoDir hides New folder row and Ctrl+N hint
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("Browse for Repository Folder"));
+        assert!(!text.contains("+ New folder..."));
+        assert!(!text.contains("Ctrl+N: New Dir"));
     }
 }

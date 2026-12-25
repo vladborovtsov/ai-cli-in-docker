@@ -7,6 +7,10 @@ All notable changes to `ai-cli-in-docker` (`ai-docker`) are documented in this f
 ## [Unreleased]
 
 ### Added
+- **Inline New Folder Creation in Visual Directory Browser (`Ctrl+B` → `Ctrl+N`)**:
+  - Press **`Ctrl+N`** (or select the **`+ New folder...`** row and press `Enter`) inside the `Ctrl+B` visual directory browser when selecting a workspace, adding an extra mount, or resuming a session in another directory to create single or nested relative directories (`fs::create_dir_all`) inline with live path preview, validation (rejecting empty, `..`, absolute, `~`, and existing collisions), and clipboard paste support.
+  - Typing a non-matching filter automatically focuses **`+ Create "<filter>"...`** and pre-fills the draft; submitting creates the folder, closes the browser, and populates the directory prompt ready for a single final `Enter`.
+  - Upgraded the directory browser modal footer to derive shortcuts from `DIR_PICKER_BINDINGS` / `DIR_PICKER_NEW_DIR_BINDINGS` and pack width-aware hints via `fit_footer_segments` (while disabling creation in the Build repository picker).
 - **Persistent Multi-Directory Bind Mounts (`m` Mounts Manager Modal & CLI)**:
   - Mount additional host directories alongside a workspace's primary directory as siblings under `/workspace/<basename>` (automatically disambiguated via home-relative dashed naming and numeric suffixes on collision).
   - **Primary Workspace Protection**: The primary workspace directory where a conversation is anchored is always mounted read-write and marked `[LOCKED]` — preventing unmounting so Claude Code, Codex, OpenCode, and Antigravity sessions can always resume cleanly across restarts.

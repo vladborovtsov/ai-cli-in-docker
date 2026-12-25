@@ -1511,7 +1511,8 @@ pub const DIR_PROMPT_BINDINGS: &[KeyBinding<DirPromptAction>] = &[
             KeySpec::ctrl_alias(KeyCode::Char('B')),
         ],
         help: HelpDoc::Row {
-            description: "Open visual directory browser (Space pick, Ctrl+H hidden)",
+            description:
+                "Open visual directory browser (Space pick, Ctrl+N new dir, Ctrl+H hidden)",
         },
         footer: None,
     },
@@ -1559,6 +1560,7 @@ pub enum DirPickerAction {
     OpenSubdir,
     Activate,
     PickHighlighted,
+    NewFolder,
     Backspace,
     ClearFilter,
     ToggleHidden,
@@ -1610,8 +1612,17 @@ pub const DIR_PICKER_BINDINGS: &[KeyBinding<DirPickerAction>] = &[
         keys: &[KeySpec::plain(KeyCode::Char(' '), "Space")],
         help: HelpDoc::Group {
             id: "picker",
-            description: "Pick highlighted directory / toggle hidden dotfiles",
+            description: "Pick highlighted dir / create new folder / toggle hidden dotfiles",
         },
+        footer: None,
+    },
+    KeyBinding {
+        action: DirPickerAction::NewFolder,
+        keys: &[
+            KeySpec::ctrl(KeyCode::Char('n'), "Ctrl+N"),
+            KeySpec::ctrl_alias(KeyCode::Char('N')),
+        ],
+        help: HelpDoc::GroupMember("picker"),
         footer: None,
     },
     KeyBinding {
@@ -1637,6 +1648,44 @@ pub const DIR_PICKER_BINDINGS: &[KeyBinding<DirPickerAction>] = &[
         ],
         help: HelpDoc::GroupMember("picker"),
         footer: None,
+    },
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirPickerNewDirAction {
+    Cancel,
+    Submit,
+    Backspace,
+    ClearInput,
+}
+
+pub const DIR_PICKER_NEW_DIR_BINDINGS: &[KeyBinding<DirPickerNewDirAction>] = &[
+    KeyBinding {
+        action: DirPickerNewDirAction::Cancel,
+        keys: &[KeySpec::plain(KeyCode::Esc, "Esc")],
+        help: HelpDoc::Hidden,
+        footer: Some(FooterHintSpec::pinned_right("Cancel", FooterKeyMode::First)),
+    },
+    KeyBinding {
+        action: DirPickerNewDirAction::Submit,
+        keys: &[KeySpec::plain(KeyCode::Enter, "Enter")],
+        help: HelpDoc::Hidden,
+        footer: Some(FooterHintSpec::optional("Create", FooterKeyMode::First)),
+    },
+    KeyBinding {
+        action: DirPickerNewDirAction::Backspace,
+        keys: &[KeySpec::plain(KeyCode::Backspace, "Backspace")],
+        help: HelpDoc::Hidden,
+        footer: None,
+    },
+    KeyBinding {
+        action: DirPickerNewDirAction::ClearInput,
+        keys: &[
+            KeySpec::ctrl(KeyCode::Char('u'), "Ctrl+U"),
+            KeySpec::ctrl_alias(KeyCode::Char('U')),
+        ],
+        help: HelpDoc::Hidden,
+        footer: Some(FooterHintSpec::optional("Clear", FooterKeyMode::First)),
     },
 ];
 
@@ -2361,6 +2410,77 @@ pub fn mounts_modal_footer_hints(is_live: bool, has_changes: bool) -> (Vec<Strin
     (optional, pinned_right)
 }
 
+/// Footer hint chips for the Directory Browser (`Ctrl+B`), derived from `DIR_PICKER_BINDINGS`.
+pub fn dir_picker_footer_hints(allow_create: bool) -> (Vec<String>, Vec<String>) {
+    let enter_key = keys_for_action(
+        DIR_PICKER_BINDINGS,
+        DirPickerAction::Activate,
+        FooterKeyMode::First,
+    );
+    let right_key = keys_for_action(
+        DIR_PICKER_BINDINGS,
+        DirPickerAction::OpenSubdir,
+        FooterKeyMode::First,
+    );
+    let space_key = keys_for_action(
+        DIR_PICKER_BINDINGS,
+        DirPickerAction::PickHighlighted,
+        FooterKeyMode::First,
+    );
+    let new_key = keys_for_action(
+        DIR_PICKER_BINDINGS,
+        DirPickerAction::NewFolder,
+        FooterKeyMode::First,
+    );
+    let left_key = keys_for_action(
+        DIR_PICKER_BINDINGS,
+        DirPickerAction::GoParent,
+        FooterKeyMode::First,
+    );
+    let hidden_key = keys_for_action(
+        DIR_PICKER_BINDINGS,
+        DirPickerAction::ToggleHidden,
+        FooterKeyMode::First,
+    );
+    let up_key = keys_for_action(
+        DIR_PICKER_BINDINGS,
+        DirPickerAction::MoveUp,
+        FooterKeyMode::First,
+    );
+    let down_key = keys_for_action(
+        DIR_PICKER_BINDINGS,
+        DirPickerAction::MoveDown,
+        FooterKeyMode::First,
+    );
+    let close_key = keys_for_action(
+        DIR_PICKER_BINDINGS,
+        DirPickerAction::Close,
+        FooterKeyMode::First,
+    );
+
+    let mut optional = vec![
+        format!("{enter_key}/{right_key}: Open"),
+        format!("{space_key}: Pick"),
+    ];
+    if allow_create {
+        optional.push(format!("{new_key}: New Dir"));
+    }
+    optional.extend([
+        format!("{left_key}: Parent"),
+        format!("{hidden_key}: Hidden"),
+        format!("{up_key}/{down_key}: Move"),
+    ]);
+
+    let pinned_right = vec![format!("{close_key}: Back")];
+    (optional, pinned_right)
+}
+
+/// Footer hint chips for inline New Folder mode inside the Directory Browser,
+/// derived from `DIR_PICKER_NEW_DIR_BINDINGS`.
+pub fn dir_picker_new_dir_footer_hints() -> (Vec<String>, Vec<String>) {
+    footer_hints_from_bindings(DIR_PICKER_NEW_DIR_BINDINGS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2404,6 +2524,7 @@ mod tests {
         assert_no_shadowed_bindings("BUILD_PICKER", BUILD_PICKER_BINDINGS);
         assert_no_shadowed_bindings("DIR_PROMPT", DIR_PROMPT_BINDINGS);
         assert_no_shadowed_bindings("DIR_PICKER", DIR_PICKER_BINDINGS);
+        assert_no_shadowed_bindings("DIR_PICKER_NEW_DIR", DIR_PICKER_NEW_DIR_BINDINGS);
         assert_no_shadowed_bindings("MOUNTS_MODAL", MOUNTS_MODAL_BINDINGS);
     }
 
@@ -2509,5 +2630,23 @@ mod tests {
         assert!(sw_footer.contains("m: Mounts (restart)"));
         assert!(sw_footer.contains("?: Help"));
         assert!(sw_footer.contains("Esc: Close"));
+
+        let (dp_opt_create, dp_right) = dir_picker_footer_hints(true);
+        assert!(dp_opt_create.iter().any(|s| s == "Ctrl+N: New Dir"));
+        assert_eq!(dp_right, vec!["Esc: Back".to_string()]);
+        let (dp_opt_no_create, _) = dir_picker_footer_hints(false);
+        assert!(!dp_opt_no_create.iter().any(|s| s.contains("Ctrl+N")));
+
+        let (nd_opt, nd_right) = dir_picker_new_dir_footer_hints();
+        assert_eq!(
+            nd_opt,
+            vec!["Enter: Create".to_string(), "Ctrl+U: Clear".to_string()]
+        );
+        assert_eq!(nd_right, vec!["Esc: Cancel".to_string()]);
+
+        let picker_rows = help_entries_from_bindings(DIR_PICKER_BINDINGS, Some("Dir Browser"));
+        assert!(picker_rows
+            .iter()
+            .any(|r| r.keys.contains("Ctrl+N") && r.description.contains("create new folder")));
     }
 }

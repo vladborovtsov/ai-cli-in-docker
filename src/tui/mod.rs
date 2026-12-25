@@ -49,12 +49,13 @@ use help::help_modal_max_scroll;
 pub use help::HelpModal;
 use keybindings::{
     is_ctrl_c_key, is_mouse_toggle_key, is_terminal_switcher_key, is_terminal_toggle_key,
-    resolve_binding, BuildPickerAction, DirPickerAction, DirPromptAction, GlobalAction,
-    HelpModalAction, LaunchKeyAction, MountsModalAction, OptionsModalAction, SessionsKeyAction,
-    TerminalKeyAction, TerminalSwitcherAction, WorkspacesKeyAction, BUILD_PICKER_BINDINGS,
-    DIR_PICKER_BINDINGS, DIR_PROMPT_BINDINGS, GLOBAL_BINDINGS, HELP_MODAL_BINDINGS,
-    LAUNCH_BINDINGS, MOUNTS_MODAL_BINDINGS, OPTIONS_MODAL_BINDINGS, SESSIONS_BINDINGS,
-    TERMINAL_BINDINGS, TERMINAL_SWITCHER_BINDINGS, WORKSPACES_BINDINGS,
+    resolve_binding, BuildPickerAction, DirPickerAction, DirPickerNewDirAction, DirPromptAction,
+    GlobalAction, HelpModalAction, LaunchKeyAction, MountsModalAction, OptionsModalAction,
+    SessionsKeyAction, TerminalKeyAction, TerminalSwitcherAction, WorkspacesKeyAction,
+    BUILD_PICKER_BINDINGS, DIR_PICKER_BINDINGS, DIR_PICKER_NEW_DIR_BINDINGS, DIR_PROMPT_BINDINGS,
+    GLOBAL_BINDINGS, HELP_MODAL_BINDINGS, LAUNCH_BINDINGS, MOUNTS_MODAL_BINDINGS,
+    OPTIONS_MODAL_BINDINGS, SESSIONS_BINDINGS, TERMINAL_BINDINGS, TERMINAL_SWITCHER_BINDINGS,
+    WORKSPACES_BINDINGS,
 };
 use lifecycle::{
     collect_suspended_sessions, container_id_matches, start_mounts_restart_job, start_restore_job,
@@ -193,6 +194,12 @@ pub enum DirPromptPurpose {
         profile: String,
         container_workspace_name: Option<String>,
     },
+}
+
+impl DirPromptPurpose {
+    pub fn allows_create(&self) -> bool {
+        !matches!(self, Self::SelectRepoDir { .. })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1989,7 +1996,11 @@ impl App {
             return;
         }
         if let Some(modal) = &mut self.dir_prompt_modal {
-            if modal.dir_picker.is_none() {
+            if let Some(picker) = &mut modal.dir_picker {
+                if picker.new_dir.is_some() {
+                    picker.push_new_dir_str(&single_line);
+                }
+            } else {
                 modal.input.push_str(&single_line);
                 modal.confirm_create_path = None;
                 modal.error = None;
@@ -4906,9 +4917,60 @@ impl App {
             }
             DirPromptPurpose::ResumeSession { .. } => "Directory selected — press Enter to resume.",
         };
+        let created_hint = match &modal.purpose {
+            DirPromptPurpose::SelectWorkspace => "Folder created — press Enter to open workspace.",
+            DirPromptPurpose::AddExtraMount => {
+                "Folder created — press Enter to add as extra mount."
+            }
+            DirPromptPurpose::SelectRepoDir { .. } => {
+                "Folder created — press Enter to use as build repository."
+            }
+            DirPromptPurpose::ResumeSession { .. } => "Folder created — press Enter to resume.",
+        };
 
-        // If Directory Browser mode is open inside the modal, route keys via `DIR_PICKER_BINDINGS`
+        // If Directory Browser mode is open inside the modal, route keys via `DIR_PICKER_*_BINDINGS`
         if let Some(mut picker) = modal.dir_picker.take() {
+            if picker.new_dir.is_some() {
+                if let Some(action) = resolve_binding(DIR_PICKER_NEW_DIR_BINDINGS, key) {
+                    match action {
+                        DirPickerNewDirAction::Cancel => {
+                            picker.cancel_new_dir();
+                            modal.dir_picker = Some(picker);
+                        }
+                        DirPickerNewDirAction::Submit => {
+                            if let Some(created) = picker.confirm_new_dir() {
+                                modal.input = self.store.format_display_path(&created);
+                                modal.suggestion_idx = None;
+                                modal.confirm_create_path = None;
+                                modal.error = None;
+                                modal.hint = Some(created_hint.to_string());
+                            } else {
+                                modal.dir_picker = Some(picker);
+                            }
+                        }
+                        DirPickerNewDirAction::Backspace => {
+                            picker.pop_new_dir_char();
+                            modal.dir_picker = Some(picker);
+                        }
+                        DirPickerNewDirAction::ClearInput => {
+                            picker.clear_new_dir_input();
+                            modal.dir_picker = Some(picker);
+                        }
+                    }
+                } else if let KeyCode::Char(c) = key.code {
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT)
+                    {
+                        picker.push_new_dir_char(c);
+                    }
+                    modal.dir_picker = Some(picker);
+                } else {
+                    modal.dir_picker = Some(picker);
+                }
+                self.dir_prompt_modal = Some(modal);
+                return None;
+            }
+
             if let Some(action) = resolve_binding(DIR_PICKER_BINDINGS, key) {
                 match action {
                     DirPickerAction::Close => {
@@ -4954,6 +5016,10 @@ impl App {
                         modal.confirm_create_path = None;
                         modal.error = None;
                         modal.hint = Some(selected_hint.to_string());
+                    }
+                    DirPickerAction::NewFolder => {
+                        picker.start_new_dir();
+                        modal.dir_picker = Some(picker);
                     }
                     DirPickerAction::Backspace => {
                         if !picker.pop_filter_char() {
@@ -5016,8 +5082,10 @@ impl App {
                 }
                 DirPromptAction::OpenBrowser => {
                     let start = self.expand_user_path(&modal.input);
-                    modal.dir_picker =
-                        Some(DirPicker::open(start.as_deref(), &self.active_workspace));
+                    modal.dir_picker = Some(
+                        DirPicker::open(start.as_deref(), &self.active_workspace)
+                            .with_allow_create(modal.purpose.allows_create()),
+                    );
                     modal.hint = None;
                     modal.error = None;
                 }
@@ -5089,7 +5157,7 @@ impl App {
                         return None;
                     }
 
-                    if matches!(modal.purpose, DirPromptPurpose::SelectRepoDir { .. }) {
+                    if !modal.purpose.allows_create() {
                         modal.error = Some("Repository directory does not exist.".into());
                         self.dir_prompt_modal = Some(modal);
                         return None;
@@ -8034,5 +8102,150 @@ mod tests {
             Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
         assert!(app.expire_copy_flash());
         assert!(app.copy_flash.is_none());
+    }
+
+    #[test]
+    fn dir_browser_ctrl_n_creates_folder_and_returns_to_dir_prompt_modal() {
+        let tmp = TempDir::new().unwrap();
+        let home = resolve_path(tmp.path());
+        let initial_ws = home.join("projects");
+        std::fs::create_dir_all(&initial_ws).unwrap();
+
+        let store = ProfileStore::with_home(home.clone());
+        let mut app = App::new(store, initial_ws.clone(), Tab::Launch);
+
+        // Press 'w' -> open workspace folder prompt, then Ctrl+B -> open visual directory browser
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert!(
+            app.dir_prompt_modal
+                .as_ref()
+                .unwrap()
+                .dir_picker
+                .as_ref()
+                .unwrap()
+                .allow_create
+        );
+
+        // Press Ctrl+N -> enter inline New Folder draft mode
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+        assert!(app
+            .dir_prompt_modal
+            .as_ref()
+            .unwrap()
+            .dir_picker
+            .as_ref()
+            .unwrap()
+            .new_dir
+            .is_some());
+
+        // Type name + paste suffix, verify Esc cancels draft without closing browser
+        for ch in "temp-".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_paste("draft\n".to_string());
+        assert_eq!(
+            app.dir_prompt_modal
+                .as_ref()
+                .unwrap()
+                .dir_picker
+                .as_ref()
+                .unwrap()
+                .new_dir
+                .as_ref()
+                .unwrap()
+                .input,
+            "temp-draft"
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app
+            .dir_prompt_modal
+            .as_ref()
+            .unwrap()
+            .dir_picker
+            .as_ref()
+            .unwrap()
+            .new_dir
+            .is_none());
+
+        // Type non-matching filter -> auto-focuses NewFolder -> Enter opens pre-filled draft
+        for ch in "fresh-app".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            app.dir_prompt_modal
+                .as_ref()
+                .unwrap()
+                .dir_picker
+                .as_ref()
+                .unwrap()
+                .new_dir
+                .as_ref()
+                .unwrap()
+                .input,
+            "fresh-app"
+        );
+
+        // Submit draft -> creates ~/projects/fresh-app on disk, closes DirPicker, returns to prompt
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let expected = resolve_path(&initial_ws.join("fresh-app"));
+        assert!(expected.is_dir());
+        let modal = app
+            .dir_prompt_modal
+            .as_ref()
+            .expect("prompt should remain open");
+        assert!(modal.dir_picker.is_none());
+        assert_eq!(modal.input, "~/projects/fresh-app");
+        assert_eq!(
+            modal.hint.as_deref(),
+            Some("Folder created — press Enter to open workspace.")
+        );
+
+        // Single final Enter activates the new workspace immediately
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.dir_prompt_modal.is_none());
+        assert_eq!(app.active_workspace, expected);
+    }
+
+    #[test]
+    fn dir_browser_disables_new_folder_for_select_repo_dir() {
+        let tmp = TempDir::new().unwrap();
+        let home = resolve_path(tmp.path());
+        let ws = home.join("work");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let store = ProfileStore::with_home(home);
+        let mut app = App::new(store, ws, Tab::Launch);
+
+        // Open Build modal ('b') -> Change repo dir ('d') -> Browse ('Ctrl+B')
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+
+        let picker = app
+            .dir_prompt_modal
+            .as_ref()
+            .unwrap()
+            .dir_picker
+            .as_ref()
+            .expect("DirPicker should be open");
+        assert!(!picker.allow_create);
+        assert!(!picker
+            .visible_entries()
+            .iter()
+            .any(|e| matches!(e, dir_picker::DirPickerEntry::NewFolder)));
+
+        // Ctrl+N is a no-op for SelectRepoDir
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+        assert!(app
+            .dir_prompt_modal
+            .as_ref()
+            .unwrap()
+            .dir_picker
+            .as_ref()
+            .unwrap()
+            .new_dir
+            .is_none());
     }
 }

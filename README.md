@@ -136,7 +136,7 @@ ai-docker --version
 Running `ai-docker` opens a 4-tab `ratatui` workspace (press `?` or `F1` at any time for the built-in scrollable Keyboard Shortcuts Help modal):
 
 ### Tab 1 · Launch
-- Unified workspace setup card: change/create workspace folder (`w`, with `Tab` autocomplete and `Ctrl+B` visual directory browser), switch/create profile (`p`), toggle per-workspace SSH agent forwarding (`s`), toggle 4-tool lifecycle hooks (`h`), and toggle **Session mode** (`c` / `←` / `→`: `New Session` vs `Continue Most Recent`).
+- Unified workspace setup card: change/create workspace folder (`w`, with `Tab` autocomplete and `Ctrl+B` visual directory browser supporting `Ctrl+N` new folder creation), switch/create profile (`p`), toggle per-workspace SSH agent forwarding (`s`), toggle 4-tool lifecycle hooks (`h`), and toggle **Session mode** (`c` / `←` / `→`: `New Session` vs `Continue Most Recent`).
 - Launch **Claude Code** (Standard / Auto / Dangerous), **Antigravity CLI**, **OpenAI Codex**, or **OpenCode** directly into an embedded Tab 4 terminal.
 - Shows live Docker image status, build date, and relative age (`Built (YYYY-MM-DD · age)`), plus running containers.
 
@@ -194,7 +194,7 @@ Running `ai-docker` opens a 4-tab `ratatui` workspace (press `?` or `F1` at any 
 | `↑` / `↓` (`k` / `j`) | Select AI CLI tool or setup item |
 | `Enter` | Launch selected AI CLI or run setup action |
 | `c` / `←` / `→` | Toggle Session mode (`New Session` vs `Continue Most Recent`) |
-| `w` | Open / create workspace folder (`Tab` autocomplete, `Ctrl+B` browse) |
+| `w` | Open / create workspace folder (`Tab` autocomplete, `Ctrl+B` browse, `Ctrl+N` new dir) |
 | `p` | Switch or create active profile |
 | `s` | Toggle host SSH agent forwarding for active workspace |
 | `h` | Install / uninstall 4-tool AI tracking hooks for active profile |

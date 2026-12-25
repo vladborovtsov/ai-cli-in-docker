@@ -9,8 +9,17 @@ pub enum DirPickerEntry {
     UseCurrent,
     /// Navigate to the parent directory (`..`).
     Parent,
+    /// Create a new subdirectory inside `current_dir`.
+    NewFolder,
     /// A child subdirectory inside `current_dir`.
     Subdir { name: String, path: PathBuf },
+}
+
+/// Inline folder creation input state inside `DirPicker`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewDirDraft {
+    pub input: String,
+    pub error: Option<String>,
 }
 
 /// Reusable interactive directory browser component for ratatui modals/views.
@@ -22,6 +31,8 @@ pub struct DirPicker {
     pub show_hidden: bool,
     pub selected: usize,
     pub read_error: Option<String>,
+    pub allow_create: bool,
+    pub new_dir: Option<NewDirDraft>,
 }
 
 impl DirPicker {
@@ -39,9 +50,21 @@ impl DirPicker {
             show_hidden: false,
             selected: 0,
             read_error: None,
+            allow_create: true,
+            new_dir: None,
         };
         picker.reload();
         picker
+    }
+
+    /// Configures whether inline folder creation is enabled in this browser instance.
+    pub fn with_allow_create(mut self, allow_create: bool) -> Self {
+        self.allow_create = allow_create;
+        if !allow_create {
+            self.new_dir = None;
+        }
+        self.clamp_selection();
+        self
     }
 
     pub fn reload(&mut self) {
@@ -81,6 +104,9 @@ impl DirPicker {
         if self.current_dir.parent().is_some() {
             entries.push(DirPickerEntry::Parent);
         }
+        if self.allow_create {
+            entries.push(DirPickerEntry::NewFolder);
+        }
 
         let needle = self.filter.to_ascii_lowercase();
         let allow_hidden = self.show_hidden || self.filter.starts_with('.');
@@ -98,6 +124,12 @@ impl DirPicker {
             });
         }
         entries
+    }
+
+    pub fn has_matching_subdirs(&self) -> bool {
+        self.visible_entries()
+            .iter()
+            .any(|e| matches!(e, DirPickerEntry::Subdir { .. }))
     }
 
     pub fn move_up(&mut self) {
@@ -125,13 +157,21 @@ impl DirPicker {
     pub fn push_filter_char(&mut self, c: char) {
         self.filter.push(c);
         self.clamp_selection();
-        // Auto-focus the first matching subdir if available when filtering
+        // Auto-focus the first matching subdir if available when filtering;
+        // otherwise focus `+ New folder...` when creation is allowed.
         let entries = self.visible_entries();
         if let Some(first_subdir) = entries
             .iter()
             .position(|e| matches!(e, DirPickerEntry::Subdir { .. }))
         {
             self.selected = first_subdir;
+        } else if self.allow_create {
+            if let Some(new_idx) = entries
+                .iter()
+                .position(|e| matches!(e, DirPickerEntry::NewFolder))
+            {
+                self.selected = new_idx;
+            }
         }
     }
 
@@ -177,8 +217,8 @@ impl DirPicker {
         false
     }
 
-    /// Enters the highlighted subdir (or goes to parent if `..` is selected).
-    /// Returns `Some(path)` if `UseCurrent` was selected; `None` if navigation occurred.
+    /// Enters the highlighted subdir, goes to parent, or opens inline folder creation.
+    /// Returns `Some(path)` if `UseCurrent` was selected; `None` if navigation or draft mode occurred.
     pub fn activate_selected(&mut self) -> Option<PathBuf> {
         let entries = self.visible_entries();
         match entries.get(self.selected)? {
@@ -187,9 +227,137 @@ impl DirPicker {
                 self.go_parent();
                 None
             }
+            DirPickerEntry::NewFolder => {
+                self.start_new_dir();
+                None
+            }
             DirPickerEntry::Subdir { path, .. } => {
                 self.current_dir = resolve_path(path);
                 self.reload();
+                None
+            }
+        }
+    }
+
+    /// Opens the inline new-folder prompt inside `current_dir`.
+    /// Pre-fills with the current filter only when the filter matched no existing subdirectories.
+    pub fn start_new_dir(&mut self) {
+        if !self.allow_create {
+            return;
+        }
+        let prefill = if !self.has_matching_subdirs() {
+            self.filter.trim().to_string()
+        } else {
+            String::new()
+        };
+        self.new_dir = Some(NewDirDraft {
+            input: prefill,
+            error: None,
+        });
+    }
+
+    pub fn cancel_new_dir(&mut self) {
+        self.new_dir = None;
+    }
+
+    pub fn push_new_dir_char(&mut self, c: char) {
+        if let Some(draft) = &mut self.new_dir {
+            draft.input.push(c);
+            draft.error = None;
+        }
+    }
+
+    pub fn push_new_dir_str(&mut self, s: &str) {
+        if let Some(draft) = &mut self.new_dir {
+            draft.input.push_str(s);
+            draft.error = None;
+        }
+    }
+
+    pub fn pop_new_dir_char(&mut self) {
+        if let Some(draft) = &mut self.new_dir {
+            draft.input.pop();
+            draft.error = None;
+        }
+    }
+
+    pub fn clear_new_dir_input(&mut self) {
+        if let Some(draft) = &mut self.new_dir {
+            draft.input.clear();
+            draft.error = None;
+        }
+    }
+
+    /// Validates a relative new-folder path and computes the full target path under `current_dir`.
+    pub fn preview_new_dir_target(&self, raw: &str) -> Result<PathBuf, &'static str> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Folder name cannot be empty.");
+        }
+        if trimmed.contains('\0') {
+            return Err("Folder name contains invalid characters.");
+        }
+        if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+            return Err("Enter a folder name relative to the current directory.");
+        }
+
+        let mut normalized = PathBuf::new();
+        for comp in Path::new(trimmed).components() {
+            match comp {
+                std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                    return Err("Enter a relative folder name (not an absolute path).");
+                }
+                std::path::Component::ParentDir => {
+                    return Err("Folder name cannot contain '..'.");
+                }
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(part) => normalized.push(part),
+            }
+        }
+        if normalized.as_os_str().is_empty() {
+            return Err("Folder name cannot be '.'.");
+        }
+        Ok(self.current_dir.join(normalized))
+    }
+
+    /// Creates the folder described by `new_dir`, clears the draft, reloads subdirs,
+    /// and returns the resolved created path. On validation/IO failure, populates `draft.error`.
+    pub fn confirm_new_dir(&mut self) -> Option<PathBuf> {
+        let raw = self.new_dir.as_ref()?.input.clone();
+        let target = match self.preview_new_dir_target(&raw) {
+            Ok(p) => p,
+            Err(msg) => {
+                if let Some(draft) = &mut self.new_dir {
+                    draft.error = Some(msg.to_string());
+                }
+                return None;
+            }
+        };
+
+        if target.is_dir() {
+            if let Some(draft) = &mut self.new_dir {
+                draft.error = Some("Folder already exists.".to_string());
+            }
+            return None;
+        }
+        if target.exists() {
+            if let Some(draft) = &mut self.new_dir {
+                draft.error = Some("A file with that name already exists.".to_string());
+            }
+            return None;
+        }
+
+        match fs::create_dir_all(&target) {
+            Ok(()) => {
+                let resolved = resolve_path(&target);
+                self.new_dir = None;
+                self.reload();
+                Some(resolved)
+            }
+            Err(e) => {
+                if let Some(draft) = &mut self.new_dir {
+                    draft.error = Some(format!("Failed to create folder: {e}"));
+                }
                 None
             }
         }
@@ -435,5 +603,116 @@ mod tests {
         assert_eq!(multi.completed_input, "~/Projects/app-");
         assert!(multi.hint.as_deref().unwrap_or("").contains("app-one/"));
         assert!(multi.hint.as_deref().unwrap_or("").contains("app-two/"));
+    }
+
+    #[test]
+    fn dir_picker_creates_single_and_nested_folders_and_validates_errors() {
+        let tmp = TempDir::new().unwrap();
+        let root = resolve_path(tmp.path());
+        fs::create_dir_all(root.join("existing")).unwrap();
+        fs::write(root.join("note.txt"), "hi").unwrap();
+
+        let mut picker = DirPicker::open(Some(&root), &root);
+        assert!(picker
+            .visible_entries()
+            .iter()
+            .any(|e| matches!(e, DirPickerEntry::NewFolder)));
+
+        // Validation errors keep draft open with clear error messages
+        picker.start_new_dir();
+        assert!(picker.confirm_new_dir().is_none());
+        assert_eq!(
+            picker.new_dir.as_ref().unwrap().error.as_deref(),
+            Some("Folder name cannot be empty.")
+        );
+
+        for (bad_input, expected_err) in [
+            (".", "Folder name cannot be '.'."),
+            ("../escape", "Folder name cannot contain '..'."),
+            (
+                "/abs/path",
+                "Enter a relative folder name (not an absolute path).",
+            ),
+            (
+                "~/home-rel",
+                "Enter a folder name relative to the current directory.",
+            ),
+            ("existing", "Folder already exists."),
+            ("note.txt", "A file with that name already exists."),
+        ] {
+            picker.clear_new_dir_input();
+            picker.push_new_dir_str(bad_input);
+            assert!(
+                picker.confirm_new_dir().is_none(),
+                "expected '{bad_input}' to be rejected"
+            );
+            assert_eq!(
+                picker.new_dir.as_ref().unwrap().error.as_deref(),
+                Some(expected_err),
+                "unexpected error for '{bad_input}'"
+            );
+        }
+
+        // Valid nested folder creation succeeds and clears draft
+        picker.clear_new_dir_input();
+        picker.push_new_dir_str("clients/acme");
+        let created = picker
+            .confirm_new_dir()
+            .expect("nested folder creation should succeed");
+        assert_eq!(created, resolve_path(&root.join("clients").join("acme")));
+        assert!(created.is_dir());
+        assert!(picker.new_dir.is_none());
+        assert!(picker
+            .visible_entries()
+            .iter()
+            .any(|e| matches!(e, DirPickerEntry::Subdir { name, .. } if name == "clients")));
+    }
+
+    #[test]
+    fn dir_picker_filter_miss_auto_focuses_and_prefills_new_folder() {
+        let tmp = TempDir::new().unwrap();
+        let root = resolve_path(tmp.path());
+        fs::create_dir_all(root.join("alpha")).unwrap();
+
+        let mut picker = DirPicker::open(Some(&root), &root);
+        // Typing a non-matching filter focuses NewFolder and pre-fills the draft
+        for ch in "brand-new".chars() {
+            picker.push_filter_char(ch);
+        }
+        let entries = picker.visible_entries();
+        assert_eq!(
+            entries.get(picker.selected),
+            Some(&DirPickerEntry::NewFolder)
+        );
+
+        assert!(picker.activate_selected().is_none());
+        assert_eq!(
+            picker.new_dir.as_ref().map(|d| d.input.as_str()),
+            Some("brand-new")
+        );
+
+        let created = picker.confirm_new_dir().expect("should create brand-new");
+        assert_eq!(created, resolve_path(&root.join("brand-new")));
+        assert!(created.is_dir());
+
+        // When filter DOES match an existing subdir, start_new_dir opens empty
+        picker.push_filter_char('a');
+        assert!(picker.has_matching_subdirs());
+        picker.start_new_dir();
+        assert_eq!(picker.new_dir.as_ref().map(|d| d.input.as_str()), Some(""));
+    }
+
+    #[test]
+    fn dir_picker_disables_creation_when_allow_create_is_false() {
+        let tmp = TempDir::new().unwrap();
+        let root = resolve_path(tmp.path());
+        let mut picker = DirPicker::open(Some(&root), &root).with_allow_create(false);
+
+        assert!(!picker
+            .visible_entries()
+            .iter()
+            .any(|e| matches!(e, DirPickerEntry::NewFolder)));
+        picker.start_new_dir();
+        assert!(picker.new_dir.is_none());
     }
 }
